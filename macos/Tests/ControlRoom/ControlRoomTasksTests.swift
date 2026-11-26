@@ -205,7 +205,7 @@ struct TasksTests {
         #expect(d.creator == "总管")
         #expect(d.related.map(\.id) == [3499, 3480])
         #expect(d.related.map(\.state) == ["open", "closed"])
-        #expect(d.dispatches.count == 2)
+        #expect(d.dispatches.count == 4)
         #expect(d.dispatches[0].sent && d.dispatches[0].why.isEmpty)
         #expect(!d.dispatches[1].sent && d.dispatches[1].why == "NoAgent")
         #expect(d.channel.map(\.seq) == [4101, 4102])
@@ -218,6 +218,56 @@ struct TasksTests {
         }
         #expect(events.contains { $0.0 == "等 3499 冻结契约" })
         #expect(events.filter { $0.1 == false }.count == 1)
+        // The single-person dispatch's timeline line names its recipient
+        // (the owner), not the core's hole "已发送给 ".
+        let overrides = T.dispatchOverrides(log: d.log, dispatches: d.dispatches)
+        #expect(overrides.contains { $0 == "Sent to 0xabc1" })
+        #expect(overrides.contains { $0 == "Sent to an unknown recipient" })
+        #expect(!overrides.contains { $0 == "已发送给 " })
+        // A change of hands does not change an old dispatch's recipient:
+        // the record's target is what is drawn, not the task's owner.
+        let other = replaced(try fixture("tasks-v2"), "\"owner\": \"界面开发\"", "\"owner\": \"换过人\"")
+        let od = try #require(try T.decode(other).open.first { $0.id == 3500 }?.detail)
+        let otherOverrides = T.dispatchOverrides(log: od.log, dispatches: od.dispatches)
+        #expect(otherOverrides.contains { $0 == "Sent to 0xabc1" })
+        #expect(!otherOverrides.contains { $0?.contains("换过人") == true })
+    }
+
+    /// #3500: a dispatch's recipient comes from the record -- the terminal
+    /// it went to, else the seat -- and never from the task's current
+    /// owner. A record with neither says "unknown"; a named seat keeps the
+    /// core's own words.
+    @Test func aDispatchRecipientComesFromTheRecordNotFromTheCurrentOwner() {
+        #expect(T.dispatchRecipient(seat: "", target: "0xabc1") == "0xabc1")
+        #expect(T.dispatchRecipient(seat: "测试", target: "0xabc1") == "0xabc1")
+        #expect(T.dispatchRecipient(seat: "测试", target: "") == "测试")
+        #expect(T.dispatchRecipient(seat: "", target: "") == nil)
+        #expect(T.singleDispatchText(sent: true, seat: "", target: "0xabc1")?.contains("0xabc1") == true)
+        #expect(T.singleDispatchText(sent: false, seat: "", target: "0xabc1")?.contains("0xabc1") == true)
+        #expect(T.singleDispatchText(sent: true, seat: "", target: "") != nil)
+        #expect(T.singleDispatchText(sent: true, seat: "", target: "") != T.singleDispatchText(sent: false, seat: "", target: ""))
+        #expect(T.singleDispatchText(sent: true, seat: "测试", target: "0xabc1") == nil)
+    }
+
+    /// #3500: **the page's section order is the one tested here.** Narrow,
+    /// the channel and the public mentions come after the timeline, not in
+    /// a right column that would be too narrow to draw; wide, they are the
+    /// right column; a pre-v2 answer has the mentions too, under the
+    /// history when narrow.
+    @Test func noWidthDropsTheTaskChannelOrThePublicMentions() {
+        let narrow = T.narrowPlaces(hasRelated: true, hasChannel: true)
+        #expect(narrow == [.original, .acceptance, .related, .dispatch, .timeline, .channel, .mentions])
+        #expect(T.narrowPlaces(hasRelated: false, hasChannel: false) == [.original, .acceptance, .dispatch, .timeline, .mentions])
+        let left = T.wideLeftPlaces(hasRelated: true)
+        let right = T.wideRightPlaces(hasChannel: true)
+        #expect(left == [.original, .acceptance, .related, .dispatch, .timeline])
+        #expect(right == [.channel, .mentions])
+        #expect(T.wideRightPlaces(hasChannel: false) == [.mentions])
+        let oldNarrow = T.oldPlaces(narrow: true)
+        #expect(oldNarrow.left == [.original, .timeline, .mentions] && oldNarrow.right.isEmpty)
+        let oldWide = T.oldPlaces(narrow: false)
+        #expect(oldWide.left == [.original, .timeline] && oldWide.right == [.mentions])
+        #expect(T.narrowDetail(width: 759) && !T.narrowDetail(width: 760))
     }
 
     /// #3500: a channel that is not yours is a third reading, not empty.

@@ -89,6 +89,11 @@ pub struct Dispatch {
     pub at: String,
     pub who: String,
     pub seat: String,
+    /// The terminal the dispatch actually went to, as the core recorded it
+    /// then (#3500, contract `dispatches[].target`). **Empty for a record
+    /// from before the key**: the host says "unknown" rather than working
+    /// out a recipient from the task's current owner or the sender.
+    pub target: String,
     pub text: String,
     pub sent: bool,
     pub why: String,
@@ -623,6 +628,7 @@ fn detail(r: &mut Reader, v: &Value, path: &str) -> Detail {
                 at: r.text(x, &p, "at"),
                 who: r.text(x, &p, "who"),
                 seat: r.text(x, &p, "seat"),
+                target: added_text(r, x, &p, "target"),
                 text: r.text(x, &p, "text"),
                 sent: r.boolean(x, &p, "sent").unwrap_or(false),
                 why: r.text(x, &p, "why"),
@@ -801,7 +807,7 @@ pub(crate) mod tests {
     ];
 
     /// The keys the host does not read, and why.
-    const UNREAD: [(&str, &str); 6] = [
+    const UNREAD: [(&str, &str); 7] = [
         ("later", "a key put in the nulls fixture for no build to know (`make-nulls-fixtures.py`)"),
         ("page", "the request's own word, which the answer repeats"),
         // Record v2 (§4.5): **absent is an older core**, which is read as
@@ -813,6 +819,9 @@ pub(crate) mod tests {
         ("reason", "optional on a log line (§4.4)"),
         ("conclusion", "optional on a log line (§4.4)"),
         ("sent", "optional on a log line (§4.4)"),
+        // #3500: dispatches recorded before the key have no terminal; the
+        // page says unknown rather than inventing one.
+        ("target", "absent on a dispatch from before `target`"),
     ];
 
     /// Every key of every fixture taken away, and put to a kind it is not
@@ -1146,10 +1155,21 @@ pub(crate) mod tests {
         assert_eq!(d.acceptance, "双端都能打开详情；旧任务不出现伪造的原文；频道能往前翻页。");
         assert_eq!(d.creator, "总管");
         assert_eq!(d.related.iter().map(|r| (r.id, r.state.as_str())).collect::<Vec<_>>(), [(3499, "open"), (3480, "closed")]);
-        assert_eq!(d.dispatches.len(), 2);
+        assert_eq!(d.dispatches.len(), 4);
         assert!(d.dispatches[0].sent && d.dispatches[0].why.is_empty());
         assert!(!d.dispatches[1].sent && d.dispatches[1].why == "NoAgent");
         assert_eq!(d.dispatches[1].seat, "测试");
+        // A single-person dispatch has no seat (§3.3): the host names the
+        // owner as the recipient, and the core's line is kept for the pair
+        // to be read by the page.
+        assert!(d.dispatches[2].seat.is_empty() && d.dispatches[2].sent);
+        // The actual terminal travelled with the record: target is what
+        // the page names, and the last dispatch (from before the key) has
+        // none -- unknown, never the current owner.
+        assert_eq!(d.dispatches[0].target, "0x361a");
+        assert_eq!(d.dispatches[1].target, "0x9999");
+        assert_eq!(d.dispatches[2].target, "0xabc1");
+        assert!(d.dispatches[3].target.is_empty() && d.dispatches[3].seat.is_empty());
         // The channel is the task's own: only its two messages, in seq
         // order; the public mention is in `said` and nowhere else.
         assert_eq!(d.channel.iter().map(|c| c.seq).collect::<Vec<_>>(), [4101, 4102]);

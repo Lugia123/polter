@@ -1206,6 +1206,20 @@ struct ControlRoomWorkdirsLevelsTests {
         #expect(levels.level("/w") != nil)
     }
 
+    /// **A failure is not an answer, so a retry forgets it; a level is.**
+    /// A person opening the row again asks again, but a directory that came
+    /// back empty must not be re-read on every click (task 3492).
+    @Test func aFailedReadCanBeAskedAgainButAnAnsweredOneCannot() {
+        var levels = Levels()
+        levels.keepRefusal(.refusedFile(code: "access", why: "nope"), at: "/w")
+        #expect(levels.hasAsked("/w"))
+        levels.retry("/w")
+        #expect(!levels.hasAsked("/w"), "a click after a failure asks again")
+        levels.keep(Level(entries: [], more: 0), at: "/w")
+        levels.retry("/w")
+        #expect(levels.hasAsked("/w"), "an empty level is still the directory's answer")
+    }
+
     /// A directory that is gone and comes back is asked about afresh rather
     /// than showing what was in it before, which is what `forget` is for.
     @Test func forgetDropsEveryLevelAndEveryRefusal() {

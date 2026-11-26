@@ -154,7 +154,11 @@ conclusion, cancel_reason,             // 当次关单结论/取消原因（task
 related: [{id,title,state}],           // 无关联=[]
 dispatch_title,
 dispatches: [{                         // 旧→新；每次派单都在
-  at, who, seat, text, sent, why       // sent: bool；why 为 "" 或失败原因
+  at, who, seat,                       // seat 为小队别名；单人任务 ""
+  target,                              // **收件人，取事件当时的 dispatch.terminal 的显示名或 0xID**
+                                       // 单人任务靠它；不得用当前 owner 推断；旧记录没写则 ""
+  session,                             // 事件当时 `<cli> <session>`；旧记录没写则 ""
+  text, sent, why                      // sent: bool；why 为 "" 或失败原因
 }],
 channel_title,
 channel: [{seq, at, who, text}],       // 只含 channel==task.id 的真实任务频道消息，旧→新
@@ -243,6 +247,11 @@ squad, worktree, tokens                // 不变，可空
    与「没有消息」分开。`said` 固定公共频道。`task_detail` 对非成员拒绝。
 5. 集成判据必须用**真实响应 JSON**（`page:"tasks"` 的整页与 `renderDetail` 的 JSON），
    不能用内部结构或只遍历 open rows 的断言。
+6. **派单记录的收件人 `target` 是历史事实**（2026-11-27 追加）：取该 `dispatched` 行的
+   `terminal` 解析出的显示名或 `0x…` id；单人任务（`seat==""`）靠它，**不得用任务当前
+   owner 推断**——换人后旧记录必须还指向当时那个终端。同时带出 `session`。时间线对
+   单人派单也用这个 target 说话（不再出现「已发送给 」）。旧记录缺字段就留 `""`（未知）
+   或 `0x…` id，不回填。
 
 ## 9. 已确认（2026-11-27 总管转达）
 

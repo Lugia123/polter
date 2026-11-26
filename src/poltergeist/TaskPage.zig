@@ -160,6 +160,16 @@ pub const Task = struct {
 /// What a `dispatched` line adds to the timeline (task 3499).
 pub const EventDispatch = struct {
     seat: []const u8,
+    /// **The terminal the instruction actually went to**, as a name or
+    /// `0x…` id, resolved from the dispatch line's own `terminal` -- never
+    /// from the task's current owner. A solo task has no seat alias, and
+    /// reading the owner here would make yesterday's recipient change its
+    /// name the moment the task is reassigned (task 3499). "" when the
+    /// line did not say (a terminal of zero).
+    target: []const u8 = "",
+    /// `<cli> <session>` the terminal was in when it was sent, when the
+    /// line kept one.
+    session: []const u8 = "",
     /// The instruction, as it was sent (task 3499). The detail's dispatch
     /// card is built from these events, so the text lives here and not on
     /// the task -- the record is where the attempts are kept.
@@ -257,6 +267,9 @@ pub const words = struct {
     pub const dispatch_title = i18n.N_("What was sent");
     pub const channel_title = i18n.N_("This task's channel");
     pub const channel_hidden = i18n.N_("This channel is not yours to read");
+    /// A dispatch line whose terminal was never recorded: the recipient is
+    /// unknown, and saying so is better than an empty sentence.
+    pub const unknown = i18n.N_("unknown");
     pub const older_in_record = i18n.N_("Older messages are in the record");
     pub const op_dispatched = i18n.N_("Sent it to {1}");
     pub const op_dispatched_failed = i18n.N_("Could not send it to {1}");
@@ -313,7 +326,7 @@ pub const words = struct {
         hint_pick_match,      hint_clear,        filter_count,     filter_clear,     no_match,
         no_match_closed,      no_match_searched, acceptance_title, creator_label,    related_title,
         dispatch_title,       channel_title,     channel_hidden,   older_in_record,  op_dispatched,
-        op_dispatched_failed,
+        op_dispatched_failed, unknown,
     };
 };
 
@@ -370,7 +383,21 @@ const Detail = struct {
 };
 
 const RelatedOut = struct { id: u64, title: []const u8, state: []const u8 };
-const DispatchOut = struct { at: []const u8, who: []const u8, seat: []const u8, text: []const u8, sent: bool, why: []const u8 };
+const DispatchOut = struct {
+    at: []const u8,
+    who: []const u8,
+    /// The seat alias; "" for a task of one.
+    seat: []const u8,
+    /// **The recipient as the line recorded it**: a name or `0x…` id,
+    /// never the task's current owner. "" for a line whose terminal was
+    /// zero (unknown), which an old record can be.
+    target: []const u8,
+    /// `<cli> <session>` at the time, when kept.
+    session: []const u8,
+    text: []const u8,
+    sent: bool,
+    why: []const u8,
+};
 const ChannelOut = struct { seq: u64, at: []const u8, who: []const u8, text: []const u8 };
 
 const LogLine = struct {
@@ -746,6 +773,9 @@ fn detail(arena: Allocator, in: In, t: Task) Allocator.Error!Detail {
             .at = try clock(arena, e.at_ms, in.offset_ms),
             .who = tr(words.supervisor),
             .seat = d.seat,
+            // **From the event's own target, never the current owner.**
+            .target = d.target,
+            .session = d.session,
             .text = d.text,
             .sent = d.sent,
             .why = d.why,
@@ -833,13 +863,23 @@ fn opText(arena: Allocator, tr: Tr, e: Event) Allocator.Error![]const u8 {
         .edited => tr(words.op_edited),
         .compacted => tr(words.op_compacted),
         .reowned => try fill(arena, tr(words.op_reowned), &.{e.via}),
-        .dispatched => if (e.dispatch) |d|
-            if (d.sent)
-                try fill(arena, tr(words.op_dispatched), &.{d.seat})
+        .dispatched => if (e.dispatch) |d| blk: {
+            // **A task of one has no seat alias**, so the timeline says
+            // where it actually went -- the line's own target -- rather
+            // than leaving the sentence unfinished (task 3499). It is not
+            // the current owner: that would relabel history on a
+            // reassignment.
+            const who = if (d.seat.len > 0)
+                d.seat
+            else if (d.target.len > 0)
+                d.target
             else
-                try fill(arena, tr(words.op_dispatched_failed), &.{d.seat})
-        else
-            tr(words.op_dispatched),
+                tr(words.unknown);
+            break :blk if (d.sent)
+                try fill(arena, tr(words.op_dispatched), &.{who})
+            else
+                try fill(arena, tr(words.op_dispatched_failed), &.{who});
+        } else tr(words.op_dispatched),
     };
 }
 
@@ -1377,7 +1417,13 @@ test "3499: a stored body is drawn as the body, and the task's channel is not th
             .task = 3499,
             .progress = .queued,
             .owner = "",
-            .dispatch = .{ .seat = "开发", .text = "这是真正派下去的指令", .sent = true },
+            .dispatch = .{
+                .seat = "开发",
+                .target = "开发 0x2222",
+                .session = "claude-code s1",
+                .text = "这是真正派下去的指令",
+                .sent = true,
+            },
         },
         .{ .at_ms = noon - 19 * minute, .op = .progressed, .task = 3499, .progress = .working, .owner = "开发", .reason = "开工" },
     };
@@ -1417,6 +1463,9 @@ test "3499: a stored body is drawn as the body, and the task's channel is not th
     const disp = d.get("dispatches").?.array.items;
     try testing.expectEqual(@as(usize, 1), disp.len);
     try testing.expectEqualStrings("开发", str(disp[0], "seat"));
+    // The target is the recipient the line recorded, alongside the seat.
+    try testing.expectEqualStrings("开发 0x2222", str(disp[0], "target"));
+    try testing.expectEqualStrings("claude-code s1", str(disp[0], "session"));
     try testing.expectEqualStrings("这是真正派下去的指令", str(disp[0], "text"));
     try testing.expect(disp[0].object.get("sent").?.bool);
     // **The task channel and the public chat are two lists.**
@@ -1428,6 +1477,57 @@ test "3499: a stored body is drawn as the body, and the task's channel is not th
     try testing.expectEqualStrings("#3499 公共频道里提到的", str(public_said[0], "text"));
     try testing.expect(d.get("channel_visible").?.bool);
     try testing.expect(!d.get("channel_more").?.bool);
+}
+
+test "3499: a solo dispatch's recipient is the line's target, not the task's current owner" {
+    // The complaint this is written from: a solo task has no seat alias,
+    // so the page said "Sent to " and the UI reached for the current owner
+    // -- which is a different person the moment the task is reassigned.
+    // The record says which terminal it went to, and that is what is drawn.
+    const tasks = [_]Task{
+        .{ .id = 3499, .title = "换人了", .state = .open, .progress = .working, .owner = "新人", .body = "原文", .body_source = "task" },
+    };
+    const events = [_]Event{
+        .{ .at_ms = noon - 30 * minute, .op = .created, .task = 3499, .progress = .queued, .owner = "", .creator = "总管" },
+        .{
+            .at_ms = noon - 20 * minute,
+            .op = .dispatched,
+            .task = 3499,
+            .progress = .queued,
+            .owner = "",
+            // What the line recorded: the old holder's terminal.
+            .dispatch = .{
+                .seat = "",
+                .target = "旧人 0x2222",
+                .session = "claude-code old",
+                .text = "do it",
+                .sent = true,
+            },
+        },
+    };
+    var in = baseIn();
+    in.group = "polter";
+    in.tasks = &tasks;
+    in.events = &events;
+    in.open_task = 3499;
+    var got = try rendered(in);
+    defer got.deinit();
+
+    const row = got.root.object.get("open").?.array.items[0];
+    const d = row.object.get("detail").?.object;
+    const disp = d.get("dispatches").?.array.items;
+    try testing.expectEqual(@as(usize, 1), disp.len);
+    // **Not "新人".**
+    try testing.expectEqualStrings("旧人 0x2222", str(disp[0], "target"));
+    try testing.expectEqualStrings("claude-code old", str(disp[0], "session"));
+    try testing.expectEqualStrings("", str(disp[0], "seat"));
+    // The timeline names the same recipient; it is not left unfinished.
+    const log = d.get("log").?.array.items;
+    var saw_dispatched = false;
+    for (log) |line| {
+        if (std.mem.eql(u8, str(line, "text"), "Sent it to 旧人 0x2222")) saw_dispatched = true;
+    }
+    try testing.expect(saw_dispatched);
 }
 
 test "3499: a closed task selected by open_task still gets its detail and its conclusion" {

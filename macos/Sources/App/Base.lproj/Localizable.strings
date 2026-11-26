@@ -1425,6 +1425,11 @@
 /* The task page's record v2 detail (task 3500) */
 "Creator" = "Creator";
 "Related tasks" = "Related tasks";
+"Unknown" = "Unknown";
+"Sent to an unknown recipient" = "Sent to an unknown recipient";
+"Sending to an unknown recipient failed" = "Sending to an unknown recipient failed";
+"Sent to %@" = "Sent to %@";
+"Could not send to %@" = "Could not send to %@";
 "Sent" = "Sent";
 "Not sent" = "Not sent";
 "Not saved" = "Not saved";
@@ -1456,6 +1461,7 @@
 "Working directories" = "Working directories";
 "No working directory on record" = "No working directory on record";
 "Reading the working directories…" = "Reading the working directories…";
+"This directory is too wide to read from." = "This directory is too wide to read from.";
 "No files" = "No files";
 "Collapse all" = "Collapse all";
 "Workbench" = "Workbench";

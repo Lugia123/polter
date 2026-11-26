@@ -81,6 +81,13 @@ pub mod msg {
     /// own.
     pub const NOT_OPENED: &str = "This file cannot be previewed.";
 
+    /// **Why an open root has no rows**: the core lists the root, the home
+    /// directory and above, and says they may not be read
+    /// (`Workdirs.Why.too_wide`). Before this sentence the row was open,
+    /// childless and silent -- drawn exactly like a tree that had lost its
+    /// files (task 3492 diagnosis).
+    pub const TOO_WIDE: &str = "This directory is too wide to read from.";
+
     // The workbench tab's menu and its unsaved question (task 3492).
     // **Plain constants**, like the rest of this page's words: none of them
     // is in `po/`, and marking them `n_` would fail the crate's fixture
@@ -764,6 +771,20 @@ fn lay_rows(view: &View, viewport: &Rect, tr: &dyn Fn(&str) -> String) -> (Vec<R
         if !open {
             continue;
         }
+        // **A root the core says may not be read says why** (task 3492,
+        // the real-machine blocker): the core lists `/`, the home directory
+        // and above but marks them `readable:false` with `why:"too_wide"`.
+        // Without this the open row drew no children and no sentence, which
+        // is also what a broken tree looks like.
+        if !dir.readable {
+            let said = match dir.why.as_deref() {
+                Some("too_wide") => tr(msg::TOO_WIDE),
+                Some(why) if !why.is_empty() => why.to_string(),
+                _ => tr(msg::NOT_READ),
+            };
+            push(String::new(), tile::NOTE_ROW, 1, RowWhat::Note, false, said, None);
+            continue;
+        }
         for node in view.page.rows(dir) {
             let what = if node.is_dir { RowWhat::Dir } else { RowWhat::File };
             let open = node.is_dir && view.page.levels.is_open(&node.path);
@@ -973,6 +994,33 @@ mod tests {
         assert_eq!(l.rows[1].rect.y, l.rows[0].rect.y + tile::ROOT_HEIGHT);
         assert_eq!(l.rows[2].rect.y, l.rows[1].rect.y + tile::TREE_ROW);
         assert_eq!(l.content_height, tile::ROOT_HEIGHT + 2.0 * tile::TREE_ROW);
+    }
+
+    /// **An open root nobody may read says why** (task 3492): the core
+    /// lists the root, the home directory and above with `readable:false`
+    /// and `why:"too_wide"`. A childless open row with no sentence was the
+    /// real-machine's "the tree lost its files".
+    #[test]
+    fn an_unreadable_root_says_why_instead_of_looking_empty_3492() {
+        let text = format!(
+            "{{\"page\":\"workdirs\",\"group\":\"g\",\"dirs\":[{{\"id\":\"id0\",\"path\":{},\"short\":\"~\",\"kind\":\"terminal\",\"tree_name\":null,\"who\":[],\"also_in\":[],\"readable\":false,\"why\":\"too_wide\",\"editing\":0}}]}}",
+            json::quote("C:\\polter-tests\\t3503\\isoB\\home")
+        );
+        let mut p = Page::new("g");
+        p.set_answer(workdirs::read(&text).unwrap());
+        p.levels.keep("/w", workdirs::read_listing(&listing(&[("must-not-draw", false)], 0)).unwrap());
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
+        let (items, l) = build(&v, &DARK, 1000.0, 600.0, &tr);
+        assert!(items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == msg::TOO_WIDE)));
+        assert_eq!(l.rows.len(), 2, "the root and the sentence under it");
+        assert_eq!(l.rows[0].what, RowWhat::Root);
+        assert!(l.rows[0].open);
+        assert_eq!(l.rows[1].what, RowWhat::Note);
+        assert_eq!(l.rows[1].depth, 1);
+        assert!(!items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == "must-not-draw")));
+        let r = &l.rows[1].rect;
+        assert!(l.row_at(r.x + 2.0, r.y + 2.0).is_none(), "the sentence is not a pressable row");
     }
 
     #[test]

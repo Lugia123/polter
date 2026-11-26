@@ -7204,10 +7204,66 @@ msgstr ""
 msgid "Start of history"
 msgstr ""
 
+#: windows/control-room/src/tasks_scene.rs
+msgid "Sent to {}"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Sending to {} failed"
+msgstr ""
+
 #: windows/host/src/preview_page.rs:328
 msgid "Write these changes?"
 msgstr ""
 
 #: windows/host/src/preview_page.rs:335
 msgid "Polter checks the file again before writing."
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Unknown"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Sent to an unknown recipient"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Sending to an unknown recipient failed"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:264
+msgid "Acceptance"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:265
+msgid "Made by"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:267
+msgid "What was sent"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:268
+msgid "This task's channel"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:269
+msgid "This channel is not yours to read"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:272
+msgid "unknown"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:273
+msgid "Older messages are in the record"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:274
+msgid "Sent it to {1}"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:275
+msgid "Could not send it to {1}"
 msgstr ""

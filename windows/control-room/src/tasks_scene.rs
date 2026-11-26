@@ -833,6 +833,44 @@ fn absent_word(legacy: bool, tr: &dyn Fn(&str) -> String) -> String {
     if legacy { tr(n_("Not saved")) } else { tr(n_("No dispatch yet")) }
 }
 
+/// Who a dispatch reached, from **the record itself**: the terminal it
+/// actually went to (`dispatches[].target`), else the seat it was addressed
+/// to. `None` when the record has neither -- **not** worked out from the
+/// task's current owner or the sender: after a change of hands that would
+/// show a new person on an old dispatch. The page says "unknown" there.
+pub fn dispatch_recipient<'a>(seat: &'a str, target: &'a str) -> Option<&'a str> {
+    if !target.is_empty() {
+        Some(target)
+    } else if !seat.is_empty() {
+        Some(seat)
+    } else {
+        None
+    }
+}
+
+const UNKNOWN: &str = n_("Unknown");
+const SENT_TO: &str = n_("Sent to {}");
+const SENDING_FAILED: &str = n_("Sending to {} failed");
+const SENT_TO_UNKNOWN: &str = n_("Sent to an unknown recipient");
+const SENDING_UNKNOWN: &str = n_("Sending to an unknown recipient failed");
+
+/// The dispatch's timeline line when its seat is empty: the core's own
+/// sentence has a hole where the seat would be ("已发送给 "). The host says
+/// it with the record's target; when the record has none (a dispatch from
+/// before `target`) it says "an unknown recipient" rather than naming
+/// today's owner. A named seat keeps the core's words (None).
+fn single_dispatch_text(sent: bool, seat: &str, target: &str, tr: &dyn Fn(&str) -> String) -> Option<String> {
+    if !seat.is_empty() {
+        return None;
+    }
+    Some(match (sent, dispatch_recipient(seat, target)) {
+        (true, Some(to)) => tr(SENT_TO).replacen("{}", to, 1),
+        (false, Some(to)) => tr(SENDING_FAILED).replacen("{}", to, 1),
+        (true, None) => tr(SENT_TO_UNKNOWN),
+        (false, None) => tr(SENDING_UNKNOWN),
+    })
+}
+
 /// A failure's own code as a word. A code this build does not know is
 /// drawn as the code itself: a guess would say "delivered" for a reason
 /// nobody wrote a word for.
@@ -989,10 +1027,17 @@ fn dispatch_section(
     }
     let body = l3(theme.text);
     for want in &d.dispatches {
-        let who = if want.seat.is_empty() { &want.who } else { &want.seat };
+        // **Who received it, as the record says**: the actual terminal
+        // (`target`), else the seat. Never the task's current owner or the
+        // sender -- an old dispatch must not change recipient when the
+        // task changes hands. No record of either is said as unknown.
         let mut parts = vec![words(&want.at, mono(theme.text_secondary), Side::Lead, 0.0)];
-        if !who.is_empty() {
-            parts.push(words(who, strong(mono(theme.text)), Side::Lead, k::SAID_HEAD_GAP));
+        match dispatch_recipient(&want.seat, &want.target) {
+            Some(to) => parts.push(words(to, strong(mono(theme.text)), Side::Lead, k::SAID_HEAD_GAP)),
+            None => {
+                parts.push(words("—", strong(mono(theme.text)), Side::Lead, k::SAID_HEAD_GAP));
+                parts.push(words(&tr(UNKNOWN), l3(theme.text_secondary), Side::Lead, k::SAID_HEAD_GAP));
+            }
         }
         let ink = if want.sent { theme.task_done } else { theme.problem_text };
         parts.push(words(&sent_word(want.sent, tr), l3(ink), Side::Lead, k::SAID_HEAD_GAP));
@@ -1030,6 +1075,10 @@ fn log_section(
     let rail_color = scene::over(theme.terminal_background, theme.text_tertiary, 0.6);
     let body = l3(theme.text);
     let n = d.log.len();
+    // Dispatch lines come in the same order as `dispatches` (§4.4: one
+    // line per dispatch, both oldest first): the counter pairs a line with
+    // the seat it went to.
+    let mut dispatch_at = 0usize;
     for (i, l) in d.log.iter().enumerate() {
         match l {
             LogLine::Event { at, who, text, last, reason, conclusion, sent } => {
@@ -1059,7 +1108,17 @@ fn log_section(
                     Some(false) => l3(theme.problem_text),
                     _ => body,
                 };
-                out.push(Draw::Item(Item::Text { rect: row(text_x, text_w), text: text.clone(), style, align: Align::Left }));
+                let shown = match *sent {
+                    Some(ok) => {
+                        let entry = d.dispatches.get(dispatch_at);
+                        dispatch_at += 1;
+                        entry
+                            .and_then(|e| single_dispatch_text(ok, &e.seat, &e.target, tr))
+                            .unwrap_or_else(|| text.clone())
+                    }
+                    None => text.clone(),
+                };
+                out.push(Draw::Item(Item::Text { rect: row(text_x, text_w), text: shown, style, align: Align::Left }));
                 y += h;
                 // §4.4: the record's own words under the event that
                 // carried them. The core sends them as they are; this only
@@ -1189,6 +1248,23 @@ pub fn detail(
     // words and its log on the left, what the group said on the right.
     // Nothing is called "not saved", because that core never promised it.
     if !d.record_v2 {
+        // The old shape obeys the narrow rule too (#3500): one column,
+        // the group's mentions under the history, rather than a right
+        // column too narrow to draw. A pre-v2 answer has no task channel,
+        // but it does have the public mentions.
+        if w < k::DETAIL_NARROW_WIDTH {
+            let mut left_y = y;
+            let (part, h) = body_section(d, x0, left_y, w, theme, scale, measure);
+            draws.extend(part);
+            left_y += h + k::BODY_BOTTOM;
+            let (part, h) = log_section(d, x0, left_y, w, theme, scale, measure, tr);
+            draws.extend(part);
+            left_y += h + SECTION_GAP;
+            let (part, h) = said_section(d, x0, left_y, w, theme, scale, measure);
+            draws.extend(part);
+            left_y += h;
+            return DetailScene { draws, height: (left_y - y0).max(0.0), hits };
+        }
         let left_w = k::DETAIL_LEFT_WIDTH.min(((w - k::DETAIL_COLUMN_GAP) / 2.0).max(0.0)).max(0.0);
         let right_x = x0 + left_w + k::DETAIL_COLUMN_GAP;
         let right_w = (x0 + w - right_x).max(0.0);
@@ -2455,6 +2531,25 @@ mod tests {
         assert!(said.contains(&"Squad seat matrix (0 seats · adaptive)".to_string()), "{said:?}");
     }
 
+    /// #3500: a dispatch's recipient comes from the record -- the actual
+    /// terminal (`target`), else the seat -- never the task's current
+    /// owner; neither in the record is unknown.
+    #[test]
+    fn a_dispatch_recipient_comes_from_the_record_not_from_the_current_owner() {
+        // The terminal it actually went to wins; else the seat it was
+        // addressed to; neither is unknown (None), never the current owner.
+        assert_eq!(dispatch_recipient("", "0xabc1"), Some("0xabc1"));
+        assert_eq!(dispatch_recipient("测试", "0xabc1"), Some("0xabc1"));
+        assert_eq!(dispatch_recipient("测试", ""), Some("测试"));
+        assert_eq!(dispatch_recipient("", ""), None);
+        assert_eq!(single_dispatch_text(true, "", "0xabc1", &same), Some("Sent to 0xabc1".to_string()));
+        assert_eq!(single_dispatch_text(false, "", "0xabc1", &same), Some("Sending to 0xabc1 failed".to_string()));
+        assert_eq!(single_dispatch_text(true, "", "", &same), Some("Sent to an unknown recipient".to_string()));
+        assert_eq!(single_dispatch_text(false, "", "", &same), Some("Sending to an unknown recipient failed".to_string()));
+        // A named seat keeps the core's own words.
+        assert_eq!(single_dispatch_text(true, "测试", "0xabc1", &same), None);
+    }
+
     /// Every word drawn in the detail: a `Text` is one, and a `Line` is
     /// each of its parts.
     fn detail_words(draws: &[Draw]) -> Vec<String> {
@@ -2484,6 +2579,19 @@ mod tests {
             assert!(words.iter().any(|s| s == want), "{want:?} not drawn: {words:?}");
         }
         assert!(words.iter().any(|s| s.starts_with("Reason:")), "the progress line's reason: {words:?}");
+        // A single-person dispatch's line names its recipient: the task's
+        // owner, because there is no seat. The core's line has a hole
+        // ("已发送给 ") and must not be what is drawn.
+        assert!(words.iter().any(|s| s == "Sent to 0xabc1"), "single-person recipient from the record: {words:?}");
+        assert!(words.iter().any(|s| s == "Sent to an unknown recipient"), "a record without a target says unknown: {words:?}");
+        assert!(!words.iter().any(|s| s == "已发送给 "), "the core's hole is not drawn: {words:?}");
+        // The task's owner is never used as a recipient after a change of
+        // hands: the same record with another owner draws the same words.
+        let other = decode(&V2.replacen("\"owner\": \"界面开发\"", "\"owner\": \"换过人\"", 1)).unwrap();
+        let at_other = layout(&other, 1200.0, 800.0, 0.0, &DARK, 1.0, &nominal, &same);
+        let other_words = detail_words(&at_other.detail);
+        assert!(!other_words.iter().any(|s| s.contains("换过人")), "the new owner leaked into an old dispatch: {other_words:?}");
+        assert!(other_words.iter().any(|s| s == "Sent to 0xabc1"));
         assert!(words.iter().any(|s| s.contains("no agent is in the terminal")), "the refusal's word: {words:?}");
         assert!(words.iter().any(|s| s == "#3499 任务记录核心与 MCP"), "the chip: {words:?}");
         // The channel's first page and the public mention are two sections.
@@ -2555,6 +2663,65 @@ mod tests {
         assert!(!words.iter().any(|s| s.contains("Old task:")));
         assert!(!words.contains(&"Not saved".to_string()));
         assert!(!words.contains(&"Related tasks".to_string()));
+    }
+
+    /// #3500: **no width loses the right column.** Under
+    /// `detail_narrow_width` the detail is one column -- the channel and
+    /// the public mentions below the task, reachable by the page's own
+    /// scroll -- and at or above it they are a second column beside it.
+    /// Checked across the boundary and well below it, for a v2 answer and
+    /// for a pre-v2 one (which has no channel but does have mentions).
+    #[test]
+    fn no_width_hides_the_task_channel_or_the_public_mentions() {
+        let x_of = |words: &[Draw], word: &str| -> Option<f64> {
+            words.iter().find_map(|d| match d {
+                Draw::Item(Item::Text { rect, text, .. }) if text == word => Some(rect.x),
+                _ => None,
+            })
+        };
+        let check = |name: &str, fixture: &str, channel: bool| {
+            let t = decode(fixture).unwrap();
+            let d = t.open.iter().find_map(|x| x.detail.as_ref()).expect("the open one");
+            let said_title = d.said_title.clone();
+            let channel_title = d.channel_title.clone();
+            for width in [320.0, 480.0, 600.0, 700.0, 759.0, 760.0, 800.0, 1000.0, 1200.0] {
+                let at = layout(&t, width, 400.0, 0.0, &DARK, 1.0, &nominal, &same);
+                let words = detail_words(&at.detail);
+                let body_x = x_of(&at.detail, "任务原文").unwrap_or_else(|| panic!("{name} {width}: no original"));
+                assert!(words.iter().any(|s| *s == said_title), "{name} {width}: mentions missing: {words:?}");
+                if channel {
+                    assert!(words.iter().any(|s| *s == channel_title), "{name} {width}: channel missing: {words:?}");
+                }
+                // The tested width is the page's; the detail is narrower by
+                // the page's and the detail's own padding.
+                let detail_w = width - 2.0 * k::PAD_X - k::DETAIL_PAD_LEFT - k::DETAIL_PAD_RIGHT;
+                let side = if channel { x_of(&at.detail, &channel_title) } else { x_of(&at.detail, &said_title) };
+                let side = side.unwrap_or_else(|| panic!("{name} {width}: no side section"));
+                if detail_w < k::DETAIL_NARROW_WIDTH {
+                    assert_eq!(body_x, side, "{name} {width}: one column expected");
+                } else {
+                    assert!(side > body_x, "{name} {width}: two columns expected, side at {side}, body at {body_x}");
+                }
+                // Everything drawn is inside what the page can scroll to:
+                // the last channel/message line is above the content's
+                // bottom, and the content is taller than the viewport at
+                // the narrow widths.
+                let last_y = at
+                    .detail
+                    .iter()
+                    .filter_map(|d| match d {
+                        Draw::Item(Item::Text { rect, .. }) => Some(rect.y + rect.h),
+                        _ => None,
+                    })
+                    .fold(0.0, f64::max);
+                assert!(last_y <= at.viewport.y + at.content_height + 0.5, "{name} {width}: drawn below the scrollable content");
+                if detail_w < k::DETAIL_NARROW_WIDTH && width <= 700.0 {
+                    assert!(at.max_scroll() > 0.0, "{name} {width}: nothing to scroll to reach the lower sections");
+                }
+            }
+        };
+        check("v2", V2, true);
+        check("old", OPEN, false);
     }
 
     /// #3500: the channel's three readings are three pages: visible and

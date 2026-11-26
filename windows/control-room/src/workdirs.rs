@@ -485,6 +485,13 @@ impl Levels {
         }
     }
 
+    /// Forget a read that **failed** (not one that answered). A person
+    /// clicking the row again is asking again, and a failure is not an
+    /// answer; a level that came back -- even an empty one -- is, and stays.
+    pub fn retry(&mut self, path: &str) {
+        self.failures.retain(|(p, _)| p != path);
+    }
+
     /// Everything that was read is gone -- the group changed. The opened
     /// directories go too, and **the tickets with them**: a ticket is minted
     /// for one workdir of one group, so one kept across a change of group is
@@ -1180,6 +1187,20 @@ mod tests {
         // open.
         t.keep(&["r".into()]);
         assert!(t.is_open("s"));
+    }
+
+    /// **A failure is not an answer, so a retry forgets it; a level is.**
+    #[test]
+    fn a_failed_read_can_be_asked_again_but_an_answered_one_cannot_3492() {
+        let mut l = Levels::default();
+        let f = read_listing(r#"{"refused":"access","reason":"unreadable","why":"it could not be looked at"}"#).unwrap_err();
+        l.keep_failure("/w/a", f);
+        assert!(l.has_asked("/w/a"));
+        l.retry("/w/a");
+        assert!(!l.has_asked("/w/a"), "a click after a failure asks again");
+        l.keep("/w/a", read_listing(&listing(&[], 0)).unwrap());
+        l.retry("/w/a");
+        assert!(l.has_asked("/w/a"), "an empty level is still the directory's answer");
     }
 
     #[test]

@@ -1742,6 +1742,15 @@ fn workdirs_read_open() {
                 if !x.page.tree.is_open(&dir.id) {
                     continue;
                 }
+                // **The core says which rows may not be read** (`Workdirs.Why
+                // .too_wide`: `/`, the home directory and above). A ticket
+                // for one is refused; stored as a "failure", it is not a
+                // level, so `nodes` drew nothing and the open root looked
+                // empty for good. The scene draws the core's reason under the
+                // row (task 3492 diagnosis); nothing is asked here.
+                if !dir.readable {
+                    continue;
+                }
                 if !x.page.levels.has_asked(&dir.path) {
                     return Some((dir.id.clone(), dir.path.clone(), String::new()));
                 }
@@ -1764,9 +1773,19 @@ fn workdirs_read_open() {
             match answer {
                 Ok(text) => match workdirs::read_listing(&text) {
                     Ok(level) => x.page.levels.keep(&path, level),
-                    Err(f) => x.page.levels.keep_failure(&path, f),
+                    Err(f) => {
+                        // **Said, not only stored**: a failed read used to be
+                        // invisible (a root's failure has no row), and the
+                        // log is where the test seat can see which door
+                        // refused it (task 3492 diagnosis).
+                        plogf!("[workdirs] listing {:?}: {}", path, f.why().unwrap_or("no sentence from the core"));
+                        x.page.levels.keep_failure(&path, f);
+                    }
                 },
-                Err(why) => x.page.levels.keep_failure(&path, workdirs::Failure::Unavailable(why)),
+                Err(why) => {
+                    plogf!("[workdirs] ticket/read for {:?}: {}", path, why);
+                    x.page.levels.keep_failure(&path, workdirs::Failure::Unavailable(why));
+                }
             }
         });
     }
@@ -1819,7 +1838,17 @@ fn workdirs_act(hwnd: HWND, key: &str, what: RowWhat) {
     match what {
         RowWhat::Root => WORKDIRS.with(|w| {
             if let Some(x) = w.borrow_mut().as_mut() {
+                let path = x.page.dir(key).map(|d| d.path.clone());
                 x.page.tree.toggle(key);
+                // **A click that opens a root retries a read that failed**
+                // (task 3492): a failure is not an answer, and before this
+                // the stored failure made `read_open` skip the root for
+                // ever. A level that answered -- even empty -- stays.
+                if x.page.tree.is_open(key) {
+                    if let Some(path) = path {
+                        x.page.levels.retry(&path);
+                    }
+                }
             }
         }),
         RowWhat::Dir => WORKDIRS.with(|w| {

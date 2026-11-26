@@ -1500,6 +1500,11 @@
 /* 总控台任务详情：记录 v2 的区块（task 3500） */
 "Creator" = "创建者";
 "Related tasks" = "关联任务";
+"Unknown" = "未知";
+"Sent to an unknown recipient" = "已发送给未知收件人";
+"Sending to an unknown recipient failed" = "发送给未知收件人失败";
+"Sent to %@" = "已发送给 %@";
+"Could not send to %@" = "发送给 %@ 失败";
 "Sent" = "已发送";
 "Not sent" = "发送失败";
 "Not saved" = "未保存";
@@ -1531,6 +1536,7 @@
 "Working directories" = "工作目录";
 "No working directory on record" = "暂无工作目录记录";
 "Reading the working directories…" = "正在读取工作目录…";
+"This directory is too wide to read from." = "这个目录太宽，不能从里面读取。";
 "No files" = "暂无文件";
 "Collapse all" = "全部收起";
 "Workbench" = "工作台";

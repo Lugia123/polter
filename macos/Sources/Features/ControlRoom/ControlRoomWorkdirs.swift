@@ -1367,6 +1367,14 @@ extension ControlRoomWorkdirs {
             refused[path] = failure
         }
 
+        /// Forget a read that **failed** (not one that answered). A person
+        /// opening the row again is asking again, and a failure is not an
+        /// answer; a level that came back -- even an empty one -- is, and
+        /// stays. Task 3492's cross-host rule (`workdirs::Levels::retry`).
+        mutating func retry(_ path: String) {
+            refused[path] = nil
+        }
+
         /// Everything that was read is gone: the group changed, or the core
         /// was asked again from scratch. The opened directories go too, on
         /// `Tree.keep(only:)`'s reason -- a directory that comes back comes

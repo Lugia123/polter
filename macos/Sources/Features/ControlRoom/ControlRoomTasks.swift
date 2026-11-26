@@ -70,6 +70,11 @@ enum ControlRoomTasks {
         var at: String
         var who: String
         var seat: String
+        /// The terminal the dispatch actually went to, as the core
+        /// recorded it then (`dispatches[].target`). **Empty for a record
+        /// from before the key**: the page says "unknown" rather than
+        /// working a recipient out from the task's current owner.
+        var target = ""
         var text: String
         var sent: Bool
         var why: String
@@ -538,6 +543,7 @@ enum ControlRoomTasks {
         let dispatches: [Dispatch] = recordV2 ? r.list(v, path, "dispatches").enumerated().map { i, x in
             let x = (x as? Reader.Object) ?? [:], p = Reader.at(dp, i)
             return Dispatch(at: r.text(x, p, "at"), who: r.text(x, p, "who"), seat: r.text(x, p, "seat"),
+                            target: optText(x, p, "target") ?? "",
                             text: r.text(x, p, "text"), sent: r.bool(x, p, "sent") ?? false, why: r.text(x, p, "why"))
         } : []
         let cp = Reader.join(path, "channel")
@@ -648,6 +654,88 @@ enum ControlRoomTasks {
         }
         if !row.isEmpty { rows.append(row) }
         return rows
+    }
+
+    /// Who a dispatch reached, from **the record itself**: the terminal it
+    /// actually went to (`target`), else the seat it was addressed to. Nil
+    /// when the record has neither -- **not** worked out from the task's
+    /// current owner or the sender: after a change of hands that would put
+    /// a new person on an old dispatch. The Windows host's
+    /// `dispatch_recipient`.
+    static func dispatchRecipient(seat: String, target: String) -> String? {
+        if !target.isEmpty { return target }
+        return seat.isEmpty ? nil : seat
+    }
+
+    /// The dispatch's timeline line when its seat is empty: the core's own
+    /// sentence has a hole where the seat would be ("已发送给 "). The host
+    /// says it with the record's target; with none it says "an unknown
+    /// recipient" rather than naming today's owner. A named seat keeps the
+    /// core's words (nil). The Windows host's `single_dispatch_text`.
+    static func singleDispatchText(sent: Bool, seat: String, target: String) -> String? {
+        guard seat.isEmpty else { return nil }
+        guard let to = dispatchRecipient(seat: seat, target: target) else {
+            return sent ? String(localized: "Sent to an unknown recipient", comment: "任务详情·派单：记录里没有收件终端")
+                        : String(localized: "Sending to an unknown recipient failed", comment: "任务详情·派单失败：记录里没有收件终端")
+        }
+        return sent ? String(localized: "Sent to \(to)", comment: "任务详情·单人派单：已发送给记录里的终端")
+                    : String(localized: "Could not send to \(to)", comment: "任务详情·单人派单：发送给记录里的终端失败")
+    }
+
+    /// The timeline's dispatch lines paired with the dispatch that carried
+    /// them (§4.4: one line per dispatch, both oldest first). **Nil for
+    /// every line that is not a dispatch**, and for one whose seat is
+    /// named (the core's own words are kept); a single-person dispatch's
+    /// line gets the sentence with its recipient, because the core's has a
+    /// hole where the seat would be. The Windows host's
+    /// `single_dispatch_text` use in `log_section`.
+    static func dispatchOverrides(log: [LogLine], dispatches: [Dispatch]) -> [String?] {
+        var at = 0
+        return log.map { line in
+            guard case let .event(_, _, text, _, _, _, sent?) = line else { return nil }
+            defer { at += 1 }
+            guard at < dispatches.count else { return nil }
+            let d = dispatches[at]
+            return singleDispatchText(sent: sent, seat: d.seat, target: d.target) ?? text
+        }
+    }
+
+    /// The detail's sections in drawing order (#3500). **Tested as the
+    /// order the page uses**, not copied: `ControlRoomTaskDetail` iterates
+    /// these, so a width or a state cannot quietly drop one.
+    enum Place: Hashable {
+        case original, acceptance, related, dispatch, timeline, channel, mentions
+    }
+
+    /// Narrow: one column -- the task's blocks, then the channel, then the
+    /// public mentions.
+    static func narrowPlaces(hasRelated: Bool, hasChannel: Bool) -> [Place] {
+        var out: [Place] = [.original, .acceptance]
+        if hasRelated { out.append(.related) }
+        out += [.dispatch, .timeline]
+        if hasChannel { out.append(.channel) }
+        out.append(.mentions)
+        return out
+    }
+
+    /// Wide, left: the task's own blocks.
+    static func wideLeftPlaces(hasRelated: Bool) -> [Place] {
+        var out: [Place] = [.original, .acceptance]
+        if hasRelated { out.append(.related) }
+        out += [.dispatch, .timeline]
+        return out
+    }
+
+    /// Wide, right: the channel and the public mentions.
+    static func wideRightPlaces(hasChannel: Bool) -> [Place] {
+        hasChannel ? [.channel, .mentions] : [.mentions]
+    }
+
+    /// A pre-v2 answer: the task and its history, and the public mentions.
+    /// Narrow, the mentions are under the history rather than a right
+    /// column too narrow to draw.
+    static func oldPlaces(narrow: Bool) -> (left: [Place], right: [Place]) {
+        narrow ? ([.original, .timeline, .mentions], []) : ([.original, .timeline], [.mentions])
     }
 
     /// Whether a dispatch reached its terminal. **The words are the

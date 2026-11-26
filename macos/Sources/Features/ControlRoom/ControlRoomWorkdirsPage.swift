@@ -1000,6 +1000,11 @@ struct ControlRoomWorkdirsPage: View {
                 Button {
                     tree.select(dir.id)
                     tree.toggle(dir.id)
+                    // **Opening a root asks again after a failed read**: a
+                    // failure is not an answer (task 3492). A level that
+                    // came back stays, so a directory that is really empty
+                    // is not re-read on every click.
+                    if tree.isOpen(dir.id) { levels.retry(dir.path) }
                     readOpenDirectories()
                 } label: {
                     rootRow(dir, open: open, over: over)
@@ -1011,9 +1016,44 @@ struct ControlRoomWorkdirsPage: View {
                 )
             }
 
-            if open { tree(for: dir) }
+            if open {
+                if !dir.readable {
+                    // **The row exists and says why it has no files** (task
+                    // 3492). Without this an unreadable root was an open,
+                    // childless row: exactly what a broken tree looks like.
+                    rootReasonRow(dir)
+                } else {
+                    // A readable root whose read failed keeps the core's own
+                    // sentence -- the one `tree(for:)` can only draw for a
+                    // child directory.
+                    if let why = levels.refusal(dir.path) { refusalRow(why, depth: 1) }
+                    tree(for: dir)
+                }
+            }
         }
         .padding(.top, first ? 0 : (open ? Tile.rootOpenGap : Tile.rootGap))
+    }
+
+    /// The sentence under a root the core says may not be read. **The core's
+    /// tag, in the page's words** -- `too_wide` is the only reason today
+    /// (`Workdirs.Why`), and a tag this page has not heard of is shown as it
+    /// arrived rather than turned into "empty".
+    private func rootReasonRow(_ dir: ControlRoomWorkdirs.Dir) -> some View {
+        Text(reasonWords(dir))
+            .font(.system(size: Tile.wordsSize))
+            .foregroundStyle(theme.textTertiary.color)
+            .lineLimit(2)
+            .padding(.leading, Tile.rootPadX + Tile.treeIndent)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: Tile.treeRowHeight)
+    }
+
+    private func reasonWords(_ dir: ControlRoomWorkdirs.Dir) -> String {
+        switch dir.why {
+        case "too_wide": return Tile.tooWide
+        case .some(let why) where !why.isEmpty: return why
+        default: return Tile.tooWide
+        }
     }
 
     /// A root: 48pt, two lines -- the name with who is in it, over the path
@@ -1635,6 +1675,13 @@ struct ControlRoomWorkdirsPage: View {
     private func readOpenDirectories() {
         guard ready, let answer = model.workdirs else { return }
         for dir in dirs where tree.isOpen(dir.id) {
+            // **The core lists `/`, the home directory and above but says
+            // nothing in them may be read** (`Workdirs.Why.too_wide`). A
+            // ticket for one is refused, and a refusal is not a level, so
+            // `nodes` drew an open root with no rows and no sentence. The
+            // root draws the core's reason; nothing is asked here (task
+            // 3492, the Windows real-machine blocker's mac half).
+            guard dir.readable else { continue }
             guard !levels.hasAsked(dir.path) else { continue }
             read(dir.path, rel: "", workdirId: dir.id)
         }
@@ -2306,6 +2353,9 @@ private enum Tile {
     /// answered for *yet* is not a group with no directories, and the two
     /// read the same if they share a sentence.
     static let rootsWaiting = String(localized: "Reading the working directories…", comment: "工作目录页：自己的那组工作目录还没回来时的那一行")
+    /// The core's `Workdirs.Why.too_wide` in the page's words (task 3492):
+    /// `/`, the home directory and the one above are listed and not read.
+    static let tooWide = String(localized: "This directory is too wide to read from.", comment: "工作目录页：不可读的根（/、home、上一级）下的一句")
     static let collapseAll = String(localized: "Collapse all", comment: "工作目录页：把所有根收起来的那条链接")
     /// The two refresh buttons' tooltips (task 2699), which are the design's
     /// own two words: 刷新文件 over the explorer's tree and 刷新搜索 over the

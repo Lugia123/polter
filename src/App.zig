@@ -4613,6 +4613,15 @@ fn renderTasks(self: *App, arena: Allocator, r: PageRequest) Allocator.Error![]c
                 .creator = try self.memberName(arena, r.group, e.creator),
                 .dispatch = if (e.dispatch) |d| .{
                     .seat = d.seat,
+                    // **The recipient this line recorded**, not the
+                    // task's current owner (task 3499): a solo task has no
+                    // seat alias, and using the owner would rewrite
+                    // yesterday's answer the moment it is reassigned.
+                    .target = if (d.terminal != poltergeistpkg.Tasks.nobody)
+                        try self.memberName(arena, r.group, d.terminal)
+                    else
+                        "",
+                    .session = d.session,
                     .text = d.text,
                     .sent = d.sent,
                     .why = d.why,
@@ -16057,6 +16066,13 @@ fn taskDetail(
                 .creator = try self.memberName(a, group, e.creator),
                 .dispatch = if (e.dispatch) |d| .{
                     .seat = d.seat,
+                    // **The recipient this line recorded**, not the
+                    // task's current owner (task 3499).
+                    .target = if (d.terminal != poltergeistpkg.Tasks.nobody)
+                        try self.memberName(a, group, d.terminal)
+                    else
+                        "",
+                    .session = d.session,
                     .text = d.text,
                     .sent = d.sent,
                     .why = d.why,

@@ -720,56 +720,88 @@ struct ControlRoomTaskDetail: View {
         .frame(width: width, alignment: .leading)
     }
 
+    /// One section, by the name the order lists use. **The page draws
+    /// through these**, so `Tasks.narrowPlaces` and its kin are the order
+    /// that is really used.
+    @ViewBuilder
+    private func section(_ place: Tasks.Place) -> some View {
+        switch place {
+        case .original: originalSection()
+        case .acceptance: acceptanceSection()
+        case .related: relatedSection(width: bodyWidth)
+        case .dispatch: dispatchSection()
+        case .timeline: timeline()
+        case .channel: channelSection(width: columnWidth(place))
+        case .mentions: saidSection()
+        }
+    }
+
+    /// The width a section takes: the left column's in the wide shape, the
+    /// whole detail in the narrow one.
+    private func columnWidth(_ place: Tasks.Place) -> CGFloat {
+        if Tasks.narrowDetail(width: innerWidth) { return innerWidth }
+        switch place {
+        case .channel, .mentions: return max(innerWidth - leftWidth - CGFloat(Metrics.detailColumnGap), 0)
+        default: return leftWidth
+        }
+    }
+
+    private var innerWidth: CGFloat {
+        max(width - CGFloat(Metrics.detailPadLeft + Metrics.detailPadRight), 0)
+    }
+
+    private var leftWidth: CGFloat {
+        max(min(CGFloat(Metrics.detailLeftWidth), (innerWidth - CGFloat(Metrics.detailColumnGap)) / 2), 0)
+    }
+
+    private var bodyWidth: CGFloat { Tasks.narrowDetail(width: innerWidth) ? innerWidth : leftWidth }
+
     /// A core before record v2: the page exactly as it was -- the task's
-    /// words and its log on the left, what the group said on the right.
-    /// Nothing is called "not saved", because that core never promised it.
+    /// words and its log, and what the group said -- but narrow, the
+    /// mentions go under the history rather than a right column too narrow
+    /// to draw (#3500). Nothing is called "not saved", because that core
+    /// never promised it.
     private func oldShape(width: CGFloat) -> some View {
-        let leftW = max(min(CGFloat(Metrics.detailLeftWidth), (width - CGFloat(Metrics.detailColumnGap)) / 2), 0)
+        let places = Tasks.oldPlaces(narrow: Tasks.narrowDetail(width: width))
         return HStack(alignment: .top, spacing: CGFloat(Metrics.detailColumnGap)) {
-            VStack(alignment: .leading, spacing: 0) {
-                heading(detail.body_title)
-                bodyText(detail.body, color: theme.text)
-                    .padding(.bottom, CGFloat(Metrics.bodyBottom))
-                timeline()
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(places.left, id: \.self) { section($0) }
+                    .frame(width: places.right.isEmpty ? width : leftWidth, alignment: .leading)
             }
-            .frame(width: leftW, alignment: .leading)
-            saidSection()
+            .frame(width: places.right.isEmpty ? width : leftWidth, alignment: .leading)
+            if !places.right.isEmpty {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(places.right, id: \.self) { section($0) }
+                }
                 .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
     }
 
     /// Wide: the task on the left, its channel and the public mentions on
-    /// the right (#3500).
+    /// the right. Narrow: one column.
     private func wideShape(width: CGFloat) -> some View {
-        let leftW = max(min(CGFloat(Metrics.detailLeftWidth), (width - CGFloat(Metrics.detailColumnGap)) / 2), 0)
-        let rightW = max(width - leftW - CGFloat(Metrics.detailColumnGap), 0)
+        let left = Tasks.wideLeftPlaces(hasRelated: !detail.related.isEmpty)
+        let right = Tasks.wideRightPlaces(hasChannel: detail.channel_visible != nil)
         return HStack(alignment: .top, spacing: CGFloat(Metrics.detailColumnGap)) {
             VStack(alignment: .leading, spacing: 14) {
-                originalSection()
-                acceptanceSection()
-                if !detail.related.isEmpty { relatedSection(width: leftW) }
-                dispatchSection()
-                timeline()
+                ForEach(left, id: \.self) { section($0) }
             }
-            .frame(width: leftW, alignment: .leading)
+            .frame(width: leftWidth, alignment: .leading)
             VStack(alignment: .leading, spacing: 14) {
-                channelSection(width: rightW)
-                saidSection()
+                ForEach(right, id: \.self) { section($0) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    /// Narrow: one column, in reading order.
+    /// Narrow: one column, in reading order -- the channel and the public
+    /// mentions are under the task, not dropped.
     private func narrowShape(width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            originalSection()
-            acceptanceSection()
-            if !detail.related.isEmpty { relatedSection(width: width) }
-            dispatchSection()
-            timeline()
-            channelSection(width: width)
-            saidSection()
+        let places = Tasks.narrowPlaces(hasRelated: !detail.related.isEmpty,
+                                        hasChannel: detail.channel_visible != nil)
+        return VStack(alignment: .leading, spacing: 14) {
+            ForEach(places, id: \.self) { section($0) }
         }
         .frame(width: width, alignment: .leading)
     }
@@ -838,9 +870,22 @@ struct ControlRoomTaskDetail: View {
                         HStack(spacing: CGFloat(Metrics.saidHeadGap)) {
                             Text(d.at).font(.system(size: CGFloat(Look.Font.body), design: .monospaced))
                                 .foregroundStyle(theme.textSecondary.color)
-                            Text(d.seat.isEmpty ? d.who : d.seat)
-                                .font(.system(size: CGFloat(Look.Font.body), weight: .semibold, design: .monospaced))
-                                .foregroundStyle(theme.text.color)
+                            // **From the record**: the terminal it went
+                            // to, else the seat. Never the task's current
+                            // owner or the sender -- an old dispatch must
+                            // not change recipient when the task changes
+                            // hands. No record of either is "— unknown".
+                            if let to = Tasks.dispatchRecipient(seat: d.seat, target: d.target) {
+                                Text(to)
+                                    .font(.system(size: CGFloat(Look.Font.body), weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(theme.text.color)
+                            } else {
+                                Text("—")
+                                    .font(.system(size: CGFloat(Look.Font.body), weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(theme.text.color)
+                                Text(String(localized: "Unknown", comment: "任务详情·派单：记录里没有收件终端"))
+                                    .foregroundStyle(theme.textSecondary.color)
+                            }
                             Text(Tasks.sentWord(d.sent))
                                 .foregroundStyle((d.sent ? theme.taskDone : theme.problemText).color)
                             if !d.sent {
@@ -930,10 +975,11 @@ struct ControlRoomTaskDetail: View {
     }
 
     private func timeline() -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let overrides = Tasks.dispatchOverrides(log: detail.log, dispatches: detail.dispatches)
+        return VStack(alignment: .leading, spacing: 0) {
             heading(detail.log_title)
             ForEach(Array(detail.log.enumerated()), id: \.offset) { i, l in
-                log(l, first: i == 0, last: i == detail.log.count - 1)
+                log(l, overriding: overrides[i], first: i == 0, last: i == detail.log.count - 1)
             }
         }
     }
@@ -1160,7 +1206,7 @@ struct ControlRoomTaskDetail: View {
     /// One line of the history. The track runs through every line from the
     /// first dot to the last; across a gap it is dashed.
     @ViewBuilder
-    private func log(_ l: Tasks.LogLine, first: Bool, last: Bool) -> some View {
+    private func log(_ l: Tasks.LogLine, overriding: String? = nil, first: Bool, last: Bool) -> some View {
         switch l {
         case let .event(at, who, text, isLast, reason, conclusion, sent):
             VStack(alignment: .leading, spacing: 0) {
@@ -1175,7 +1221,7 @@ struct ControlRoomTaskDetail: View {
                     // terminal is in the problem ink. The line's own words
                     // already say so; this is the same fact where the eye
                     // lands first.
-                    Text(text)
+                    Text(overriding ?? text)
                         .foregroundStyle((sent == false ? theme.problemText : theme.text).color)
                         .lineLimit(1).truncationMode(.tail)
                 }

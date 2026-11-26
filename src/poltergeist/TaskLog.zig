@@ -1890,7 +1890,7 @@ test "3499: the v2 record -- body, acceptance, maker, related, dispatch, reason,
         l.appendDispatch(at + 2, tasks.get(id).?, .{
             .seat = "",
             .terminal = 0x2222,
-            .session = "",
+            .session = "claude-code s1",
             .text = "the instruction",
             .sent = true,
         });
@@ -1929,10 +1929,16 @@ test "3499: the v2 record -- body, acceptance, maker, related, dispatch, reason,
         if (std.mem.eql(u8, e.op, "dispatched")) {
             const d = e.dispatch orelse continue;
             try testing.expectEqualStrings("the instruction", d.text);
+            // **The historical recipient is on the line**, so a later
+            // reassignment cannot change who history says was sent it.
+            try testing.expectEqual(@as(Tasks.Id, 0x2222), d.terminal);
             if (!d.sent) {
                 saw_failed = true;
                 try testing.expectEqualStrings("DraftInLine", d.why);
-            } else saw_sent = true;
+            } else {
+                saw_sent = true;
+                try testing.expectEqualStrings("claude-code s1", d.session);
+            }
         }
         if (std.mem.eql(u8, e.op, "progressed")) {
             try testing.expectEqualStrings("waiting on a review", e.reason);

@@ -2740,6 +2740,9 @@ msgstr "已发送给 {1}"
 msgid "Could not send it to {1}"
 msgstr "发送给 {1} 失败"
 
+msgid "unknown"
+msgstr "未知"
+
 #: src/poltergeist/TaskPage.zig:178 src/poltergeist/ResourcePage.zig:263
 #: windows/control-room/src/lend.rs:442 windows/control-room/src/list.rs:161
 msgid "Supervisor"
@@ -7194,6 +7197,22 @@ msgstr "还没有派过指令"
 
 msgid "Sent"
 msgstr "已发送"
+
+msgid "Sent to {}"
+msgstr "已发送给 {}"
+
+msgid "Sending to {} failed"
+msgstr "发送给 {} 失败"
+
+msgid "Unknown"
+msgstr "未知"
+
+msgid "Sent to an unknown recipient"
+msgstr "已发送给未知收件人"
+
+msgid "Sending to an unknown recipient failed"
+msgstr "发送给未知收件人失败"
+
 
 msgid "Not sent"
 msgstr "发送失败"
