@@ -379,21 +379,68 @@ def check_editable_page(key, source, problems):
 
 
 def check_doc_page(key, source, problems):
-    """The document page hands its bytes to JSZip, not a Blob.
+    """The document page hands its bytes to JSZip and keeps its Blobs local.
 
     **The host's content rule list blocks Blob/FileReader reads** (#3502):
     in the app's own WKWebView, `new Blob([data]).arrayBuffer()` rejects with
     `NotReadableError: The I/O read operation failed.` under the rule list and
-    works without it. JSZip takes a Uint8Array directly, so the page must not
-    construct a Blob for the document input. A picture inside the document
-    still uses FileReader (docx-preview's own path), which is why this check
-    is about the document bytes and not a claim that images render.
+    works without it. So the page must not give docx-preview a Blob for the
+    document, and the only Blob reading it does -- docx-preview's own picture
+    path -- must be the page's local `local-blob.js`, which answers an
+    ArrayBuffer or a `data:` URL and never a `blob:` URL.
     """
     code = strip_comments(source)
     if "new Blob(" in code:
         problems.append(f"{key}: the page gives docx-preview a Blob; the content rule list makes Blob/FileReader reads fail")
     if "renderAsync(data" not in code:
         problems.append(f"{key}: the page does not hand its bytes straight to docx.renderAsync")
+    if "local-blob.js" not in code:
+        problems.append(f"{key}: the page does not load local-blob.js, so an embedded picture would stay empty")
+    if "__localBlob" not in code:
+        problems.append(f"{key}: local-blob.js is not the local byte holder this check expects")
+    if "blob:" in code:
+        problems.append(f"{key}: page code builds a blob: URL; the CSP must keep naming data: only")
+
+
+def check_no_blob_permission(problems):
+    """The host's two doors stayed shut while the page fixed itself.
+
+    **This patch changes no host file and no CSP.** The content rule list
+    still blocks every scheme but the page's own, the plugin-page CSP still
+    names `data:` as the only image/font shape and `connect-src 'none'`, and
+    neither policy mentions `blob:`. A future change that opens either door
+    has to come past this check and say why.
+    """
+    mac = ROOT / "macos/Sources/Features/Preview/PreviewPluginPage.swift"
+    win = ROOT / "windows/host/src/preview_page.rs"
+    rules = ROOT / "macos/Sources/Features/Preview/PluginWebView.swift"
+    try:
+        mac_text = mac.read_text(encoding="utf-8")
+        win_text = win.read_text(encoding="utf-8")
+        rules_text = rules.read_text(encoding="utf-8")
+    except OSError as e:
+        problems.append(f"host policy files unreadable ({e})")
+        return
+    for name, text, needle in (
+        ("macOS", mac_text, "static let policy = ["),
+        ("Windows", win_text, "fn page_csp("),
+    ):
+        at = text.find(needle)
+        if at < 0:
+            problems.append(f"{name}: could not find the plugin-page policy")
+            continue
+        end = text.find("\n}", at)
+        block = text[at:end if end > 0 else at + 2000]
+        for required in ("img-src 'self' data:", "font-src 'self' data:", "connect-src 'none'"):
+            if required not in block:
+                problems.append(f"{name}: plugin-page policy lost {required!r}")
+        if "blob:" in block:
+            problems.append(f"{name}: plugin-page policy now mentions blob: -- the CSP must keep naming data: only")
+    at = rules_text.find("private static func blockEverythingElse")
+    if at < 0:
+        problems.append("macOS: could not find blockEverythingElse")
+    elif "^blob:" in rules_text[at:at + 1200]:
+        problems.append("macOS: the content rule list now lets blob: through; this patch must not widen it")
 
 
 def check_bundles(problems):
@@ -477,6 +524,23 @@ def main():
             check_editable_page(key, source, problems)
         elif key == "view-doc":
             check_doc_page(key, source, problems)
+
+    # The local Blob reader is view-doc's alone; every other page must not
+    # have it, and the host's doors must stay where they were.
+    for key in keys:
+        path = PLUGINS / key / "plugin.json"
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (manifest.get("preview") or {}).get("render") != "page":
+            continue
+        if key == "view-doc":
+            continue
+        src, why = page_source(key, manifest)
+        if not why and "local-blob" in src:
+            problems.append(f"{key}: loads view-doc's local Blob reader; it is that page's alone")
+    check_no_blob_permission(problems)
 
     bundles = check_bundles(problems)
 

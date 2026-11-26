@@ -29,6 +29,17 @@
   data:`, `connect-src 'none'`) is the second line, not the only one: a
   removed attribute makes no request at all.
 
+  **Its Blobs are local bytes, not platform reads.** The host's plugin-page
+  content rule list blocks every URL but the page's own schemes, and WebKit
+  applies it to `Blob`/`FileReader` too (`NotReadableError: The I/O read
+  operation failed.`, measured in the app's own WKWebView). `local-blob.js`
+  is loaded before the vendor scripts and replaces those two APIs **in this
+  page only** with a holder for bytes the page already has: an ArrayBuffer
+  or a `data:` URL, never a `blob:` URL and never a request. That is what
+  lets docx-preview's own picture path work without widening the CSP, the
+  host's rule list, or any other plugin. External targets the document
+  names are still stripped and still make no request.
+
   **Macros do not run.** This is a JavaScript renderer of the document's
   XML; a `.docm` is read as its parts, and its vbaProject is never executed.
   What the page cannot promise is Word's own layout: headers, footers and
@@ -108,6 +119,7 @@
   <div class="empty" id="empty"></div>
 </main>
 
+<script src="local-blob.js"></script>
 <script src="vendor/jszip.min.js"></script>
 <script src="vendor/docx-preview.min.js"></script>
 <script>
@@ -278,12 +290,12 @@
     // app's own WKWebView, 2026-11-27, #3502). JSZip takes an ArrayBuffer or
     // Uint8Array directly and then never asks FileReader for the zip.
     //
-    // This does **not** rescue a picture inside the document: docx-preview
-    // turns each image into a Blob and reads it with FileReader, so under
-    // the rule list an image stays empty until the host lets `blob:` through
-    // (measured: with a `^blob:` allow rule the same image renders as a
-    // `data:` URL). The document's text, tables, headers and notes do not
-    // depend on that path and are what this change fixes.
+    // **Pictures are handled by `local-blob.js`, loaded before the vendor
+    // scripts.** docx-preview creates a Blob per embedded image and reads it
+    // with FileReader; that file is a pure-JS byte holder for exactly those
+    // blobs, so the image becomes a `data:` URL without any `blob:`, any
+    // network request, or any host rule change. The CSP still names data: as
+    // the only image shape and still forbids the network.
     await docx.renderAsync(data, bodyHost, styleHost, {
       className: "docx",
       inWrapper: true,

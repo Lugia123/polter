@@ -97,19 +97,34 @@ harness 里 `blobAb` 仍然是 `err:NotReadableError...`，即**页面已经绕�
 那条坏路**。静态闸：`view-doc` 页面不得出现 `new Blob(`，且必须有
 `renderAsync(data`；地板：改回 Blob → 红。
 
-### 修复 B（宿主，未动，需批准）
+### 修复 C（页面内，view-doc 独占，已做 —— 取代宿主放行）
 
-**在插件页的内容规则表里放行 `^blob:`**。测过：同一张带一张图片的 docx，
-`rules` 下图片 `src=""`、`naturalWidth=0`；`rules-blob` 下是
-`data:image/png;base64,...|2`。这是本地、页面自造的内存 blob，不放行任何
-网络；但它是两端共用的宿主安全边界，**没有批注我不改**。若批准，mac 是
-`PluginWebView.blockEverythingElse` 追加一条规则；Windows 对应处需要测试席
-确认。
+**`plugins/view-doc/page/local-blob.js`**，在 vendor 脚本**之前**加载：
 
-**当前状态（诚实边界）**：修复 A 之后，文档的文字/表格/页眉/脚注正常；
-**图片仍空**，因为 docx-preview 内部对图片自己造 Blob + FileReader，页面
-不能替它换。两张负读数样本都是纯文字，修复 A 覆盖它们；带图片的文档要等
-修复 B（或换渲染路径）。
+- 把本页的 `Blob` / `FileReader` 换成**纯 JS 的本地字节持有者**：bytes 来自
+  文档自己的 zip，`arrayBuffer()` 直接给副本，`readAsDataURL()` 给
+  `data:<type>;base64,...`，`URL.createObjectURL` 对本页 Blob 也回 data
+  URL、`revokeObjectURL` 是空操作。**不造 `blob:` URL、不发请求、不读盘。**
+- docx-preview 对图片的 `new Blob(...)` + FileReader 于是走本地实现，图片
+  变成 `data:` URL；CSP 的 `img-src 'self' data:` 已经允许它。
+- **只有 view-doc 加载这个文件**；宿主 CSP、内容规则表、其他插件一个字
+  未改。
+
+复测（同一个 `rules` harness，即宿主规则表在场）：
+
+| 模式 | 文档 | 内嵌图片 |
+| --- | --- | --- |
+| 修复 A（传 Uint8Array） | 2 节点 | `src=""`，`naturalWidth=0` |
+| 修复 A + local-blob.js | 2 节点 | **`data:image/png;base64,…`，`naturalWidth=2`** |
+| 外部图片 docx（`http://127.0.0.1:8765/ext.png`） | 2 节点 | `src=""`，**服务端日志 0 行**（curl 对照 200 有日志） |
+
+**修复 B（宿主放行 `^blob:`）不再需要，未采用。** 若将来要放开，仍走审批；
+本片证明页面层可以只靠自己。
+
+**安全边界**：本片没有改任何宿主文件、CSP 或内容规则表；`local-blob.js`
+代码里没有 `fetch`/XHR/WebSocket/beacon/eval，也没有 `"blob:"` 字面量
+（Node 测试与静态闸都钉住）。外部图片被消毒器去掉 `src`、CSP 与规则表再挡
+一次，负对照证明 0 请求。
 
 ---
 
@@ -161,8 +176,9 @@ harness 里 `blobAb` 仍然是 `err:NotReadableError...`，即**页面已经绕�
 ```
 node --test tools/csv-preview/scan.test.cjs \
            tools/csv-preview/save.test.cjs \
-           tools/csv-preview/render-queue.test.cjs     # 40 pass / 0 fail
-三个空过滤基线各 1 pass
+           tools/csv-preview/render-queue.test.cjs \
+           tools/doc-preview/local-blob.test.cjs        # 47 pass / 0 fail
+四个空过滤基线各 1 pass
 python3 tools/the-preview-pages-are-read-only.py       # 6 页 / 3 bundle ok
 python3 tools/every-shipped-plugin-string-has-chinese.py  # ok
 python3 tools/the-files-a-plugin-names-can-be-started.py  # ok
@@ -176,7 +192,15 @@ zig fmt --check src/build/GhosttyResources.zig         # ok
   `never uses 'renderQueue.request'`；
 - `view-doc` 再造 Blob → `gives docx-preview a Blob` +
   `does not hand its bytes straight to docx.renderAsync`；
-- 绕过 `proposalFailure` → `never uses 'PolterCSVSave.proposalFailure'`。
+- 绕过 `proposalFailure` → `never uses 'PolterCSVSave.proposalFailure'`；
+- 去掉 `local-blob.js` 的 `<script>` → `does not load local-blob.js`；
+- 页面代码里加一个 `"blob:"` 字面量 → `builds a blob: URL`；
+- 其他插件加载 `local-blob.js` → `loads view-doc's local Blob reader; it is that page's alone`；
+- mac CSP 的 `img-src` 加 `blob:` → `plugin-page policy now mentions blob:`；
+- mac 内容规则表加 `^blob:` → `content rule list now lets blob: through`。
+
+local-blob 自身 4 条地板：data URL 改成 `blob:`、`slice` 忽略 end、
+`install` 不换 FileReader、base64 丢首字节 —— 各红到对应断言。
 
 WKWebView 读数（探针，本机，`covered`/`rules` 模式）：
 
@@ -184,8 +208,10 @@ WKWebView 读数（探针，本机，`covered`/`rules` 模式）：
   `rowCount 4, cellCount 12, bodyStyleH "88px", raf 1`。
 - DOCX rules（`sample.docx`）：修复前 `documentChildren 0`，页面显示
   `The I/O read operation failed.`；修复后 `documentChildren 2`，无错误。
-- DOCX rules + 图片：文字正常，图片 `src=""`（修复 B 之前如实记录）；
-  rules-blob：图片 `data:image/png;base64,...|2`。
+- DOCX rules + 图片：加 `local-blob.js` 后 `src="data:image/png;base64,…"`,
+  `naturalWidth=2`；不加时 `src=""`、0。
+- 外部图片 docx（本机 HTTP 8765）：页面 `src=""`，服务端 **0 请求**；
+  同一服务 curl 对照 200 且日志有行。
 
 ## 5. 给 mac 测试席的复验（候选重新出包后）
 
@@ -193,8 +219,8 @@ WKWebView 读数（探针，本机，`covered`/`rules` 模式）：
    `fig`；即使把 Polter 窗口放到别的窗口后面再切回来，行也在（同步首绘）。
 2. CSV Edit → 点一个格 → 输入 → Enter；保存/离开按原验收。
 3. DOCX：`sample.docx` 与 textutil 生成的 `sample2.docx` 都要正常显示文字，
-   不再出现 `The I/O read operation failed.`；带图片的 docx 在修复 B 之前
-   **图片为空**是已知边界，不要记成新回归。
+   不再出现 `The I/O read operation failed.`；带内嵌图片的 docx 图片要显示
+   （`data:` 来源）；带外部图片的 docx 不显示、机器上抓不到请求。
 4. read-only：`chmod 0444` 一个 CSV → 打开即显示「只读：文件是只读的
    （没有写权限）」，没有编辑按钮；打开后 `chmod 0444` 再保存 → 显示
    「这个文件是只读的；保存没有进行，没有写入任何字节」，文件字节不变，
@@ -211,6 +237,8 @@ WKWebView 读数（探针，本机，`covered`/`rules` 模式）：
 | `plugins/view-doc/page/index.html` | `renderAsync(data)`，不再造 Blob |
 | `tools/csv-preview/render-queue.test.cjs` **新** | 4 条调度测试 |
 | `tools/csv-preview/save.test.cjs` | read-only/未授权绝不 “written” |
-| `tools/the-preview-pages-are-read-only.py` | 首绘/Blob/read-only 映射三条新判据 |
+| `plugins/view-doc/page/local-blob.js` **新** | view-doc 独占的本地 Blob/FileReader（data: URL，无 blob:/网络） |
+| `tools/doc-preview/local-blob.test.cjs` **新** | 7 条：字节往返、slice、data URL、install、base64、无网络 |
+| `tools/the-preview-pages-are-read-only.py` | 首绘/Blob/read-only 映射/local-blob 独占/宿主 CSP 与规则表未放宽 |
 | `tools/build-preview-fixes-3502/wk-preview-probe.swift` **新** | 可复现的 WKWebView 探针（手动，不进 CI） |
 | `tools/build-preview-fixes-3502/FROZEN.txt` **新** | 本片增量清单 |
