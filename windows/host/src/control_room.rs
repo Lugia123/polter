@@ -2116,19 +2116,19 @@ fn workdirs_ask_draft(hwnd: HWND, path: &str, leave: impl FnOnce() + 'static) ->
         return true;
     }
     let frame = unsafe { GetAncestor(hwnd, GA_ROOT) };
-    let buttons = vec![
-        workdirs_scene::msg::SAVE.to_string(),
-        workdirs_scene::msg::DISCARD.to_string(),
-        workdirs_scene::msg::CANCEL.to_string(),
-    ];
+    // **Through the catalogue, not the crate's plain constants** (task
+    // 3492): the workdirs page's own words are deliberately not in `po/`,
+    // and these four are the host's prompt. A literal is what `xgettext`
+    // extracts (`--keyword=tr`); a constant would not be.
+    let buttons = vec![tr("Save"), tr("Discard Changes"), tr("Cancel")];
     // The last button is the one that does nothing and the one Return
     // presses; in the message-box fallback OK is the first (Save), which
     // keeps the text too.
     let answer = crate::projects_ui::ask_with_default(
         frame,
         "[workdirs]",
-        workdirs_scene::msg::UNSAVED_MAIN,
-        workdirs_scene::msg::UNSAVED_BODY,
+        &tr("This file has unsaved changes."),
+        &tr("If you close it or switch away, the changes will be lost."),
         &buttons,
         2,
         true,
@@ -2320,15 +2320,20 @@ fn workdirs_tab_menu(hwnd: HWND, x: i32, y: i32) -> bool {
             let flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
             let _ = AppendMenuW(menu, flags, id, PCWSTR(wide(label).as_ptr()));
         };
-        item(1, workdirs_scene::msg::CLOSE_TAB, true);
-        item(2, workdirs_scene::msg::CLOSE_OTHERS, count > 1);
-        item(3, workdirs_scene::msg::CLOSE_RIGHT, index + 1 < count);
-        item(4, workdirs_scene::msg::CLOSE_ALL, true);
+        // **Literal msgids at the point of use** (task 3492): `xgettext`
+        // runs with `--keyword=tr`, so `tr("Close Tab")` reaches the
+        // catalogue and `tr(SOME_CONST)` does not. These are the mac tab
+        // menu's own words, so one translation serves both hosts.
+        item(1, &tr("Close Tab"), true);
+        item(2, &tr("Close Others"), count > 1);
+        item(3, &tr("Close to the Right"), index + 1 < count);
+        item(4, &tr("Close All"), true);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        item(5, if pinned { workdirs_scene::msg::UNPIN } else { workdirs_scene::msg::PIN }, true);
+        let pin = if pinned { tr("Unpin") } else { tr("Pin") };
+        item(5, &pin, true);
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        item(6, workdirs_scene::msg::COPY_PATH, true);
-        item(7, workdirs_scene::msg::SHOW_IN_EXPLORER, true);
+        item(6, &tr("Copy Path"), true);
+        item(7, &tr("Show in Explorer"), true);
         let mut at = POINT { x, y };
         let _ = ClientToScreen(hwnd, &mut at);
         let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, hwnd, None);

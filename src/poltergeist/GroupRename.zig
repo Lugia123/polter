@@ -1902,7 +1902,16 @@ test "#1276: a lock file nobody holds is not a lock, whatever it says" {
     // that is this very process, and a time of a moment ago.
     const lock_path = try std.fs.path.join(alloc, &.{ state, lock_name });
     defer alloc.free(lock_path);
-    const mine = try std.fmt.allocPrint(alloc, "{d} {d}\n", .{ @as(u32, @intCast(std.c.getpid())), @as(i64, 1_800_000_000_000) });
+    // **The same platform split the holder uses** (`Run.ownPid`): on
+    // Windows `std.c.pid_t` is a process HANDLE (`*anyopaque`), so
+    // `@intCast(std.c.getpid())` is not a number there. The fixture still
+    // writes a stable decimal pid, which is what the lock file's first
+    // field is.
+    const own_pid: u32 = if (builtin.os.tag == .windows)
+        std.os.windows.GetCurrentProcessId()
+    else
+        @intCast(std.c.getpid());
+    const mine = try std.fmt.allocPrint(alloc, "{d} {d}\n", .{ own_pid, @as(i64, 1_800_000_000_000) });
     defer alloc.free(mine);
     for ([_][]const u8{ "2000000000 1\n", mine, "garbage" }) |content| {
         try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = lock_path, .data = content });

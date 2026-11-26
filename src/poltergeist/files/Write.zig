@@ -251,6 +251,41 @@ fn failedWrite(path: []const u8, e: anyerror) Outcome(Committed) {
     return .{ .failed = .{ .write_failed = @errorName(e) } };
 }
 
+// ------------------------------------------------------- permissions
+
+/// `FILE_ATTRIBUTE_READONLY` (`winnt.h`, 0x00000001). **Written as a number,
+/// not read from `std.os.windows`**: Zig 0.16's `Permissions.readOnly` and
+/// `setReadOnly` name `windows.FILE_ATTRIBUTE_READONLY`, which the standard
+/// library does not define, so **calling either method is a compile error on
+/// a Windows target** (measured with `zig build test` for
+/// `x86_64-windows.win10_rs4-gnu`: `File.zig:351` and `:357`). The attribute
+/// is stable in `winnt.h`; the local helpers below are the one answer for
+/// the product and the tests.
+const windows_readonly_attribute: u32 = 0x00000001;
+
+/// Whether the platform says this file is explicitly read-only. POSIX: no
+/// write bit for any class (`0444`); Windows: `FILE_ATTRIBUTE_READONLY`.
+/// Targets with no permission bits (WASI) never are.
+pub fn explicitlyReadOnly(p: Io.File.Permissions) bool {
+    const tag = @import("builtin").os.tag;
+    if (tag == .windows) return @intFromEnum(p) & windows_readonly_attribute != 0;
+    if (tag == .wasi) return false;
+    return @intFromEnum(p) & 0o222 == 0;
+}
+
+/// The same permissions with the read-only bit set (`true`) or all write bits
+/// enabled (`false`). **For the platform's value; the product never sets
+/// permissions to read-only.** POSIX's `false` enables every class, as
+/// `Permissions.setReadOnly(false)` would; tests use it on files they made.
+pub fn withReadOnly(p: Io.File.Permissions, read_only: bool) Io.File.Permissions {
+    const tag = @import("builtin").os.tag;
+    if (tag == .wasi) return p;
+    const bits = @intFromEnum(p);
+    const Int = @TypeOf(bits);
+    const mask: Int = if (tag == .windows) windows_readonly_attribute else 0o222;
+    return @enumFromInt(if (read_only) bits & ~mask else bits | mask);
+}
+
 // ------------------------------------------------------------ reading
 
 fn load(arena: Allocator, io: Io, target: Target, path: []const u8, reopen: bool) Allocator.Error!Outcome(Disk) {
@@ -290,7 +325,7 @@ fn load(arena: Allocator, io: Io, target: Target, path: []const u8, reopen: bool
     // result would look untouched while the person's bytes replaced it.
     // `load` is the one door `begin`, `propose` and `commit` all come
     // through, so the check is here and re-made on every one of them.
-    if (st.permissions.readOnly()) return .{ .failed = .read_only };
+    if (explicitlyReadOnly(st.permissions)) return .{ .failed = .read_only };
     const name = std.fs.path.basename(real.path);
     if (st.size > Text.edit_limit) return .{ .failed = .{ .not_editable = .too_big } };
     const bytes = Io.Dir.cwd().readFileAlloc(io, real.path, arena, .limited(Text.edit_limit + 1)) catch |e| switch (e) {
@@ -430,7 +465,7 @@ fn writeAtomic(io: Io, path: []const u8, bytes: []const u8, permissions: ?Io.Fil
         // `commit` loaded it; if it is read-only now, the temporary file is
         // not renamed over it and the caller is told which change it was.
         const now = Io.Dir.cwd().statFile(io, path, .{}) catch return error.ChangedUnderneath;
-        if (now.permissions.readOnly()) return error.ReadOnly;
+        if (explicitlyReadOnly(now.permissions)) return error.ReadOnly;
         if (!unchanged(io, path, v)) return error.ChangedUnderneath;
     }
     switch (mode) {
@@ -448,7 +483,7 @@ fn unchanged(io: Io, path: []const u8, v: Version) bool {
     // read-only now, renaming over it would be the same bypass this check
     // exists to narrow. The answer is `ChangedUnderneath`, which `commit`
     // turns into a new proposal and no write.
-    if (st.permissions.readOnly()) return false;
+    if (explicitlyReadOnly(st.permissions)) return false;
     return st.size == v.size and @as(i128, st.mtime.nanoseconds) == v.mtime_ns;
 }
 
@@ -502,7 +537,7 @@ const Fixture = struct {
     fn readOnly(f: *Fixture, sub: []const u8) !void {
         var file = try f.tmp.dir.openFile(testing.io, sub, .{});
         defer file.close(testing.io);
-        try file.setPermissions(testing.io, Io.File.Permissions.default_file.setReadOnly(true));
+        try file.setPermissions(testing.io, withReadOnly(Io.File.Permissions.default_file, true));
     }
 
     fn open(f: *Fixture, rel: []const u8) !Disk {
@@ -657,9 +692,9 @@ test "2562 C3: permissions are the file's" {
 }
 
 test "3493: read-only is the platform's own attribute" {
-    const ro = Io.File.Permissions.default_file.setReadOnly(true);
-    try testing.expect(ro.readOnly());
-    try testing.expect(!Io.File.Permissions.default_file.setReadOnly(false).readOnly());
+    const ro = withReadOnly(Io.File.Permissions.default_file, true);
+    try testing.expect(explicitlyReadOnly(ro));
+    try testing.expect(!explicitlyReadOnly(withReadOnly(Io.File.Permissions.default_file, false)));
 }
 
 test "3493: a read-only file is not opened for editing, and its bytes are untouched" {

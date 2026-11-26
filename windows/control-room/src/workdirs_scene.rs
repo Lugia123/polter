@@ -88,27 +88,11 @@ pub mod msg {
     /// files (task 3492 diagnosis).
     pub const TOO_WIDE: &str = "This directory is too wide to read from.";
 
-    // The workbench tab's menu and its unsaved question (task 3492).
-    // **Plain constants**, like the rest of this page's words: none of them
-    // is in `po/`, and marking them `n_` would fail the crate's fixture
-    // with no way to fix it from this task (`msg`'s header). They are
-    // English on a Chinese machine exactly as this page's other words are.
-    pub const CLOSE_TAB: &str = "Close Tab";
-    pub const CLOSE_OTHERS: &str = "Close Others";
-    pub const CLOSE_RIGHT: &str = "Close to the Right";
-    pub const CLOSE_ALL: &str = "Close All";
-    pub const PIN: &str = "Pin";
-    pub const UNPIN: &str = "Unpin";
-    pub const COPY_PATH: &str = "Copy Path";
-    pub const SHOW_IN_EXPLORER: &str = "Show in Explorer";
-    pub const UNSAVED_MAIN: &str = "This file has unsaved changes.";
-    pub const UNSAVED_BODY: &str =
-        "Switching away or closing it will lose them. Save, discard them, or cancel.";
-    pub const DISCARD: &str = "Discard Changes";
-    pub const SAVE: &str = "Save";
-    pub const CANCEL: &str = "Cancel";
-    pub const SAVING_NOT_YET: &str =
-        "Saving from this preview is not built yet, so nothing was discarded.";
+    // The workbench tab's menu and its unsaved question are the **host's**
+    // (task 3492): `control_room.rs` calls `tr("…")` with literals, because
+    // `xgettext` runs with `--keyword=tr` and only a literal reaches `po/`.
+    // This page keeps no copy of those words -- the workdirs page's own
+    // words remain plain/English, as `msg`'s header says.
 }
 
 /// Sizes, in points, from the design (`files4.css` / `files3.css` /

@@ -687,7 +687,7 @@ const Fixture = struct {
     fn readOnly(f: *Fixture, sub: []const u8) !void {
         var file = try f.tmp.dir.openFile(testing.io, sub, .{});
         defer file.close(testing.io);
-        try file.setPermissions(testing.io, Io.File.Permissions.default_file.setReadOnly(true));
+        try file.setPermissions(testing.io, Write.withReadOnly(Io.File.Permissions.default_file, true));
     }
 
     fn parse(f: *Fixture, text: []const u8) !std.json.Value {
