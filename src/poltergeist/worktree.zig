@@ -5129,7 +5129,7 @@ test "worktree: 补做的 closeout（无请求的 orphan）做完后，round 把
 test "worktree: seatTerminals：成员先 leave（id 置 nobody）再算，坐过座位的终端仍在名单里" {
     var t: Tasks = .init(testing.allocator, .{});
     defer t.deinit();
-    const id = try t.create("polter", "squad", .other);
+    const id = try t.createLegacy("polter", "squad", .other);
     try t.join(id, "dev", "developer", 0xa1, "", 0, true);
     try t.join(id, "test", "tester", 0xb2, "", 0, false);
     // What `closeTask` does before it asks who is standing.

@@ -1,0 +1,34 @@
+# 第三片冻结清单（任务 #3498 / #3502 返工：CSV 首绘、DOCX Blob、read-only 映射）
+
+- 冻结日期：2026-11-27
+- 树：worktree `wt-3498`，HEAD `6164ea8261402ecfca82a39f8b08ea735940af01`
+- 第一、二批 `tools/build-preview-batch{1,2}/FROZEN.txt` **原样保留**；本文件是它们之后的增量，
+  下列文件的旧哈希由本文件取代。未 add/commit。
+- 重跑：
+  ```sh
+  node --test tools/csv-preview/scan.test.cjs tools/csv-preview/save.test.cjs tools/csv-preview/render-queue.test.cjs
+  node --test --test-name-pattern=zz-nothing-matches tools/csv-preview/render-queue.test.cjs
+  python3 tools/the-preview-pages-are-read-only.py
+  python3 tools/every-shipped-plugin-string-has-chinese.py
+  python3 tools/the-files-a-plugin-names-can-be-started.py
+  swiftc -O -framework WebKit -framework AppKit tools/build-preview-fixes-3502/wk-preview-probe.swift -o /tmp/probe
+  ```
+
+## 改动的文件
+
+```
+3652de6d774503e834d68a0d2dfb3e294d1e2e6d91167a746da0c156fc245725  plugins/view-csv/page/index.html
+374451070cd41b3e5dff787e727089c561a76e8b8777eff35fbfd149b990b1d5  plugins/view-doc/page/index.html
+1f7f822edb53e6f19037e368e5ebdb67436a767ccc2c36e4fa7cc85c5ac2150d  tools/the-preview-pages-are-read-only.py
+5ccaf872471e51bf890facc9fe046fbd40184127abf43810cdb246cf8f417921  plugins/view-csv/page/save-model.js
+7772cdf270dd351f327cf9c90de740b0ff5d3f881d1beabac469b15b61677d78  tools/csv-preview/save.test.cjs
+```
+
+## 新增的文件
+
+```
+10eac4c5ba9f76316db435a5d13fae50b97d983b9e3435b247866ffe9bc44104  plugins/view-csv/page/render-queue.js
+4f8d8134344301765c7c245a04a5639712e4bfd986f4d9480aef80653aa26d41  tools/csv-preview/render-queue.test.cjs
+1539f79d2456d281d14db12fccc97ad4787d498791a037285ef413b806e3958f  tools/build-preview-fixes-3502/FIXES.md
+eca50f16c8d91636f265f48a1262ef5b6c6c753915c874108826ac1941f585b8  tools/build-preview-fixes-3502/wk-preview-probe.swift
+```

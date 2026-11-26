@@ -540,6 +540,7 @@ fn failedJson(arena: Allocator, f: Write.Failure) Allocator.Error![]const u8 {
         .refuse => "refuse",
         .not_editable => "not_editable",
         .mixed_eol => "mixed_eol",
+        .read_only => "read_only",
         .unreadable => "unreadable",
         .write_failed => "write_failed",
     };
@@ -679,6 +680,16 @@ const Fixture = struct {
         return f.tmp.dir.readFileAlloc(testing.io, sub, f.a(), .limited(1 << 24));
     }
 
+    /// Make a file explicitly read-only; `setReadOnly` is POSIX's 0o444 and
+    /// Windows' `FILE_ATTRIBUTE_READONLY`. The file-backed tests skip Windows
+    /// (the attribute-on-a-handle case is the test seat's), the code path is
+    /// the same.
+    fn readOnly(f: *Fixture, sub: []const u8) !void {
+        var file = try f.tmp.dir.openFile(testing.io, sub, .{});
+        defer file.close(testing.io);
+        try file.setPermissions(testing.io, Io.File.Permissions.default_file.setReadOnly(true));
+    }
+
     fn parse(f: *Fixture, text: []const u8) !std.json.Value {
         return std.json.parseFromSliceLeaky(std.json.Value, f.a(), text, .{});
     }
@@ -759,6 +770,45 @@ test "3493: resolve says why the ticket's own file cannot be edited" {
     try testing.expect(!r.object.get("editable").?.bool);
     try testing.expectEqualStrings("it is not text", r.object.get("not_editable").?.string);
     try testing.expect(r.object.get("version").? == .null);
+}
+
+test "3493: a read-only file is not editable, and the reason is the page's" {
+    if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("w/ro.txt", "keep\n");
+    try f.readOnly("w/ro.txt");
+    const v = try f.open("ro.txt", .file);
+    const info = v.object.get("info").?.object;
+    try testing.expect(!info.get("editable").?.bool);
+    try testing.expect(info.get("version").? == .null);
+    try testing.expect(std.mem.indexOf(u8, info.get("not_editable").?.string, "read-only") != null);
+    // Binding the editor does not make the file writable; the text-level
+    // reason still wins.
+    const t = tokenOf(v);
+    try f.bindEdit(t);
+    const p = try f.parse(try f.t.propose(f.a(), t, "changed\n", ""));
+    try testing.expectEqualStrings("not_editable", p.object.get("refused").?.string);
+    try testing.expectEqualStrings("keep\n", try f.get("w/ro.txt"));
+}
+
+test "3493: a file made read-only between propose and commit fails as read_only" {
+    if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("w/a.txt", "keep\n");
+    const v = try f.open("a.txt", .file);
+    const t = tokenOf(v);
+    try f.bindEdit(t);
+    const ver = v.object.get("info").?.object.get("version").?.string;
+    const p = try f.parse(try f.t.propose(f.a(), t, "changed\n", ver));
+    try testing.expect(p.object.get("proposal_id") != null);
+    try f.readOnly("w/a.txt");
+    const c = try f.parse(try f.t.commit(f.a(), p.object.get("proposal_id").?.string, &.{}, false));
+    try testing.expectEqualStrings("failed", c.object.get("status").?.string);
+    try testing.expectEqualStrings("read_only", c.object.get("failure").?.string);
+    try testing.expect(std.mem.indexOf(u8, c.object.get("why").?.string, "read-only") != null);
+    try testing.expectEqualStrings("keep\n", try f.get("w/a.txt"));
 }
 
 test "3493: only a ticket bound to an editing plugin can propose, and the binding names the key" {

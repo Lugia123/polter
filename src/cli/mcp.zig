@@ -585,6 +585,17 @@ fn parentLeft(started: std.posix.pid_t, now: std.posix.pid_t) bool {
     return now != started;
 }
 
+/// A `pid_t` for a test to compare, in whatever shape the platform gives
+/// that type. **On Windows it is a process handle (`*anyopaque`)**, so an
+/// integer literal in the test below would not coerce; this is the same
+/// value, expressed the way the type is on the build's own target.
+fn testPid(n: usize) std.posix.pid_t {
+    return switch (@typeInfo(std.posix.pid_t)) {
+        .pointer => @ptrFromInt(n),
+        else => @intCast(n),
+    };
+}
+
 /// `,"identity":{"pid":…,"env":{…}}` for the `auth` request: what this
 /// sidecar can say of the program that started it, so that an agent CLI
 /// started by hand -- no hooks, nothing else to go on -- can be recognised
@@ -3152,9 +3163,9 @@ test "mcp: initialize promises listChanged, or the notification is never heard" 
 
 test "mcp: a sidecar whose parent is gone sees it (task 1667)" {
     // Re-parented to launchd or init: gone.
-    try std.testing.expect(parentLeft(4242, 1));
+    try std.testing.expect(parentLeft(testPid(4242), testPid(1)));
     // Still its own.
-    try std.testing.expect(!parentLeft(4242, 4242));
+    try std.testing.expect(!parentLeft(testPid(4242), testPid(4242)));
 }
 
 test "mcp: the identity carries this sidecar's own pid, Windows included (task 1749)" {

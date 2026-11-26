@@ -407,6 +407,7 @@
       readOnly: "This preview is read-only; no editing plugin claimed this file.",
       noSaveBridge: "This host cannot confirm a write, so nothing can be saved here.",
       saveFailed: "It could not be written: {Why}",
+      readOnlySave: "This file is read-only; nothing was written.",
       noChange: "There is nothing to write.",
       owned: "UTF-8"
     },
@@ -435,6 +436,7 @@
       readOnly: "这个预览是只读的；没有编辑插件认领这个文件。",
       noSaveBridge: "这个宿主还不能确认写入，所以这里存不了盘。",
       saveFailed: "没法写入：{Why}",
+      readOnlySave: "这个文件是只读的；没有写入。",
       noChange: "没有可写入的改动。",
       owned: "UTF-8"
     }
@@ -720,7 +722,11 @@
     try {
       var p = await polter.propose(doc.text, doc.baseVersion || "");
       if (!p || typeof p !== "object" || p.status === "failed") {
-        showNotice(say("saveFailed", { Why: (p && (p.why || p.failure)) || "refused" }), true);
+        // A read-only file is a refusal, not a conflict and not a save.
+        var failedReadOnly = p && p.failure === "read_only";
+        showNotice(say(failedReadOnly ? "readOnlySave" : "saveFailed", {
+          Why: (p && (p.why || p.failure)) || "refused"
+        }), true);
         return null;
       }
       doc.proposal = p;
@@ -773,7 +779,10 @@
       showNotice(say("changed"), true);
       return false;
     }
-    showNotice(say("saveFailed", { Why: (answer && (answer.why || answer.failure)) || "refused" }), true);
+    var failedReadOnly = answer && answer.failure === "read_only";
+    showNotice(say(failedReadOnly ? "readOnlySave" : "saveFailed", {
+      Why: (answer && (answer.why || answer.failure)) || "refused"
+    }), true);
     return false;
   }
 

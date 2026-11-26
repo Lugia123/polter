@@ -32,8 +32,15 @@
   /// `Text.edit_limit`: the most an editor may be handed.
   var EDIT_LIMIT = 1024 * 1024;
 
-  /// The core's `NotEditable` words, which the page maps to sentences.
-  var NOT_EDITABLE = ["too_big", "binary", "not_whole", "not_utf8", "container"];
+  /// The reason words the page maps to sentences.
+  ///
+  /// The first five are `Text.NotEditable`'s. **`read_only` is not one of
+  /// those**: it is the answer for a file whose own permission says no
+  /// (`0444`, Windows' `FILE_ATTRIBUTE_READONLY`), which task 3493 reports as
+  /// `not_editable: "read_only"` on open and `failure: "read_only"` on
+  /// propose/commit. It is listed here so the page gives that reason a
+  /// sentence instead of "the core will not edit it".
+  var NOT_EDITABLE = ["too_big", "binary", "not_whole", "not_utf8", "container", "read_only"];
 
   /// The line endings of `text`, judged the way the core judges them:
   /// **every `\n` in the whole file**, whether it is a record separator or
@@ -137,6 +144,39 @@
     return null;
   }
 
+  /// Why a `propose` answer cannot be used, or null when it is a proposal.
+  ///
+  /// **`read_only` and `not_editable` are their own answers**, not a generic
+  /// failure: the person can act on "read-only" (change the permission or
+  /// stop trying), and the page must not dress it as a conflict or a success.
+  /// The core can say it two ways: `refused: "read_only"` when the ticket is
+  /// not an editor, and `status: "failed", failure: "read_only"` when the
+  /// file's own attribute says no (task 3493).
+  function proposalFailure(proposal) {
+    if (!proposal || typeof proposal !== "object") return "failed";
+    if (proposal.refused === "read_only" || proposal.failure === "read_only") return "read_only";
+    if (proposal.refused === "not_editable" || proposal.failure === "not_editable") return "not_editable";
+    if (proposal.refused || proposal.status === "failed" || proposal.status === "bad_choices") return "failed";
+    return null;
+  }
+
+  /// What a `confirmSave` answer means. **Only `written` is success**; the
+  /// read-only answers are named so the page can say why, and a page that
+  /// returned true for any other value would be lying about a write that
+  /// did not happen.
+  function confirmOutcome(answer) {
+    if (!answer || typeof answer !== "object") return "failed";
+    if (answer.refused === "read_only" || answer.failure === "read_only") return "read_only";
+    if (answer.refused === "not_editable" || answer.failure === "not_editable") return "not_editable";
+    switch (answer.status) {
+      case "written": return "written";
+      case "cancelled": return "cancelled";
+      case "changed": return "changed";
+      case "blocked": return "blocked";
+      default: return "failed";
+    }
+  }
+
   /// How many records and fields a person has actually changed. The table
   /// uses it for its own "unsaved" marker; it is never what decides whether
   /// a save happens (that is `serializeLF` differing from the base text).
@@ -168,6 +208,8 @@
     editableScope: editableScope,
     proposalSummary: proposalSummary,
     saveBlocked: saveBlocked,
+    proposalFailure: proposalFailure,
+    confirmOutcome: confirmOutcome,
     changeCount: changeCount,
     hasChanges: hasChanges
   };

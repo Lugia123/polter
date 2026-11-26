@@ -224,6 +224,7 @@ import {
       cancelled: "Nothing was written (cancelled).",
       changedAgain: "The file changed again while writing. Nothing was written; look at it again.",
       saveFailed: "It could not be written: {Why}",
+      readOnlySave: "This file is read-only; nothing was written.",
       noProposal: "There is nothing to write.",
       noSaveBridge: "This host cannot confirm a write, so nothing can be saved here.",
       editorUnavailable: "The editor could not be loaded, so this file is read-only here.",
@@ -264,6 +265,7 @@ import {
       cancelled: "没有写入（已取消）。",
       changedAgain: "写入时文件又变了。没有写入；请重新查看。",
       saveFailed: "没法写入：{Why}",
+      readOnlySave: "这个文件是只读的；没有写入。",
       noProposal: "没有可写入的改动。",
       noSaveBridge: "这个宿主还不能确认写入，所以这里存不了盘。",
       editorUnavailable: "编辑器加载失败，这里只能只读查看。",
@@ -636,7 +638,12 @@ import {
     try {
       var proposal = await polter.propose(state.text, state.baseVersion || "");
       if (!proposal || typeof proposal !== "object" || proposal.status === "failed") {
-        banner(say("saveFailed", { Why: (proposal && (proposal.why || proposal.failure)) || "refused" }), "problem");
+        // **A read-only file is a refusal, not a conflict and not a save.**
+        // The core's own sentence is shown; the label says what happened.
+        var failedReadOnly = proposal && proposal.failure === "read_only";
+        banner(say(failedReadOnly ? "readOnlySave" : "saveFailed", {
+          Why: (proposal && (proposal.why || proposal.failure)) || "refused"
+        }), "problem");
         state.reading = false;
         syncButtons();
         return null;
@@ -728,7 +735,10 @@ import {
       return false;
     }
     el.write.disabled = false;
-    banner(say("saveFailed", { Why: (answer && (answer.why || answer.failure)) || "refused" }), "problem");
+    var failedReadOnly = answer && answer.failure === "read_only";
+    banner(say(failedReadOnly ? "readOnlySave" : "saveFailed", {
+      Why: (answer && (answer.why || answer.failure)) || "refused"
+    }), "problem");
     return false;
   }
 

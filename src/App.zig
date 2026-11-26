@@ -4888,10 +4888,10 @@ const PageWorld = struct {
         _ = try app.resource_history.note(alloc, 0xa1, now, P.daylog.localOffsetMs(now), .warn1, 1 << 30, 6);
 
         // Its tasks: one being done by the worker, one closed.
-        const t1 = try app.tasks.create("web-app", "PATCH /api/tasks takes a list of ids", .feature);
+        const t1 = try app.tasks.createLegacy("web-app", "PATCH /api/tasks takes a list of ids", .feature);
         try app.tasks.assign(t1, 0xb1);
-        const t2 = try app.tasks.create("web-app", "List and filter", .feature);
-        try app.tasks.close(t2);
+        const t2 = try app.tasks.createLegacy("web-app", "List and filter", .feature);
+        try app.tasks.close(t2, "checked in the test");
     }
 
     fn deinit(self: *PageWorld) void {
@@ -17101,11 +17101,11 @@ test "1978: tasks taken up are written as reowned, with the session they went by
     app.task_log = try P.TaskLog.open(alloc, io, dir);
     defer app.task_log.?.deinit();
 
-    const mine = try app.tasks.create("build", "mine", .feature);
+    const mine = try app.tasks.createLegacy("build", "mine", .feature);
     try app.tasks.assign(mine, 0xa);
-    const done = try app.tasks.create("build", "done", .feature);
+    const done = try app.tasks.createLegacy("build", "done", .feature);
     try app.tasks.assign(done, 0xa);
-    try app.tasks.close(done);
+    try app.tasks.close(done, "checked in the test");
     try app.poltergeist_nudged.put(alloc, mine, {});
 
     var arena: std.heap.ArenaAllocator = .init(alloc);
@@ -17154,7 +17154,7 @@ test "squad: 终端被用户关掉 → taskTerminalGone 写 left，重放后那�
     app.task_log = try P.TaskLog.open(alloc, io, dir);
     defer app.task_log.?.deinit();
 
-    const id = try app.tasks.create("build", "squad work", .feature);
+    const id = try app.tasks.createLegacy("build", "squad work", .feature);
     try app.tasks.setSquad(id, "trio");
     try app.tasks.addSlot(id, "dev", "worker-dev");
     try app.tasks.addSlot(id, "test", "worker-test");
@@ -17208,7 +17208,7 @@ test "squad: joinSeat 入位走 takeSeat：新座位被做出来并写 joined；
     app.task_log = try P.TaskLog.open(alloc, io, dir);
     defer app.task_log.?.deinit();
 
-    const id = try app.tasks.create("build", "squad work", .feature);
+    const id = try app.tasks.createLegacy("build", "squad work", .feature);
     try app.tasks.setSquad(id, "trio");
     try app.tasks.addSlot(id, "dev", "worker-dev");
     var e: P.persona.Effective = undefined;

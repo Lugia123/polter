@@ -3421,9 +3421,9 @@ const World = struct {
 
     /// A task of `group` that `owner` has started.
     fn working(self: *World, group: []const u8, owner: Id, title: []const u8) !void {
-        const id = try self.tasks.create(group, title, .feature);
+        const id = try self.tasks.createLegacy(group, title, .feature);
         try self.tasks.assign(id, owner);
-        try self.tasks.setProgress(id, owner, .working);
+        try self.tasks.setProgress(id, owner, .working, "", "");
     }
 
     fn terminal(self: *World, id: Id, title: []const u8, tab: u64) !void {
@@ -4478,9 +4478,9 @@ test "ControlRoom snapshot: what deleting a group would take is counted for its 
     try testing.expectEqual(try w.chat.othersIn("billing"), row0.delete_cost.members);
     try testing.expectEqualStrings("/state/chat/billing", row0.record_dir);
 
-    const open = try w.tasks.create("billing", "still to do", .feature);
-    const done = try w.tasks.create("billing", "finished", .feature);
-    try w.tasks.close(done);
+    const open = try w.tasks.createLegacy("billing", "still to do", .feature);
+    const done = try w.tasks.createLegacy("billing", "finished", .feature);
+    try w.tasks.close(done, "checked in the test");
     _ = open;
     const s1 = (try build(arena.allocator(), w.input(fixture_now))).snapshot;
     try testing.expectEqual(row0.delete_cost.open_tasks + 1, (try rowNamed(s1, "billing")).delete_cost.open_tasks);
@@ -4894,7 +4894,7 @@ test "ControlRoom what: a working group says its own started task, and nothing w
 
     // Somebody else's started task, and one of its own not started: still nothing.
     try w.working("busy", 0xb1, "the helper's task");
-    const queued = try w.tasks.create("busy", "not started yet", .feature);
+    const queued = try w.tasks.createLegacy("busy", "not started yet", .feature);
     try w.tasks.assign(queued, 0xa1);
     const other = try rowNamed((try build(arena.allocator(), w.input(2 * min))).snapshot, "busy");
     try testing.expectEqual(What.Form.none, other.what.form);

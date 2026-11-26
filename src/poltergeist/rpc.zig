@@ -3204,6 +3204,9 @@ test "only what changes the arrangement needs the supervisor" {
             .task_progress,
             .task_list,
             .task_history,
+            // Reading one task in full, including its own channel under the
+            // caller's scope: the same reading as task_history (task 3499).
+            .task_detail,
 
             // A terminal's hooks reporting on itself, and reading what an
             // agent answered on `terminal_read`'s terms. Neither changes
@@ -3284,6 +3287,9 @@ test "only what changes the arrangement needs the supervisor" {
             .task_close,
             .task_edit,
             .task_cancel,
+            // Handing out the instruction types into another terminal, and
+            // is the same arrangement decision as assigning it (task 3499).
+            .task_dispatch,
             .alarm_set,
             .alarm_list,
             .alarm_cancel,
@@ -4112,7 +4118,7 @@ test "1746: a question the CLI asks before it starts on the screen: no key but c
     try testing.expect(typed == .failed);
     try testing.expectEqualStrings("StartupQuestionOnScreen", typed.failed.code);
     try testing.expect(fake.sent == null);
-    const id = try panel.create("build", "take the machine", .bug);
+    const id = try panel.createLegacy("build", "take the machine", .bug);
     const assigned = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_assign = .{ .task = id, .id = worker } });
     try testing.expect(assigned == .failed);
     try testing.expectEqualStrings("StartupQuestionOnScreen", assigned.failed.code);
@@ -20093,12 +20099,12 @@ test "a worker sees its own open work and nothing else" {
 /// the supervisor, which is the whole-panel view, because that is the view
 /// whose filters were the ones dropped.
 fn taskFilterPanel(panel: *Tasks) !void {
-    const a = try mkPanel(&panel, "build", "the parser is slow", .bug);
-    const b = try mkPanel(&panel, "build", "the parser is wrong", .bug);
-    const c = try mkPanel(&panel, "build", "something else", .feature);
+    const a = try mkPanel(panel, "build", "the parser is slow", .bug);
+    const b = try mkPanel(panel, "build", "the parser is wrong", .bug);
+    const c = try mkPanel(panel, "build", "something else", .feature);
     try panel.assign(a, worker);
     try panel.assign(b, other);
-    try closeP(&panel, c);
+    try closeP(panel, c);
 }
 
 test "task_list: limit is a page, and says there is more" {

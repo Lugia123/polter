@@ -271,10 +271,20 @@
     var bodyHost = document.createElement("div");
     var styleHost = document.createElement("div");
 
-    var blob = new Blob([data], {
-      type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    });
-    await docx.renderAsync(blob, bodyHost, styleHost, {
+    // **The bytes, not a Blob.** The host's plugin-page content rule list
+    // blocks every URL but its own schemes, and WebKit puts Blob/FileReader
+    // reads on that path: under the rule list, `new Blob([data])` fails with
+    // `NotReadableError: The I/O read operation failed.` (measured in the
+    // app's own WKWebView, 2026-11-27, #3502). JSZip takes an ArrayBuffer or
+    // Uint8Array directly and then never asks FileReader for the zip.
+    //
+    // This does **not** rescue a picture inside the document: docx-preview
+    // turns each image into a Blob and reads it with FileReader, so under
+    // the rule list an image stays empty until the host lets `blob:` through
+    // (measured: with a `^blob:` allow rule the same image renders as a
+    // `data:` URL). The document's text, tables, headers and notes do not
+    // depend on that path and are what this change fixes.
+    await docx.renderAsync(data, bodyHost, styleHost, {
       className: "docx",
       inWrapper: true,
       breakPages: true,

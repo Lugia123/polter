@@ -207,6 +207,41 @@ test("conflicts and a moved disk block the confirmation; a clean proposal does n
   assert.strictEqual(SAVE.saveBlocked({ conflicts: 0, diskChanged: false }), null);
 });
 
+test("read-only is its own refusal on open, propose and commit", () => {
+  // On open: the core reports the file's own attribute as the reason.
+  const info = editableInfo({ editable: false, not_editable: "read_only" });
+  assert.strictEqual(SAVE.editableScope(info, UTF8, CSV.parse("a,b\n"), "a,b\n"), "read_only");
+
+  // On propose: a ticket that is not an editor, and a file whose bit says no.
+  assert.strictEqual(SAVE.proposalFailure({ refused: "read_only", why: "not an editor" }), "read_only");
+  assert.strictEqual(
+    SAVE.proposalFailure({ status: "failed", failure: "read_only", why: "read-only" }),
+    "read_only"
+  );
+  assert.strictEqual(
+    SAVE.proposalFailure({ status: "failed", failure: "not_editable", why: "it is read-only" }),
+    "not_editable"
+  );
+  assert.strictEqual(SAVE.proposalFailure({ status: "failed", failure: "mixed_eol" }), "failed");
+  assert.strictEqual(SAVE.proposalFailure({ proposal_id: "p", segments: [] }), null);
+
+  // On commit: the read-only answers are named, and **only written is a
+  // success**.
+  assert.strictEqual(SAVE.confirmOutcome({ status: "written" }), "written");
+  assert.strictEqual(SAVE.confirmOutcome({ status: "cancelled" }), "cancelled");
+  assert.strictEqual(SAVE.confirmOutcome({ status: "blocked", why: "conflicts" }), "blocked");
+  assert.strictEqual(SAVE.confirmOutcome({ status: "failed", failure: "read_only" }), "read_only");
+  assert.strictEqual(SAVE.confirmOutcome({ status: "failed", failure: "not_editable" }), "not_editable");
+  assert.strictEqual(SAVE.confirmOutcome({ refusal: "read_only" }), "failed", "an unknown shape is not presumed safe");
+  for (const answer of [
+    { status: "failed", failure: "read_only" },
+    { status: "failed", failure: "not_editable" },
+    { refused: "read_only" },
+  ]) {
+    assert.notStrictEqual(SAVE.confirmOutcome(answer), "written", JSON.stringify(answer));
+  }
+});
+
 test("no change means no draft: hasChanges is false and nothing is proposed", () => {
   const model = CSV.parse("a,b\r\nc,d\r\n");
   assert.strictEqual(SAVE.hasChanges(model), false);

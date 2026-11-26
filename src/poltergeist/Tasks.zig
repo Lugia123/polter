@@ -40,6 +40,7 @@
 const Tasks = @This();
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 
 const Bus = @import("Bus.zig");
@@ -493,6 +494,25 @@ pub fn create(
     t.related = kept_related;
     t.creator = creator;
     t.kind = kind;
+    self.next_id = id + 1;
+    return id;
+}
+
+/// A task **as the record has it from before the body existed**: no body,
+/// no acceptance, no creator. For test fixtures, and nothing else.
+///
+/// **A production call is a compile error**, not a convention: the branch
+/// is taken at compile time in every non-test build, so a caller that
+/// forgets which constructor it wanted learns it from the compiler rather
+/// than by putting a bodyless task on a real panel. A fixture that is
+/// about something else (a filter, a page, a rename) gets the old shape
+/// without pretending a v2 task was made.
+pub fn createLegacy(self: *Tasks, group: []const u8, title: []const u8, kind: Kind) Error!TaskId {
+    if (!builtin.is_test) @compileError("createLegacy is for test fixtures; a new task must use create and carry its body");
+    if (!kind.choosable()) return error.BadKind;
+    const id = self.next_id;
+    try self.put(id, group, title);
+    self.list.items[self.list.items.len - 1].kind = kind;
     self.next_id = id + 1;
     return id;
 }

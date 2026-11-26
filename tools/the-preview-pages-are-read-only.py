@@ -59,7 +59,17 @@ is `page`:
      marks the tab with `polter.dirty`, and has **no direct-write API**
      (`showSaveFilePicker`, `createWritable`, a download, a filesystem
      handle). It checks `hasChanges()` **before** it proposes, so a table
-     nobody touched makes no draft and no write.
+     nobody touched makes no draft and no write. It maps the core's
+     `read_only` / `not_editable` answers through `proposalFailure` and
+     `confirmOutcome` (only `written` is success), and its first body paint
+     goes through `PolterCSVRender`/`renderQueue.request` rather than
+     depending on an animation frame a hidden web view may never get (#3502).
+  5b. **`view-doc` hands its bytes, not a Blob**: the host's plugin-page
+     content rule list blocks Blob/FileReader reads
+     (`NotReadableError: The I/O read operation failed.`), so the page must
+     call `docx.renderAsync(data, ...)`. This is about the document input;
+     images inside a document still use docx-preview's own FileReader path
+     and are not claimed to work under the rule list.
   6. **The vendored bundles are the pinned ones**: each `tools/build-*/source.json`
      names vendored files whose sha256 match, whose licence file exists and
      is not empty, and the SheetJS bundle has its attribution notice. The
@@ -82,7 +92,12 @@ the delivery report):
     check 5 fails;
   * make `xlsx.full.min.js` one byte different -> check 6 fails and names
     the file and both hashes;
-  * add `fetch(` to a page -> check 3 fails and names the token.
+  * add `fetch(` to a page -> check 3 fails and names the token;
+  * draw the CSV body from `requestAnimationFrame` only -> check 5 fails
+    (`renderQueue.request` gone);
+  * give docx-preview a `new Blob(...)` again -> check 5b fails, twice;
+  * bypass `PolterCSVSave.proposalFailure` -> check 5 fails (the read-only
+    mapping is what keeps a refusal from being reported as saved).
 None of those is a compile error, and each is a different sentence.
 
 # NOT CHECKED
@@ -335,7 +350,20 @@ def check_editable_page(key, source, problems):
     path and that it asks before it proposes.
     """
     code = strip_comments(source)
-    for token in ("window.__polterSave = runSave", "polter.propose(", "polter.confirmSave(", "polter.dirty(", "serializeLF("):
+    for token in (
+        "window.__polterSave = runSave",
+        "polter.propose(",
+        "polter.confirmSave(",
+        "polter.dirty(",
+        "serializeLF(",
+        # The first body paint must not depend on a frame the web view may
+        # never deliver (#3502), and the core's read-only/not-editable
+        # refusals must go through the named mapping, not a generic failure.
+        "window.PolterCSVRender",
+        "renderQueue.request",
+        "PolterCSVSave.proposalFailure",
+        "PolterCSVSave.confirmOutcome",
+    ):
         if token not in code:
             problems.append(f"{key}: the editable page never uses {token!r}")
     for token in FORBIDDEN_WRITE:
@@ -348,6 +376,24 @@ def check_editable_page(key, source, problems):
         problems.append(f"{key}: no `if (!hasChanges())` guard, so a table nobody touched could still propose")
     elif propose >= 0 and guard > propose:
         problems.append(f"{key}: the hasChanges guard comes after polter.propose in the page's source")
+
+
+def check_doc_page(key, source, problems):
+    """The document page hands its bytes to JSZip, not a Blob.
+
+    **The host's content rule list blocks Blob/FileReader reads** (#3502):
+    in the app's own WKWebView, `new Blob([data]).arrayBuffer()` rejects with
+    `NotReadableError: The I/O read operation failed.` under the rule list and
+    works without it. JSZip takes a Uint8Array directly, so the page must not
+    construct a Blob for the document input. A picture inside the document
+    still uses FileReader (docx-preview's own path), which is why this check
+    is about the document bytes and not a claim that images render.
+    """
+    code = strip_comments(source)
+    if "new Blob(" in code:
+        problems.append(f"{key}: the page gives docx-preview a Blob; the content rule list makes Blob/FileReader reads fail")
+    if "renderAsync(data" not in code:
+        problems.append(f"{key}: the page does not hand its bytes straight to docx.renderAsync")
 
 
 def check_bundles(problems):
@@ -429,6 +475,8 @@ def main():
         check_page(key, source, problems)
         if key == "view-csv":
             check_editable_page(key, source, problems)
+        elif key == "view-doc":
+            check_doc_page(key, source, problems)
 
     bundles = check_bundles(problems)
 

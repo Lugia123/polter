@@ -129,6 +129,19 @@ absent, so **holding a ticket is not holding an editor**; the host's native
 confirmation is the second layer, not the first. `edit_plugin` is the key the
 host compares with the page it actually loaded.
 
+**A read-only file is refused explicitly** (task 3493). `Io.File.Permissions
+.readOnly()` is the platform's own answer: POSIX has no write bit for any
+class (`0444`), Windows has `FILE_ATTRIBUTE_READONLY`. `load` -- the one door
+`begin`, `propose` and `commit` all use -- returns `Failure.read_only` when it
+is true, so a `0444` file in a writable directory is refused even though the
+directory would let `rename` replace it. The `unchanged` check just before the
+rename tests the same bit, so a file that **becomes** read-only after the
+version check comes back as a new proposal instead of being replaced. Reads
+for preview are a separate path and are not affected: the file is still shown;
+only editing and saving are refused. The reason is the page's (`not_editable`
+on open, `failure: "read_only"` on propose/commit), not a conflict and not a
+success.
+
 ## Merging and writing (task 2562, C4 and C3)
 
 **Not wired to anything yet.** No MCP tool, no host and no `App` code calls
@@ -147,10 +160,12 @@ lines) makes the whole file one conflict, `Merged.whole_file`.
 **What is not closed.**
 
 1. The version check and the rename are two moments. They are closer than
-   they were (size and mtime are looked at once more just before the rename,
-   and a change there comes back as a new `Proposal`), but no lock is taken
-   here (that is C-locks): an agent that writes inside what is left loses its
-   write.
+   they were (size, mtime and the read-only bit are looked at once more just
+   before the rename, and a change there comes back as a new `Proposal`), but
+   no lock is taken here (that is C-locks): an agent that writes inside what
+   is left loses its write. The permission check narrows the window; it does
+   not close it, and a read-only bit set after the last check can still be
+   raced by a rename.
 2. A file with mixed LF/CRLF line ends is not editable (`Failure.mixed_eol`);
    a file that *becomes* mixed while it is open cannot be saved either, and
    the answer is the same failure.

@@ -196,6 +196,7 @@
 
 <script src="scan.js"></script>
 <script src="save-model.js"></script>
+<script src="render-queue.js"></script>
 <script>
 (function () {
   "use strict";
@@ -280,6 +281,8 @@
       saved: "Saved.",
       cancelled: "Save cancelled; nothing was written.",
       saveFailed: "The save did not happen: {Why}",
+      saveReadOnly: "This file is read-only; the save did not run and nothing was written.",
+      saveNotEditable: "This file can no longer be edited: {Why} Nothing was written.",
       noSaveBridge: "This host has no save bridge yet, so the table cannot be saved.",
       noDraft: "There is nothing to save.",
       blockedConflicts: "The file changed on disk and one place was changed on both sides; nothing was written.",
@@ -299,6 +302,7 @@
       "reason-container": "it is a document format that is not safe to edit as text",
       "reason-not-editable": "the core will not edit it",
       "reason-no-version": "there is no version to save against",
+      "reason-read_only": "the file is read-only (no write permission)",
       editHint: "Click a cell to edit; Enter keeps it, Esc cancels.",
       sourceDraft: "This is the file as it was opened; the unsaved draft is not shown here."
     },
@@ -342,6 +346,8 @@
       saved: "已保存。",
       cancelled: "已取消保存，没有写入。",
       saveFailed: "没有保存：{Why}",
+      saveReadOnly: "这个文件是只读的；保存没有进行，没有写入任何字节。",
+      saveNotEditable: "这个文件现在不能编辑：{Why} 没有写入任何字节。",
       noSaveBridge: "这个宿主还没有保存桥，表格没法保存。",
       noDraft: "没有可保存的改动。",
       blockedConflicts: "文件在磁盘上变了，而且有一处两边都改了；没有写入。",
@@ -361,6 +367,7 @@
       "reason-container": "这是文档容器格式，不能当文本编辑",
       "reason-not-editable": "核不认为它可以编辑",
       "reason-no-version": "没有可保存的版本号",
+      "reason-read_only": "文件是只读的（没有写权限）",
       editHint: "点击单元格编辑；Enter 提交，Esc 取消。",
       sourceDraft: "这里是打开时的文件内容；未保存的草稿不在这里显示。"
     }
@@ -789,9 +796,22 @@
       await refreshInfo();
       return false;
     }
-    if (!proposal || typeof proposal !== "object" || proposal.refused || proposal.status === "failed") {
-      var why = proposal && (proposal.why || proposal.failure || proposal.refused);
-      notice(say("saveFailed", { Why: why ? String(why) : "refused" }), true);
+    // **The core's "no" has its own word, and read-only is one of them.**
+    // A file whose permission says no (`0444`, Windows' read-only attribute)
+    // is a refusal to write, never a conflict and never a success; the page
+    // says why and keeps the draft. A ticket that is not an editor answers
+    // `refused: "read_only"`; a file whose bit changed answers
+    // `status:"failed", failure:"read_only"`.
+    var failure = window.PolterCSVSave.proposalFailure(proposal);
+    if (failure) {
+      if (failure === "read_only") {
+        notice(say("saveReadOnly"), true);
+      } else if (failure === "not_editable") {
+        notice(say("saveNotEditable", { Why: proposal && proposal.why ? String(proposal.why) : "" }), true);
+      } else {
+        var why = proposal && (proposal.why || proposal.failure || proposal.refused);
+        notice(say("saveFailed", { Why: why ? String(why) : "refused" }), true);
+      }
       await refreshInfo();
       return false;
     }
@@ -819,27 +839,43 @@
       await refreshInfo();
       return false;
     }
-    var status = answer && answer.status;
-    if (status === "written") { await afterWritten(); return true; }
-    if (status === "cancelled") { notice(say("cancelled"), false); return false; }
-    if (status === "changed") {
-      notice(say("changedAgain"), true);
-      await refreshInfo();
-      return false;
+    // **Only `written` is a success.** A read-only commit answer is named
+    // here and returns false; no path through this function can turn a
+    // refusal into "saved".
+    switch (window.PolterCSVSave.confirmOutcome(answer)) {
+      case "written":
+        await afterWritten();
+        return true;
+      case "cancelled":
+        notice(say("cancelled"), false);
+        return false;
+      case "changed":
+        notice(say("changedAgain"), true);
+        await refreshInfo();
+        return false;
+      case "read_only":
+        notice(say("saveReadOnly"), true);
+        await refreshInfo();
+        return false;
+      case "not_editable":
+        notice(say("saveNotEditable", { Why: answer && answer.why ? String(answer.why) : "" }), true);
+        await refreshInfo();
+        return false;
+      case "blocked": {
+        var reason = answer && answer.why;
+        notice(reason === "conflicts" ? say("blockedConflicts")
+          : reason === "disk_changed" ? say("blockedDiskChanged")
+          : say("blockedVersion"), true);
+        await refreshInfo();
+        return false;
+      }
+      default:
+        notice(say("saveFailed", {
+          Why: String((answer && (answer.why || answer.failure)) || "refused")
+        }), true);
+        await refreshInfo();
+        return false;
     }
-    if (status === "blocked") {
-      var reason = answer && answer.why;
-      notice(reason === "conflicts" ? say("blockedConflicts")
-        : reason === "disk_changed" ? say("blockedDiskChanged")
-        : say("blockedVersion"), true);
-      await refreshInfo();
-      return false;
-    }
-    notice(say("saveFailed", {
-      Why: String((answer && (answer.why || answer.failure)) || status || "refused")
-    }), true);
-    await refreshInfo();
-    return false;
   }
 
   /// The core wrote the file. Re-read it so every raw span is the disk's
@@ -991,18 +1027,31 @@
     el.meta.textContent = parts.join(" · ");
   }
 
-  var scheduled = false;
   function drawWindow(force) {
     // A row about to be rebuilt is not a place an input can stay: commit
     // whatever was being typed first, so a scroll or a sort cannot lose it.
     if (state.edit) commitEdit();
-    if (scheduled && !force) return;
-    scheduled = true;
-    requestAnimationFrame(function () {
-      scheduled = false;
-      render();
-    });
+    // **Forced paints are synchronous.** The header is drawn synchronously
+    // and the body must not be the one thing waiting for a frame a hidden
+    // web view never gets (task 3498, #3502); only scrolling coalesces.
+    renderQueue.request(!!force);
   }
+
+  // The page's one painter. `render-queue.js` is the rule about **when**;
+  // this is what happens when it says now.
+  var renderQueue = (window.PolterCSVRender || {
+    create: function () {
+      return {
+        request: function (force) {
+          if (force) render();
+          else requestAnimationFrame(function () { render(); });
+        }
+      };
+    }
+  }).create({
+    raf: function (cb) { requestAnimationFrame(cb); },
+    render: render
+  });
 
   function render() {
     var cols = columnCount();
@@ -1070,6 +1119,11 @@
 
   el.grid.addEventListener("scroll", function () { drawWindow(false); });
   window.addEventListener("resize", function () { drawWindow(true); });
+  // A view that was occluded while it loaded had no frames to paint with;
+  // when it comes back, draw once now rather than waiting for a scroll.
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) drawWindow(true);
+  });
   // Filtering walks every loaded row; a keystroke that does it twice (once
   // per character of a paste) is what makes a large file feel stuck. One
   // short settle is enough for a person and cheap for the table.

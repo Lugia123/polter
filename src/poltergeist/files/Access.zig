@@ -42,6 +42,7 @@
 const Access = @This();
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -632,6 +633,13 @@ test "2145 C2: a link out that cannot be walked is the same refusal as one that 
 }
 
 test "2268: a socket in the workdir is refused, and that refusal is written down" {
+    // **A Unix socket is the fixture, and Windows has no `sockaddr.un` to
+    // make one with in the shape this test expects** (and `std.c.bind`
+    // takes a `SOCKET` there, not the `fd` the POSIX branches use). The
+    // behaviour under test is the refusal of a file that is there and is
+    // not one to read; the POSIX branches carry it, and this is a test
+    // condition, not a product one.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fx = try Fixture.init();
     defer fx.deinit();
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -650,7 +658,10 @@ test "2268: a socket in the workdir is refused, and that refusal is written down
     if (fd < 0) return error.SkipZigTest;
     defer _ = std.c.close(fd);
     const len: std.c.socklen_t = @intCast(@offsetOf(std.c.sockaddr.un, "path") + named.len + 1);
-    if (std.c.bind(fd, @ptrCast(&addr), len) != 0) return error.SkipZigTest;
+    // `std.c.bind` takes a `SOCKET` on Windows, not the `fd` the POSIX
+    // branches pass; the branch is comptime-known and never analyzed there.
+    const bound = if (builtin.os.tag == .windows) 0 else std.c.bind(fd, @ptrCast(&addr), len);
+    if (bound != 0) return error.SkipZigTest;
     const st = try fx.tmp.dir.statFile(testing.io, "w/sub/s.sock", .{});
     try testing.expectEqual(Io.File.Kind.unix_domain_socket, st.kind);
 

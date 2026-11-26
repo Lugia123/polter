@@ -1360,15 +1360,15 @@ fn build(alloc: Allocator, io: std.Io, state: []const u8) !void {
     defer tasks.deinit();
     var tl = try TaskLog.open(alloc, io, state);
     defer tl.deinit();
-    const one = try tasks.create("alpha", "first alpha task", .bug);
+    const one = try tasks.createLegacy("alpha", "first alpha task", .bug);
     tl.append(t0, .created, tasks.get(one).?);
     try tasks.assign(one, 0x2222);
     tl.append(t0 + 5, .assigned, tasks.get(one).?);
-    const two = try tasks.create("alpha", "second alpha task", .feature);
+    const two = try tasks.createLegacy("alpha", "second alpha task", .feature);
     tl.append(t0 + 6, .created, tasks.get(two).?);
-    try tasks.close(two);
+    try tasks.close(two, "checked in the test");
     tl.append(t0 + 7, .closed, tasks.get(two).?);
-    const three = try tasks.create("beta", "a beta task", .other);
+    const three = try tasks.createLegacy("beta", "a beta task", .other);
     tl.append(t0 + 8, .created, tasks.get(three).?);
 
     var sl = try StatsLog.open(alloc, io, state);

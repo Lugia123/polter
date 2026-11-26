@@ -421,7 +421,7 @@ test "Reclaim: 重启后同 session 回到原位，alias 与牵头不变" {
 
     var tasks: Tasks = .init(testing.allocator, .{});
     defer tasks.deinit();
-    const id = try tasks.create("build", "squad work", .feature);
+    const id = try tasks.createLegacy("build", "squad work", .feature);
     try tasks.setSquad(id, "trio");
     try tasks.addSlot(id, "dev", "worker-dev");
     try tasks.addSlot(id, "test", "worker-test");
@@ -467,7 +467,7 @@ test "squad: 认回按 session 核对，别的 session 的座位被腾空而不�
     const Tasks = @import("Tasks.zig");
     var tasks: Tasks = .init(testing.allocator, .{});
     defer tasks.deinit();
-    const id = try tasks.create("build", "squad work", .feature);
+    const id = try tasks.createLegacy("build", "squad work", .feature);
     try tasks.setSquad(id, "trio");
     try tasks.addSlot(id, "dev", "worker-dev");
     try tasks.addSlot(id, "test", "worker-test");
