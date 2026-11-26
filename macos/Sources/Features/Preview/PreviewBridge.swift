@@ -172,6 +172,7 @@ final class PreviewBridge: NSObject {
         self.token = token
         self.pluginPage = pluginPage
         self.browser = browser
+        super.init()
         Self.live[token] = WeakBridge(self)
     }
 
