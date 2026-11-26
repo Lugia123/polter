@@ -7216,9 +7216,6 @@ msgstr "它没有停在提示符"
 msgid "the agent is busy"
 msgstr "agent 正忙"
 
-msgid "Related tasks"
-msgstr "关联任务"
-
 msgid "Reason"
 msgstr "原因"
 
