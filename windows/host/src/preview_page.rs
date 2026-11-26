@@ -521,9 +521,10 @@ fn fail_pending(slot: &mut Preview) {
 }
 
 /// The script that runs the page's own save and reports the promise's
-/// result over the message channel. **`ExecuteScriptAsync`'s return value is
-/// not the promise's value** (contract §4.4), so the page's result comes
-/// back as `__polterSaveDone`.
+/// result over the message channel. **`ExecuteScript`'s return value is not
+/// the promise's value** (contract §4.4): this binding has no
+/// `ExecuteScriptAsync`, and `ExecuteScript` is used only to start the page's
+/// call -- the result comes back as `__polterSaveDone`.
 const SAVE_SCRIPT: &str = r#"(function () {
   window.__polterSaveDone = function (v) {
     window.chrome.webview.postMessage({ method: "__polterSaveDone", value: v === true });
@@ -568,7 +569,11 @@ pub fn save_page(token: &str, key: &SlotKey, done: impl FnOnce(bool) + 'static) 
         return;
     };
     let script = wide(SAVE_SCRIPT);
-    if unsafe { wv.ExecuteScriptAsync(PCWSTR(script.as_ptr()), None) }.is_err() {
+    // **This binding's method is `ExecuteScript`, not `ExecuteScriptAsync`**
+    // (webview2-com 0.39 / windows 0.62: the candidate build's E0599 named
+    // it). It starts the page's call and its own return value is discarded;
+    // the promise's result is the message, never this return.
+    if unsafe { wv.ExecuteScript(PCWSTR(script.as_ptr()), None) }.is_err() {
         // The page never got the call; complete it rather than leave a
         // pending entry nothing can finish.
         save_done(token, false);

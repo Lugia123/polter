@@ -2041,8 +2041,14 @@ fn workdirs_save_current(hwnd: HWND, done: impl FnOnce(bool) + 'static) {
     }) else {
         return done(false);
     };
+    // **The completion owns its own copy of the two identifiers**: the call
+    // below borrows `token`/`key`, so moving either into the closure is
+    // E0505 (the candidate build's exact reading). The clones are the same
+    // values, not a second question.
+    let key_done = key.clone();
+    let token_done = token.clone();
     crate::preview_page::save_page(&token, &key, move |saved| {
-        let same = crate::preview_page::showing(&key).as_deref() == Some(token.as_str())
+        let same = crate::preview_page::showing(&key_done).as_deref() == Some(token_done.as_str())
             && WORKDIRS.with(|w| {
                 w.borrow()
                     .as_ref()
@@ -2142,9 +2148,11 @@ fn workdirs_ask_draft(hwnd: HWND, path: &str, leave: impl FnOnce() + 'static) ->
 fn workdirs_close_tab(hwnd: HWND, path: &str) {
     let path = path.to_string();
     let before = WORKDIRS.with(|w| w.borrow().as_ref().and_then(|x| x.tabs.selected().map(str::to_string)));
+    // The ask borrows `path`; the leave closure gets its own copy (E0505).
+    let path_leave = path.clone();
     workdirs_ask_draft(hwnd, &path, move || {
-        let force = WORKDIRS.with(|w| w.borrow().as_ref().is_some_and(|x| !x.tabs.unsaved(&path)));
-        let closed = WORKDIRS.with(|w| w.borrow_mut().as_mut().is_some_and(|x| x.tabs.close(&path, force)));
+        let force = WORKDIRS.with(|w| w.borrow().as_ref().is_some_and(|x| !x.tabs.unsaved(&path_leave)));
+        let closed = WORKDIRS.with(|w| w.borrow_mut().as_mut().is_some_and(|x| x.tabs.close(&path_leave, force)));
         if closed {
             workdirs_after_bulk(hwnd, before);
         }
