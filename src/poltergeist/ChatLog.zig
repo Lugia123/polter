@@ -839,10 +839,18 @@ pub const Filter = struct {
     /// said about case without knowing the language.
     match: []const u8 = "",
 
-    /// Whether this filter would let `text` said at `at_ms` through.
-    fn admits(self: Filter, at_ms: i64, text: []const u8) bool {
+    /// One channel only (task 3499): a task number, or 0 for the public
+    /// one. Null keeps every channel. **This is what lets a task's detail
+    /// read its own channel** without pulling the whole night in and
+    /// filtering it in the open.
+    channel: ?u64 = null,
+
+    /// Whether this filter would let `text` said at `at_ms` in `channel`
+    /// through.
+    fn admits(self: Filter, at_ms: i64, channel: u64, text: []const u8) bool {
         if (self.since_ms != 0 and at_ms < self.since_ms) return false;
         if (self.until_ms != 0 and at_ms >= self.until_ms) return false;
+        if (self.channel) |want| if (channel != want) return false;
         if (self.match.len == 0) return true;
         return std.ascii.indexOfIgnoreCase(text, self.match) != null;
     }
@@ -1985,6 +1993,13 @@ fn questionOf(group: []const u8, filter: Filter, scope: Chat.Scope) u64 {
     std.mem.writeInt(i64, &num, filter.until_ms, .little);
     h.update(&num);
     h.update(filter.match);
+    // The channel is part of the question (task 3499): a cursor made for
+    // one task's channel must not be handed to another's.
+    if (filter.channel) |c| {
+        h.update(&[_]u8{1});
+        std.mem.writeInt(u64, &num, c, .little);
+        h.update(&num);
+    } else h.update(&[_]u8{0});
 
     switch (scope) {
         .everything => h.update(&[_]u8{0}),
@@ -3249,7 +3264,7 @@ const Walk = struct {
             // Asked after the group and the cursor, before anything is
             // copied: a line the caller did not ask for should cost a
             // comparison, not an allocation.
-            if (!w.filter.admits(parsed.at_ms, parsed.text)) continue;
+            if (!w.filter.admits(parsed.at_ms, parsed.channel, parsed.text)) continue;
 
             const from = std.fmt.parseUnsigned(Bus.Id, parsed.from, 0) catch {
                 w.gap = true;
@@ -6266,6 +6281,59 @@ test "channel: group_history 同样过滤" {
     const gone = try l.history(testing.allocator, "build", 0, 10, .{}, left);
     defer ChatLog.freePage(testing.allocator, gone);
     try testing.expectEqual(@as(usize, 1), gone.entries.len);
+}
+
+test "3499: the channel filter reads one task's channel, paged, under the reader's scope" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = try testDir(alloc, io);
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    var l = try ChatLog.open(testing.allocator, io, dir);
+    defer l.deinit();
+
+    _ = l.append("build", 1, "boss", 1000, false, "public one", 0);
+    _ = l.append("build", 2, "a", 1001, false, "seven first", 7);
+    _ = l.append("build", 3, "c", 1002, false, "eight only", 8);
+    _ = l.append("build", 4, "a", 1003, false, "seven second", 7);
+
+    const seven: Chat.Scope = .{ .only = &.{.{ .task = 7 }} };
+
+    // **The task's own channel only**, and under the reader's scope.
+    const mine = try l.history(testing.allocator, "build", 0, 10, .{ .channel = 7 }, seven);
+    defer ChatLog.freePage(testing.allocator, mine);
+    try testing.expectEqual(@as(usize, 2), mine.entries.len);
+    try testing.expectEqualStrings("seven first", mine.entries[0].text);
+    try testing.expectEqualStrings("seven second", mine.entries[1].text);
+
+    // The public channel is a different question, not a wider one.
+    const public_only = try l.history(testing.allocator, "build", 0, 10, .{ .channel = 0 }, seven);
+    defer ChatLog.freePage(testing.allocator, public_only);
+    try testing.expectEqual(@as(usize, 1), public_only.entries.len);
+    try testing.expectEqualStrings("public one", public_only.entries[0].text);
+
+    // A reader with no seat in task 7 cannot ask its channel into view.
+    const none = try l.history(testing.allocator, "build", 0, 10, .{ .channel = 7 }, .public);
+    defer ChatLog.freePage(testing.allocator, none);
+    try testing.expectEqual(@as(usize, 0), none.entries.len);
+
+    // Negative control: the lines are there, so the filter is what kept
+    // them out.
+    const all = try l.history(testing.allocator, "build", 0, 10, .{ .channel = 7 }, .everything);
+    defer ChatLog.freePage(testing.allocator, all);
+    try testing.expectEqual(@as(usize, 2), all.entries.len);
+
+    // Paged by the log `seq`: what is older than the second one.
+    const older = try l.history(testing.allocator, "build", mine.entries[1].seq, 10, .{ .channel = 7 }, seven);
+    defer ChatLog.freePage(testing.allocator, older);
+    try testing.expectEqual(@as(usize, 1), older.entries.len);
+    try testing.expectEqualStrings("seven first", older.entries[0].text);
 }
 
 test "ChatLog: 旧记录（无 channel）读出来都是公共；新记录被忽略未知键的读取器读过不崩" {

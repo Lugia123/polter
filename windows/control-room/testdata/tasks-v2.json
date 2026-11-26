@@ -1,0 +1,97 @@
+{
+ "page": "tasks",
+ "group": "polter",
+ "goal": "把任务记录扩到原文、验收、派单与关单结论。",
+ "goal_lines": ["把任务记录扩到原文、验收、派单与关单结论。"],
+ "head": {
+  "id": "号",
+  "state": "状态",
+  "title": "标题",
+  "owner": "负责人",
+  "idle": "多久没动"
+ },
+ "open": [
+  {
+   "id": 3499,
+   "glyph": "queued",
+   "state": "排队中",
+   "title": "任务记录核心与 MCP",
+   "title_parts": null,
+   "owner": "核心开发",
+   "idle": "—",
+   "emph": false,
+   "detail": null
+  },
+  {
+   "id": 3500,
+   "glyph": "working",
+   "state": "进行中",
+   "title": "任务详情双端 UI",
+   "title_parts": null,
+   "owner": "界面开发",
+   "idle": "2 分钟",
+   "emph": true,
+   "detail": {
+    "body_title": "任务原文",
+    "body": "任务详情要显示真实任务原文、验收标准、关联任务、派单历史和完整任务频道。旧任务不回填，只做兼容显示。",
+    "body_source": "task",
+    "acceptance_title": "验收标准",
+    "acceptance": "双端都能打开详情；旧任务不出现伪造的原文；频道能往前翻页。",
+    "creator": "总管",
+    "related": [
+     {"id": 3499, "title": "任务记录核心与 MCP", "state": "open"},
+     {"id": 3480, "title": "旧任务记录", "state": "closed"}
+    ],
+    "dispatch_title": "下发指令",
+    "dispatches": [
+     {
+      "at": "11:58",
+      "who": "总管",
+      "seat": "界面开发",
+      "text": "先只读勘察 TaskPage 与两端宿主，交设计稿；不要改核心。",
+      "sent": true,
+      "why": ""
+     },
+     {
+      "at": "12:04",
+      "who": "总管",
+      "seat": "测试",
+      "text": "等界面落地后在真机上看窄窗。",
+      "sent": false,
+      "why": "NoAgent"
+     }
+    ],
+    "channel_title": "任务频道",
+    "channel": [
+     {"seq": 4101, "at": "11:58", "who": "总管", "text": "先只读勘察 TaskPage 与两端宿主。"},
+     {"seq": 4102, "at": "12:10", "who": "界面开发", "text": "设计稿已交，等 3499 契约。"}
+    ],
+    "channel_visible": true,
+    "channel_more": true,
+    "log_title": "执行经过",
+    "log": [
+     {"entry": "event", "at": "11:50", "who": "总管", "text": "建了这条任务", "last": false},
+     {"entry": "event", "at": "11:58", "who": "总管", "text": "已发送给 界面开发", "last": false, "sent": true},
+     {"entry": "event", "at": "12:04", "who": "总管", "text": "发送给 测试 失败", "last": false, "sent": false},
+     {"entry": "event", "at": "12:06", "who": "界面开发", "text": "说它卡住了", "last": true, "reason": "等 3499 冻结契约"}
+    ],
+    "said_title": "公共频道提及",
+    "said": [
+     {"at": "12:20", "who": "总管", "text": "#3500 旧任务也要能看。"}
+    ]
+   }
+  }
+ ],
+ "closed_title": null,
+ "closed_key": null,
+ "closed_count": 0,
+ "closed": [],
+ "hints": [
+  {"key": "↑↓", "text": "选任务"},
+  {"key": "Enter", "text": "打开详情"},
+  {"key": "f", "text": "按标题筛选"}
+ ],
+ "hint_closed": null,
+ "filter": null,
+ "no_match": null
+}

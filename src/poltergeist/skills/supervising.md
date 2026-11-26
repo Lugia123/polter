@@ -344,24 +344,37 @@ Three house rules go with every assignment, and each has a reason:
 
 A `terminal_send` scrolls off and gets compacted away. By 3am the worker no
 longer knows what you set it to do, and neither do you. The panel is the part
-of that which is written down: **a one-line title, who has it, and how far
-along.** Not the work itself — an acceptance test does not fit on a line and
-belongs in the message you send.
+of that which is written down: **the task's own words, how it will be
+accepted, who has it, and how far along.** The body is stored with the task
+(Task 3499), not only in a message that scrolls.
 
 The order, and step 2 is a note to yourself:
 
-1. `task_create(group, title)` — one line. It hands back a number.
+1. `task_create(group, title, body, acceptance, kind, …)` — **`title` is the
+   one-line name the list draws; `body` is the task's own words and
+   `acceptance` is how you will know it is done.** Both are required. Write
+   the background, the goal, the scope, what to deliver and the limits; do
+   not pad it to the 60-character floor, and do not restate the title as the
+   body. `related` is optional (task numbers of the same group). It hands
+   back a number.
 2. `group_post` the plan. **Mainly for you and for the record**, and for the
    person at the keyboard; it will not make anybody move unless it names
    them in `mention` (see "Talking" below).
-3. `terminal_send` each worker its own instruction, naming the task number,
-   with the acceptance test in it.
-4. `task_assign(task, id)` so the panel says who has it. **This types a line
+3. `task_assign(task, id)` so the panel says who has it. **This types a line
    into that terminal saying the task is theirs, and the panel is only
    written if that lands** — read the reply. That line names the task and
    tells the worker to report with `task_progress` when it finishes or gets
-   stuck; it does not say what the work is. **Step 3 is still where the work
-   is described**, acceptance test and all.
+   stuck; it does not say what the work is.
+4. **`task_dispatch(task, seat?, text)` — this is where the work is actually
+   sent, and where it is written down.** It types the text into that seat's
+   terminal and records the text, the seat, the terminal and session that
+   received it, whether it landed, and when. A failure is recorded too and
+   the reply is not `ok`: fix it and dispatch again. **A worker on a task
+   with a body cannot report `working` unless a successful dispatch reached
+   its seat in that terminal and session** — so a `terminal_send` on its own
+   no longer counts as having handed the work over. For a task with a squad
+   name the seat (an alias); for a task of one leave it out, and the owner
+   is its only seat.
 
    **`task_assign(task, id, fresh: true)` clears the worker's context
    first** — for a worker that has carried a long night and is starting
@@ -396,12 +409,23 @@ included, because checking the night is what you use it for. A worker asking
 gets only its own, still open. For a squad task each row also lists the
 `seats` — who was opened, which are empty, which are `held`.
 
-`task_close(task)` when you have checked the work. `task_cancel(task)` calls
-one off — **and it types a line into the worker's terminal before the task
-leaves its list**, because a task that merely stopped being there leaves the
-worker carrying on with work nobody wants. Read the reply: it says whether the
-worker was actually told. If its terminal has gone, the call refuses and the
-task stays open rather than pretending.
+`task_close(task, conclusion)` when you have checked the work.
+**`conclusion` is required and is kept with the close** — what you checked
+and what you found. Closing an older task is a close on today's check, not a
+history it never had. `task_cancel(task, reason)` calls one off — `reason`
+is required and is kept with the cancellation — **and it types a line into
+the worker's terminal before the task leaves its list**, because a task that
+merely stopped being there leaves the worker carrying on with work nobody
+wants. Read the reply: it says whether the worker was actually told. If its
+terminal has gone, the call refuses and the task stays open rather than
+pretending.
+
+`task_detail(task)` is the whole of one task: the stored body and
+acceptance, who made it, what it refers to, every dispatch attempt with its
+text and result, the execution timeline, and the messages of its own channel
+— paged, and separate from the public chat that merely names it. It answers
+for **closed and cancelled tasks too**, which is how a close's conclusion
+stays readable.
 
 `task_history(group, before_seq, limit)` is the other question. The panel says
 where each task stands **now**; this says **when it got there** — one line per
@@ -420,19 +444,26 @@ over it. The arithmetic is yours to be handed; the judgement is yours to make,
 and it is the same line `set_quiescence_threshold` draws: measure how long
 something has been still, never declare it stuck.
 
-The panel is not a task system and will not become one: no dependencies, no
-priorities, no due dates, no sub-tasks. Anything a line cannot hold has a
-better home.
+The panel is not a project-management system and will not become one: no
+dependencies, no priorities, no due dates, no sub-tasks, no per-member
+progress. **But it does now hold the work itself**, by the product owner's
+decision (task 3499): the body, the acceptance, every dispatch attempt, the
+close conclusion and the cancellation reason. The reason is the one this panel
+was built for — a command that scrolls off is a state that only existed when
+it was set, and an acceptance test typed into a message is exactly that. A
+`related` list is a set of task numbers, not a dependency: it drives no state
+and no order.
 
-**One field was added to that list on 2026-09-09, by the product owner, and
-the sentence above is kept because it is still the rule.** Tasks now carry a
+**A new field still means going back to `dev-docs/poltergeist/tasks.md`
+first**, exactly as `kind` did on 2026-09-09. The list there is what somebody
+edits when they want another one, and the sentence they need to read is "go
+and change the chapter", not "add a string".
+
+**One field was added to that list on 2026-09-09, by the product owner**: a
 `kind` — feature, bug, research, other — required when the task is made.
 What it is for: a supervisor sorting a night's panel was doing it by reading
 titles, and a convention written into titles is not something anything can
-filter on. What it is not: none of the four things named above. **Nothing else
-was opened** — the panel still stores who is doing which piece of work, how far
-along it is, and now what kind of work it is, and a fifth field means going
-back to `dev-docs/poltergeist/tasks.md` first, exactly as this one did.
+filter on.
 
 **And `task_edit` was added with it**, because the same day showed why: a
 title written when something was true stays on the panel after it stops being

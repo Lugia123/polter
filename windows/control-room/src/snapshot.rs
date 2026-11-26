@@ -417,6 +417,10 @@ pub struct SupervisorStart {
     /// The terminal one is being started in (`"0x…"`), while starting or
     /// after it failed.
     pub terminal: Option<String>,
+    /// The terminals that close with the supervisor (task 3491): the panes
+    /// it opened and still answers for, as the core worked them out. Empty
+    /// from a core before it said; then only it closes.
+    pub also_closes: Vec<String>,
     /// Starting, and the CLI in its tab is waiting for the person to answer
     /// a question there -- Antigravity's folder trust box (task 1746).
     /// Polter never answers it: the right side says so and offers to go to
@@ -875,6 +879,12 @@ pub struct Who {
     /// The supervisor this one was opened for as a worker, in this run
     /// (#1498: not who opened it -- a supervisor's own split is not one).
     pub worker_of: Option<String>,
+    /// The terminal whose agent opened this one, worker or plain terminal
+    /// alike (task 3491); `None` for the person's own pane and in a
+    /// snapshot from before the core said. Not a worker mark: a host keeps
+    /// it with the project so those panes still close with the supervisor
+    /// after a restart.
+    pub opened_by: Option<String>,
 }
 
 /// One window tab and the one glyph it carries.
@@ -1140,6 +1150,17 @@ fn group(v: &Value, path: &str) -> Res<Group> {
                 can_start: boolean(s, &sp, "can_start")?,
                 failed: StartFailure::parse(&failed).ok_or(DecodeError::UnknownValue(format!("{sp}.failed={failed}")))?,
                 terminal: opt_text(s, &sp, "terminal")?,
+                also_closes: match s.get("also_closes") {
+                    None => Vec::new(),
+                    Some(_) => list(s, &sp, "also_closes")?
+                        .iter()
+                        .enumerate()
+                        .map(|(i, id)| match id {
+                            Value::Str(s) => Ok(s.clone()),
+                            _ => Err(DecodeError::Field(format!("{sp}.also_closes[{i}]"))),
+                        })
+                        .collect::<Res<Vec<_>>>()?,
+                },
                 asking: if s.get("asking").is_some() { boolean(s, &sp, "asking")? } else { false },
                 clis_read: if s.get("clis_read").is_some() { boolean(s, &sp, "clis_read")? } else { true },
                 role: opt_text(s, &sp, "role")?,
@@ -1415,6 +1436,7 @@ pub fn decode(json_text: &str) -> Res<Snapshot> {
                             cli: opt_text(w, &at, "cli")?,
                             session: opt_text(w, &at, "session")?,
                             worker_of: opt_text(w, &at, "worker_of")?,
+                            opened_by: opt_text(w, &at, "opened_by")?,
                         })
                     }
                 },

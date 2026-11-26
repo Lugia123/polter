@@ -62,6 +62,9 @@
 "%@ — not one of the choices" = "%@ — not one of the choices";
 "Not set" = "Not set";
 "Cancel" = "Cancel";
+"Write these changes?" = "Write these changes?";
+"%@ — %d added, %d removed, %d changed. Polter checks the file again before writing." = "%@ — %d added, %d removed, %d changed. Polter checks the file again before writing.";
+"Write" = "Write";
 "Save" = "Save";
 "Could not save: %@" = "Could not save: %@";
 
@@ -1093,6 +1096,14 @@
 "Close Other Tabs" = "Close Other Tabs";
 "Move Tab to New Window" = "Move Tab to New Window";
 
+/* The working-directories workbench's file tabs: the tab's menu and the
+   unsaved-changes question (task 3492). */
+"Close All" = "Close All";
+"Copy Path" = "Copy Path";
+"This file has unsaved changes." = "This file has unsaved changes.";
+"If you close it or switch away, the changes will be lost." = "If you close it or switch away, the changes will be lost.";
+"Saving from this preview is not built yet, so nothing was discarded." = "Saving from this preview is not built yet, so nothing was discarded.";
+
 /* «Copy Terminal ID» on the terminal, pane title, stack tab and window tab menus (task 1643). */
 "Copy Terminal ID" = "Copy Terminal ID";
 "Copy All" = "Copy All";
@@ -1132,6 +1143,9 @@
 "Close Supervisor…" = "Close Supervisor…";
 "Close the supervisor terminal of %@?" = "Close the supervisor terminal of %@?";
 "The supervisor that is running will end. The group's record, its tasks and its workers are kept." = "The supervisor that is running will end. The group's record, its tasks and its workers are kept.";
+"The supervisor that is running will end. The group's record and its tasks are kept." = "The supervisor that is running will end. The group's record and its tasks are kept.";
+"The supervisor that is running will end, and the terminal it opened will close with it. The group's record and its tasks are kept." = "The supervisor that is running will end, and the terminal it opened will close with it. The group's record and its tasks are kept.";
+"The supervisor that is running will end, and the %lld terminals it opened will close with it. The group's record and its tasks are kept." = "The supervisor that is running will end, and the %lld terminals it opened will close with it. The group's record and its tasks are kept.";
 "Close Supervisor" = "Close Supervisor";
 "The group's supervisor is not the terminal this was meant for any more; nothing was closed." = "The group's supervisor is not the terminal this was meant for any more; nothing was closed.";
 "Let the Control Room Take Over…" = "Let the Control Room Take Over…";
@@ -1408,6 +1422,28 @@
 "Ready" = "Ready";
 "Planned, not made yet" = "Planned, not made yet";
 
+/* The task page's record v2 detail (task 3500) */
+"Creator" = "Creator";
+"Related tasks" = "Related tasks";
+"Sent" = "Sent";
+"Not sent" = "Not sent";
+"Not saved" = "Not saved";
+"Not filled in" = "Not filled in";
+"No dispatch yet" = "No dispatch yet";
+"the person is at the keyboard" = "the person is at the keyboard";
+"a half-typed line is in the terminal" = "a half-typed line is in the terminal";
+"no agent is in the terminal" = "no agent is in the terminal";
+"a permission box is on its screen" = "a permission box is on its screen";
+"it is not at its prompt" = "it is not at its prompt";
+"the agent is busy" = "the agent is busy";
+"Reason" = "Reason";
+"Conclusion" = "Conclusion";
+"You cannot see this task's channel" = "You cannot see this task's channel";
+"No messages in this channel yet" = "No messages in this channel yet";
+"Older" = "Older";
+"Start of history" = "Start of history";
+"Old task: no stored original or acceptance. The text below is what its records have; dispatch history and the close conclusion were not saved." = "Old task: no stored original or acceptance. The text below is what its records have; dispatch history and the close conclusion were not saved.";
+
 "This CLI can't start here: %@. What's saved stays until you pick another." = "This CLI can't start here: %@. What's saved stays until you pick another.";
 "Still reading what's installed. This seat's CLI is kept as it is." = "Still reading what's installed. This seat's CLI is kept as it is.";
 "Changed for this seat only. Putting the seat back to its role takes this with it." = "Changed for this seat only. Putting the seat back to its role takes this with it.";
@@ -1424,7 +1460,6 @@
 "Collapse all" = "Collapse all";
 "Workbench" = "Workbench";
 "Pick a file to see its code and its changes" = "Pick a file to see its code and its changes";
-"The bars at the left mark lines changed after you opened this file" = "The bars at the left mark lines changed after you opened this file";
 "%@ directories" = "%@ directories";
 "%@ being changed" = "%@ being changed";
 "%@ more" = "%@ more";

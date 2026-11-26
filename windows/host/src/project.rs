@@ -574,7 +574,7 @@ pub fn write_fixture(path: &str) -> bool {
         color: PaneColor::None,
         // And a tab name, for the same reason.
         windows: vec![Window { frame: None, front: 0, tabs: vec![Tab { root, title: Some("fixture tab".to_string()) }] }],
-        next_scrollback: None,
+        next_scrollback: None, opened_by_supervisor: Vec::new(),
     };
 
     match emit(&snapshot) {
@@ -756,7 +756,7 @@ mod tests {
             group: None,
             color: PaneColor::None,
             windows: root.map(|root| Window { frame: None, front: 0, tabs: vec![Tab::unnamed(root)] }).into_iter().collect(),
-            next_scrollback,
+            next_scrollback, opened_by_supervisor: Vec::new(),
         }
     }
 
@@ -1037,7 +1037,7 @@ mod tests {
             group: None,
             color: PaneColor::None,
             windows: vec![Window { frame: None, front: 0, tabs: vec![Tab::unnamed(saved.clone())] }],
-            next_scrollback: None,
+            next_scrollback: None, opened_by_supervisor: Vec::new(),
         };
         let bytes = emit(&snapshot).expect("a stack is written");
         let back = parse_snapshot(bytes.as_bytes()).expect("and read");

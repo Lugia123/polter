@@ -1,0 +1,14 @@
+{
+  "key": "view-doc",
+  "name": "Document",
+  "version": "1.0.0",
+  "description": "Shows a Word .docx as a document: headings, lists, tables, pictures, headers, footers and notes, rendered offline from the file's own parts. The page never runs a macro, never executes the document's scripts, and removes every external address from the DOM before showing it. The old binary .doc is not claimed by this plugin -- there is no free renderer for it -- and the layout is what HTML can show, not a page-for-page copy of Word. Read-only: there is nothing here that writes.",
+
+  "preview": {
+    "extensions": [".docx", ".docm"],
+    "render": "page",
+    "page": "page/index.html",
+    "reads": "file",
+    "priority": 60
+  }
+}

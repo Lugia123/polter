@@ -50,7 +50,8 @@
     "files-2140-v2-palette": "design 2140 v2, src/files-palette.css (`--scrim`, the one the preview pages load last and the one `.split.over > .cv::after` lays over the terminal), read for task 2634 M2",
     "files-2665-v3": "design 2665 v3, src/files4.css: `.actbar { background: var(--actbar-bg) }` with `--actbar-bg` #171B21 under `.d` (line 17) and #EFF1F5 under `.l` (line 27), read for task 2719 S2 and approved with the 2713 design",
   "v5-search": "design 2793 v5 (task 2979's prototype, `polter-artifacts/2793/v5/index.html`): `--search-hl-bg` / `--search-hl-fg` for matched text, `--search-target-bg` / `--search-target-border` for the located row; read for task 2982",
-  "task-3002-chat-bar": "the user's ruling of 2026-11-06 (tasks 3002 and 3004): the chat's own scroll bar, graduated in loaded rows. The thumb keeps a 36pt minimum so a night's messages stay grabbable, the track is 10pt wide with 6pt to the window's edge -- the same three numbers on both hosts, which is why they are here rather than in either host's source"
+  "task-3002-chat-bar": "the user's ruling of 2026-11-06 (tasks 3002 and 3004): the chat's own scroll bar, graduated in loaded rows. The thumb keeps a 36pt minimum so a night's messages stay grabbable, the track is 10pt wide with 6pt to the window's edge -- the same three numbers on both hosts, which is why they are here rather than in either host's source",
+  "markdown-3494": "design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497"
   },
 
   "numbers": {
@@ -673,6 +674,7 @@
       "detail_pad_left": { "v": 38, "doc": "Lines the detail up with the title column." },
       "detail_column_gap": 40,
       "detail_left_width": { "v": 440, "doc": "The task and its log; the group's messages take the rest." },
+      "detail_narrow_width": { "v": 760, "doc": "Task 3500: narrower than this the detail is one column -- the original, acceptance, related, dispatches and timeline, then the task channel and the public mentions -- instead of two. It is `detail_left_width` + `detail_column_gap` + room for the right column." },
       "heading_height": { "v": 24, "doc": "\"The task\", \"What happened\", \"What the group said\"." },
       "heading_rule_gap": { "v": 12, "doc": "From a heading to the line after it." },
       "body_bottom": { "v": 12, "doc": "Under the task's words." },
@@ -713,6 +715,52 @@
       "hit_radius": { "v": 3, "doc": "Under the words of a title the filter found." },
       "no_match_top": { "v": 24, "doc": "#2083: over the words that say nothing matched." },
       "no_match_gap": { "v": 4, "doc": "Between their two lines." }
+    },
+    "markdown": {
+      "_src": "markdown-3494",
+      "_doc": [
+        "The Markdown preview page's reading numbers (design 3494, 3.2; task 3497).",
+        "The page paints from these and keeps no copy of its own; a page is handed",
+        "them by `look()`. A line height is a CSS multiplier, `measure_ch` is a width",
+        "in `ch` (the reading column follows the face rather than a width in points),",
+        "and a heading size is in points like every other length here."
+      ],
+      "body_line_height": {
+        "v": 1.65,
+        "doc": "The reading column's line height, as a CSS multiplier rather than a height."
+      },
+      "code_line_height": {
+        "v": 1.45,
+        "doc": "A code block's line height, as a CSS multiplier."
+      },
+      "measure_ch": {
+        "v": 70,
+        "doc": "The reading column's maximum width, in `ch`. A width in points would not follow the face and would make a 440 pt preview scroll sideways."
+      },
+      "heading_1": {
+        "v": 17,
+        "doc": "A level-1 heading, in points. The page never draws one below `font.min`."
+      },
+      "heading_2": {
+        "v": 15,
+        "doc": "A level-2 heading, in points."
+      },
+      "heading_3": {
+        "v": 13,
+        "doc": "A level-3 heading, in points; the floor the other levels share."
+      },
+      "heading_4": {
+        "v": 13,
+        "doc": "A level-4 heading, in points; the same size as body text, told apart by weight and colour."
+      },
+      "heading_5": {
+        "v": 13,
+        "doc": "A level-5 heading, in points."
+      },
+      "heading_6": {
+        "v": 13,
+        "doc": "A level-6 heading, in points."
+      }
     }
   },
 
@@ -868,7 +916,15 @@
     "task_done": { "light": "#545557", "dark": "#B4B8BB", "src": "task-v9", "doc": "Done, waiting to be closed: as `text_secondary`." },
     "task_closed": { "light": "#616365", "dark": "#95999C", "src": "task-v9", "doc": "Closed: as `text_tertiary`." },
     "task_cancelled": { "light": "#616365", "dark": "#95999C", "src": "task-v9", "doc": "Cancelled: as `text_tertiary`." },
-    "preview_scrim": { "light": "#000000@0.18", "dark": "#000000@0.45", "src": "files-2140-v2-palette", "doc": "Over a terminal the preview is drawn over, so the 40 of it left in sight reads as behind rather than as a second terminal (task 2634, #2140 M2; the design's `src/files-palette.css` `--scrim`, which `.split.over > .cv::after` lays on the terminal)." }
+    "preview_scrim": { "light": "#000000@0.18", "dark": "#000000@0.45", "src": "files-2140-v2-palette", "doc": "Over a terminal the preview is drawn over, so the 40 of it left in sight reads as behind rather than as a second terminal (task 2634, #2140 M2; the design's `src/files-palette.css` `--scrim`, which `.split.over > .cv::after` lays on the terminal)." },
+
+    "syntax_keyword": { "light": "#7A3E9D", "dark": "#C99AE8", "src": "markdown-3494", "doc": "A language's keyword (`hljs-keyword`) inside a code block, on `surface_row`." },
+    "syntax_string": { "light": "#1F6B3A", "dark": "#8FD6A8", "src": "markdown-3494", "doc": "A string literal (`hljs-string`)." },
+    "syntax_number": { "light": "#8A4B00", "dark": "#E8C07A", "src": "markdown-3494", "doc": "A number, symbol or bullet (`hljs-number`, `hljs-symbol`, `hljs-bullet`)." },
+    "syntax_comment": { "light": "#616365", "dark": "#95999C", "src": "markdown-3494", "doc": "A comment (`hljs-comment`, `hljs-quote`); the same value as `text_tertiary`." },
+    "syntax_function": { "light": "#1F5FA8", "dark": "#7CC4FF", "src": "markdown-3494", "doc": "A function or section title (`hljs-function`, `hljs-title`, `hljs-section`)." },
+    "syntax_type": { "light": "#0B6670", "dark": "#6FD7D0", "src": "markdown-3494", "doc": "A type or built-in (`hljs-type`, `hljs-built_in`)." },
+    "syntax_punctuation": { "light": "#545557", "dark": "#B4B8BB", "src": "markdown-3494", "doc": "Braces, operators and other punctuation (`hljs-punctuation`, `hljs-operator`); the same value as `text_secondary`." }
   },
 
   "strings": {
@@ -924,7 +980,7 @@
     "large": 3,
     "glyph": 3,
     "pairs": [
-      { "on": "surface_row", "text": ["text", "text_secondary", "text_tertiary", "attention_text", "problem_word"], "large": ["attention_text", "problem_text"], "glyph": ["attention", "problem", "working"] },
+      { "on": "surface_row", "text": ["text", "text_secondary", "text_tertiary", "attention_text", "problem_word", "syntax_keyword", "syntax_string", "syntax_number", "syntax_comment", "syntax_function", "syntax_type", "syntax_punctuation"], "large": ["attention_text", "problem_text"], "glyph": ["attention", "problem", "working"] },
       { "on": "surface_row_selected", "text": ["text", "text_secondary", "attention_text", "problem_word"], "large": ["attention_text", "problem_text"], "glyph": ["attention", "problem", "working"] },
       { "on": "surface_window_tab", "text": ["text_secondary"], "glyph": ["attention", "problem", "working"] },
       { "on": "surface_window_tab_selected", "text": ["text"], "glyph": ["attention", "problem", "working"] },

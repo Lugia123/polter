@@ -1,0 +1,18 @@
+{
+  "name": "SheetJS Community Edition",
+  "package": "xlsx",
+  "version": "0.20.3",
+  "why_the_cdn": "The npm registry's `xlsx` stops at 0.18.5; SheetJS documents the CDN tarball as the authoritative source for CE. `npm i xlsx` would fetch a different, older build.",
+  "url": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz",
+  "tarball_sha256": "8dc73fc3b00203e72d176e85b50938627c7b086e607c682e8d3c22c02bb99fe8",
+  "tarball_bytes": 2409319,
+  "file_in_tarball": "package/dist/xlsx.full.min.js",
+  "vendored_file": "plugins/view-sheet/page/vendor/xlsx.full.min.js",
+  "vendored_sha256": "cc015130aa8521e7f088f88898eba949ccdcbfb38df0bd129b44b7273c3a6f41",
+  "vendored_bytes": 951904,
+  "license": "Apache-2.0",
+  "license_file_in_tarball": "package/LICENSE",
+  "vendored_license": "plugins/view-sheet/page/vendor/LICENSE-sheetjs.txt",
+  "attribution_notice": "plugins/view-sheet/page/vendor/NOTICE-sheetjs.txt",
+  "runtime_dependencies": []
+}

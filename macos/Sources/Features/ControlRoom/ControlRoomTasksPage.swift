@@ -30,6 +30,16 @@ final class ControlRoomTasksFeed: ObservableObject {
     private var said: String?
     /// What the last answer lacked, as last said.
     private var saidMissing: [String] = []
+    /// The open task's channel, every page read so far (#3500). The merge
+    /// -- a duplicate at a page boundary, an older page in front, a stale
+    /// page for another task -- is `Tasks.ChannelPages`, tested without a
+    /// feed.
+    private var channelPages = Tasks.ChannelPages()
+    /// The cursor of the older page asked for: **one shot**, cleared when
+    /// the answer comes back.
+    private var channelBefore: UInt64?
+    /// How many messages one answer asks for.
+    static let channelPage = 30
     let source: ControlRoomPageSource
 
     init(source: ControlRoomPageSource) {
@@ -44,6 +54,8 @@ final class ControlRoomTasksFeed: ObservableObject {
             openTask = nil
             closed = false
             filter = nil
+            channelPages.reset(to: nil)
+            channelBefore = nil
         }
         fetch()
     }
@@ -111,14 +123,74 @@ final class ControlRoomTasksFeed: ObservableObject {
         fetch()
     }
 
+    /// A related task's chip: it is selected and opened. A filter that
+    /// would hide it is cleared, and a closed one is listed, so the open
+    /// task is on the page that is asked for.
+    func openRelated(_ id: UInt64, state: String) {
+        guard id != openTask else { return }
+        if filter != nil {
+            filter = nil
+            Ghostty.logger.notice("control room: task page: filter cleared to open related #\(id, privacy: .public)")
+        }
+        if state != "open" { closed = true }
+        selected = id
+        openTask = id
+        fetch()
+    }
+
+    /// One more page of the open task's channel, from its oldest message
+    /// already read (#3500).
+    func channelOlder() {
+        guard let a = answer, let open = openTask,
+              let detail = (a.open.first { $0.id == open } ?? a.closed.first { $0.id == open })?.detail,
+              detail.record_v2, channelPages.more, let seq = channelPages.oldest
+        else { return }
+        channelBefore = seq
+        fetch()
+    }
+
+    /// Keep the page of the open task's channel the answer carried. The
+    /// merge is `Tasks.ChannelPages`; this only says which task the answer
+    /// was asked for, so a page that comes back after the person opened
+    /// another task is dropped.
+    private func mergeChannel(_ a: inout Tasks.Answer, requested: UInt64?, older: Bool) {
+        guard let open = openTask, requested == open else { return }
+        func merge(_ task: inout Tasks.Task) {
+            guard var d = task.detail, d.record_v2 else { return }
+            channelPages.merge(task: requested, visible: d.channel_visible,
+                               page: d.channel, pageMore: d.channel_more, older: older)
+            d.channel = channelPages.entries
+            d.channel_more = channelPages.more
+            task.detail = d
+        }
+        if let i = a.open.firstIndex(where: { $0.id == open }) {
+            merge(&a.open[i])
+        } else if let i = a.closed.firstIndex(where: { $0.id == open }) {
+            merge(&a.closed[i])
+        }
+    }
+
     func fetch() {
         guard let group else { return }
-        let request = Tasks.request(group: group, openTask: openTask, closed: closed, filter: filter, selected: selected)
+        // A different task open: its channel starts at its newest page.
+        channelPages.reset(to: openTask)
+        // Which task this answer will be for: a page that comes back after
+        // a switch is dropped by the merge.
+        let requested = openTask
+        let request = Tasks.request(group: group, openTask: openTask, closed: closed, filter: filter, selected: selected,
+                                    channelBefore: channelBefore,
+                                    channelLimit: channelBefore == nil ? nil : UInt64(Self.channelPage))
         let result = source.ask(request).flatMap { text -> Result<Tasks.Answer, ControlRoomPageSource.Failure> in
             do { return .success(try Tasks.decode(Data(text.utf8))) } catch { return .failure(.unreadable("\(error)")) }
         }
         switch result {
-        case let .success(a) where a.group == group:
+        case .success(var a) where a.group == group:
+            // The channel page, merged with the ones already read; the
+            // cursor is one shot, so an ordinary refresh asks for the
+            // newest page again.
+            let older = channelBefore != nil
+            channelBefore = nil
+            mergeChannel(&a, requested: requested, older: older)
             let was = selected
             // A task the core no longer has is neither selected nor open;
             // while filtering, the first it found is (#2083).
@@ -405,7 +477,9 @@ struct ControlRoomTasksPage: View {
                 if let detail = task.detail {
                     VStack(alignment: .leading, spacing: 0) {
                         line(task, cols: cols, width: width, closed: false, keys: keys, theme: theme)
-                        ControlRoomTaskDetail(detail: detail, width: width, theme: theme)
+                        ControlRoomTaskDetail(detail: detail, width: width, theme: theme,
+                                              openRelated: { feed.openRelated($0, state: $1) },
+                                              channelOlder: { feed.channelOlder() })
                     }
                     .background(RoundedRectangle(cornerRadius: CGFloat(Metrics.detailRadiusMac), style: .continuous)
                         .fill(theme.perfCard.color))
@@ -426,8 +500,26 @@ struct ControlRoomTasksPage: View {
                 .id(Self.closedLineID)
             }
             ForEach(Array(a.closed.enumerated()), id: \.element.id) { i, task in
-                line(task, cols: cols, width: width, closed: true, keys: keys, theme: theme)
-                    .overlay(alignment: .top) { if ruled(i, closed: true) { rule(theme) } }
+                // A closed task's detail is shown too (task 3500): the
+                // close conclusion is part of what the person came to
+                // read, and the core attaches `detail` to a closed row
+                // asked for, as it does for an open one.
+                if let detail = task.detail {
+                    VStack(alignment: .leading, spacing: 0) {
+                        line(task, cols: cols, width: width, closed: true, keys: keys, theme: theme)
+                        ControlRoomTaskDetail(detail: detail, width: width, theme: theme,
+                                              openRelated: { feed.openRelated($0, state: $1) },
+                                              channelOlder: { feed.channelOlder() })
+                    }
+                    .background(RoundedRectangle(cornerRadius: CGFloat(Metrics.detailRadiusMac), style: .continuous)
+                        .fill(theme.perfCard.color))
+                    .overlay(RoundedRectangle(cornerRadius: CGFloat(Metrics.detailRadiusMac), style: .continuous)
+                        .strokeBorder(theme.perfCardEdge.color, lineWidth: CGFloat(Look.Line.hairline)))
+                    .padding(.vertical, CGFloat(Metrics.detailMarginY))
+                } else {
+                    line(task, cols: cols, width: width, closed: true, keys: keys, theme: theme)
+                        .overlay(alignment: .top) { if ruled(i, closed: true) { rule(theme) } }
+                }
             }
         }
     }
@@ -566,6 +658,11 @@ struct ControlRoomTaskDetail: View {
     var detail: Tasks.Detail
     var width: CGFloat
     var theme: Look.Theme
+    /// A related task's chip: open it, and whether it is closed. Supplied
+    /// by the page's feed (#3500).
+    var openRelated: (UInt64, String) -> Void = { _, _ in }
+    /// The task channel's "older" control.
+    var channelOlder: () -> Void = {}
 
     /// What lies between two lines of the wording so that a line is
     /// `task_page.body_line_height` tall: that less the body font's own.
@@ -576,44 +673,269 @@ struct ControlRoomTaskDetail: View {
 
     var body: some View {
         let inner = max(width - CGFloat(Metrics.detailPadLeft + Metrics.detailPadRight), 0)
-        let leftW = max(min(CGFloat(Metrics.detailLeftWidth), (inner - CGFloat(Metrics.detailColumnGap)) / 2), 0)
         VStack(alignment: .leading, spacing: 14) {
             if detail.squad != nil || detail.worktree != nil || detail.tokens != nil {
                 topBanner(width: inner)
             }
-            HStack(alignment: .top, spacing: CGFloat(Metrics.detailColumnGap)) {
-                VStack(alignment: .leading, spacing: 0) {
-                    heading(detail.body_title)
-                    Text(detail.body).foregroundStyle(theme.text.color).lineSpacing(Self.bodyLineSpacing)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.bottom, CGFloat(Metrics.bodyBottom))
-                    heading(detail.log_title)
-                    ForEach(Array(detail.log.enumerated()), id: \.offset) { i, l in
-                        log(l, first: i == 0, last: i == detail.log.count - 1)
-                    }
-                }
-                .frame(width: leftW, alignment: .leading)
-                VStack(alignment: .leading, spacing: 0) {
-                    heading(detail.said_title)
-                    ForEach(Array(detail.said.enumerated()), id: \.offset) { _, s in
-                        VStack(alignment: .leading, spacing: 0) {
-                            HStack(spacing: CGFloat(Metrics.saidHeadGap)) {
-                                Text(s.at).font(.system(size: CGFloat(Look.Font.body), design: .monospaced)).foregroundStyle(theme.textSecondary.color)
-                                Text(s.who).font(.system(size: CGFloat(Look.Font.body), weight: .semibold, design: .monospaced)).foregroundStyle(theme.text.color)
-                            }
-                            Text(s.text).foregroundStyle(theme.text.color).lineSpacing(Self.bodyLineSpacing)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(.bottom, CGFloat(Metrics.saidBottom))
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if detail.hasRecordV2 {
+                meta(width: inner)
+            }
+            if !detail.hasRecordV2 {
+                oldShape(width: inner)
+            } else if Tasks.narrowDetail(width: inner) {
+                narrowShape(width: inner)
+            } else {
+                wideShape(width: inner)
             }
         }
         .padding(.top, CGFloat(Metrics.detailPadTop))
         .padding(.leading, CGFloat(Metrics.detailPadLeft))
         .padding(.trailing, CGFloat(Metrics.detailPadRight))
         .padding(.bottom, CGFloat(Metrics.detailPadBottom))
+    }
+
+    /// Whose task it is, and -- for an old one -- what its record does not
+    /// have. Full width, above either shape of the rest.
+    @ViewBuilder
+    private func meta(width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !detail.creator.isEmpty {
+                HStack(spacing: CGFloat(Metrics.saidHeadGap)) {
+                    Text(String(localized: "Creator", comment: "任务详情：创建者那一行的标签"))
+                        .foregroundStyle(theme.textSecondary.color)
+                    Text(detail.creator)
+                        .font(.system(size: CGFloat(Look.Font.body), weight: .semibold, design: .monospaced))
+                        .foregroundStyle(theme.text.color)
+                }
+            }
+            if detail.isLegacy {
+                Text(String(localized: "Old task: no stored original or acceptance. The text below is what its records have; dispatch history and the close conclusion were not saved.",
+                            comment: "任务详情：旧任务没有保存原文与验收时的说明"))
+                    .foregroundStyle(theme.textTertiary.color)
+                    .lineSpacing(Self.bodyLineSpacing)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: width, alignment: .leading)
+            }
+        }
+        .frame(width: width, alignment: .leading)
+    }
+
+    /// A core before record v2: the page exactly as it was -- the task's
+    /// words and its log on the left, what the group said on the right.
+    /// Nothing is called "not saved", because that core never promised it.
+    private func oldShape(width: CGFloat) -> some View {
+        let leftW = max(min(CGFloat(Metrics.detailLeftWidth), (width - CGFloat(Metrics.detailColumnGap)) / 2), 0)
+        return HStack(alignment: .top, spacing: CGFloat(Metrics.detailColumnGap)) {
+            VStack(alignment: .leading, spacing: 0) {
+                heading(detail.body_title)
+                bodyText(detail.body, color: theme.text)
+                    .padding(.bottom, CGFloat(Metrics.bodyBottom))
+                timeline()
+            }
+            .frame(width: leftW, alignment: .leading)
+            saidSection()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// Wide: the task on the left, its channel and the public mentions on
+    /// the right (#3500).
+    private func wideShape(width: CGFloat) -> some View {
+        let leftW = max(min(CGFloat(Metrics.detailLeftWidth), (width - CGFloat(Metrics.detailColumnGap)) / 2), 0)
+        let rightW = max(width - leftW - CGFloat(Metrics.detailColumnGap), 0)
+        return HStack(alignment: .top, spacing: CGFloat(Metrics.detailColumnGap)) {
+            VStack(alignment: .leading, spacing: 14) {
+                originalSection()
+                acceptanceSection()
+                if !detail.related.isEmpty { relatedSection(width: leftW) }
+                dispatchSection()
+                timeline()
+            }
+            .frame(width: leftW, alignment: .leading)
+            VStack(alignment: .leading, spacing: 14) {
+                channelSection(width: rightW)
+                saidSection()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    /// Narrow: one column, in reading order.
+    private func narrowShape(width: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            originalSection()
+            acceptanceSection()
+            if !detail.related.isEmpty { relatedSection(width: width) }
+            dispatchSection()
+            timeline()
+            channelSection(width: width)
+            saidSection()
+        }
+        .frame(width: width, alignment: .leading)
+    }
+
+    private func bodyText(_ text: String, color: Look.RGBA) -> some View {
+        Text(text)
+            .foregroundStyle(color.color)
+            .lineSpacing(Self.bodyLineSpacing)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func originalSection() -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            heading(detail.body_title)
+            bodyText(detail.body, color: theme.text)
+        }
+    }
+
+    private func acceptanceSection() -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            heading(detail.acceptance_title)
+            if detail.acceptance.isEmpty {
+                bodyText(Tasks.notRecorded(legacy: detail.isLegacy), color: theme.textTertiary)
+            } else {
+                bodyText(detail.acceptance, color: theme.text)
+            }
+        }
+    }
+
+    private func relatedSection(width: CGFloat) -> some View {
+        let face = SafeFace(size: CGFloat(Look.Font.body))
+        let rows = Tasks.relatedRows(detail.related, width: width) { SafeTextMeasure.width($0, in: face) }
+        return Group {
+            if !detail.related.isEmpty {
+                VStack(alignment: .leading, spacing: CGFloat(Metrics.keyGap)) {
+                    heading(String(localized: "Related tasks", comment: "任务详情：关联任务区块的标题"))
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        HStack(spacing: CGFloat(Metrics.keyGap)) {
+                            ForEach(row) { r in
+                                Text("#\(r.id) \(r.title)")
+                                    .lineLimit(1).truncationMode(.tail)
+                                    .foregroundStyle(theme.text.color)
+                                    .padding(.horizontal, CGFloat(Metrics.keyPadX))
+                                    .frame(height: CGFloat(Metrics.keyHeight))
+                                    .background(RoundedRectangle(cornerRadius: CGFloat(Look.Radius.row))
+                                        .fill(theme.perfCardEdge.color))
+                                    .contentShape(Rectangle())
+                                    .onTapGesture { openRelated(r.id, r.state) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func dispatchSection() -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            heading(detail.dispatch_title)
+            if detail.dispatches.isEmpty {
+                bodyText(Tasks.noDispatchYet(legacy: detail.isLegacy), color: theme.textTertiary)
+            } else {
+                ForEach(Array(detail.dispatches.enumerated()), id: \.offset) { _, d in
+                    VStack(alignment: .leading, spacing: 0) {
+                        HStack(spacing: CGFloat(Metrics.saidHeadGap)) {
+                            Text(d.at).font(.system(size: CGFloat(Look.Font.body), design: .monospaced))
+                                .foregroundStyle(theme.textSecondary.color)
+                            Text(d.seat.isEmpty ? d.who : d.seat)
+                                .font(.system(size: CGFloat(Look.Font.body), weight: .semibold, design: .monospaced))
+                                .foregroundStyle(theme.text.color)
+                            Text(Tasks.sentWord(d.sent))
+                                .foregroundStyle((d.sent ? theme.taskDone : theme.problemText).color)
+                            if !d.sent {
+                                let why = Tasks.whyWord(d.why)
+                                if !why.isEmpty {
+                                    Text("(\(why))").foregroundStyle(theme.textSecondary.color)
+                                }
+                            }
+                        }
+                        bodyText(d.text, color: theme.text)
+                            .padding(.bottom, 8)
+                    }
+                }
+            }
+        }
+    }
+
+    /// The task channel (#3500): the channel's own messages, a page at a
+    /// time, and never the public channel's mentions -- those are the
+    /// section beside it.
+    @ViewBuilder
+    private func channelSection(width: CGFloat) -> some View {
+        // An answer from a core before this key existed: nothing is drawn,
+        // rather than "you cannot see it".
+        if let visible = detail.channel_visible {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: CGFloat(Metrics.headingRuleGap)) {
+                    Text(detail.channel_title).foregroundStyle(theme.textSecondary.color).fixedSize()
+                    theme.stackTabSeparator.color.frame(height: CGFloat(Look.Line.hairline))
+                    if visible {
+                        // The same cap the Windows host draws
+                        // (`channel_section`): `key_height` tall, the key
+                        // box's padding, `radius.row`.
+                        Text(detail.channel_more
+                             ? String(localized: "Older", comment: "任务详情·任务频道：往前翻一页")
+                             : String(localized: "Start of history", comment: "任务详情·任务频道：已经到最早"))
+                            .foregroundStyle(detail.channel_more ? theme.text.color : theme.textTertiary.color)
+                            .padding(.horizontal, CGFloat(Metrics.keyPadX))
+                            .frame(height: CGFloat(Metrics.keyHeight))
+                            .background(RoundedRectangle(cornerRadius: CGFloat(Look.Radius.row))
+                                .fill(theme.perfCardEdge.color))
+                            .contentShape(Rectangle())
+                            .onTapGesture { if detail.channel_more { channelOlder() } }
+                    }
+                }
+                .frame(height: CGFloat(Metrics.headingHeight))
+                if !visible {
+                    bodyText(String(localized: "You cannot see this task's channel", comment: "任务详情·任务频道：不是你能看的频道"),
+                             color: theme.textTertiary)
+                } else if detail.channel.isEmpty {
+                    bodyText(String(localized: "No messages in this channel yet", comment: "任务详情·任务频道：还没有消息"),
+                             color: theme.textTertiary)
+                } else {
+                    ForEach(Array(detail.channel.enumerated()), id: \.offset) { _, line in
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack(spacing: CGFloat(Metrics.saidHeadGap)) {
+                                Text(line.at).font(.system(size: CGFloat(Look.Font.body), design: .monospaced))
+                                    .foregroundStyle(theme.textSecondary.color)
+                                Text(line.who)
+                                    .font(.system(size: CGFloat(Look.Font.body), weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(theme.text.color)
+                            }
+                            bodyText(line.text, color: theme.text)
+                                .padding(.bottom, CGFloat(Metrics.saidBottom))
+                        }
+                    }
+                }
+            }
+            .frame(width: width, alignment: .leading)
+        }
+    }
+
+    private func saidSection() -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            heading(detail.said_title)
+            ForEach(Array(detail.said.enumerated()), id: \.offset) { _, s in
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: CGFloat(Metrics.saidHeadGap)) {
+                        Text(s.at).font(.system(size: CGFloat(Look.Font.body), design: .monospaced)).foregroundStyle(theme.textSecondary.color)
+                        Text(s.who).font(.system(size: CGFloat(Look.Font.body), weight: .semibold, design: .monospaced)).foregroundStyle(theme.text.color)
+                    }
+                    bodyText(s.text, color: theme.text)
+                        .padding(.bottom, CGFloat(Metrics.saidBottom))
+                }
+            }
+        }
+    }
+
+    private func timeline() -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            heading(detail.log_title)
+            ForEach(Array(detail.log.enumerated()), id: \.offset) { i, l in
+                log(l, first: i == 0, last: i == detail.log.count - 1)
+            }
+        }
     }
 
     @ViewBuilder
@@ -840,17 +1162,43 @@ struct ControlRoomTaskDetail: View {
     @ViewBuilder
     private func log(_ l: Tasks.LogLine, first: Bool, last: Bool) -> some View {
         switch l {
-        case let .event(at, who, text, isLast):
-            HStack(spacing: 0) {
-                Text(at ?? "").font(.system(size: CGFloat(Look.Font.body), design: .monospaced)).foregroundStyle(theme.textSecondary.color)
-                    .frame(width: CGFloat(Metrics.logTime), alignment: .leading)
-                track(height: CGFloat(Metrics.logRow), from: first ? CGFloat(Metrics.logRow) / 2 : 0, to: last ? CGFloat(Metrics.logRow) / 2 : CGFloat(Metrics.logRow),
-                      dot: isLast ? .filled : .ring, dashed: false)
-                Text(who ?? "").font(.system(size: CGFloat(Look.Font.body), design: .monospaced)).foregroundStyle(theme.textSecondary.color)
-                    .frame(width: CGFloat(Metrics.logWho), alignment: .leading)
-                Text(text).foregroundStyle(theme.text.color).lineLimit(1).truncationMode(.tail)
+        case let .event(at, who, text, isLast, reason, conclusion, sent):
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 0) {
+                    Text(at ?? "").font(.system(size: CGFloat(Look.Font.body), design: .monospaced)).foregroundStyle(theme.textSecondary.color)
+                        .frame(width: CGFloat(Metrics.logTime), alignment: .leading)
+                    track(height: CGFloat(Metrics.logRow), from: first ? CGFloat(Metrics.logRow) / 2 : 0, to: last ? CGFloat(Metrics.logRow) / 2 : CGFloat(Metrics.logRow),
+                          dot: isLast ? .filled : .ring, dashed: false)
+                    Text(who ?? "").font(.system(size: CGFloat(Look.Font.body), design: .monospaced)).foregroundStyle(theme.textSecondary.color)
+                        .frame(width: CGFloat(Metrics.logWho), alignment: .leading)
+                    // #3500 (§4.4): a dispatch that did not reach its
+                    // terminal is in the problem ink. The line's own words
+                    // already say so; this is the same fact where the eye
+                    // lands first.
+                    Text(text)
+                        .foregroundStyle((sent == false ? theme.problemText : theme.text).color)
+                        .lineLimit(1).truncationMode(.tail)
+                }
+                .frame(height: CGFloat(Metrics.logRow))
+                // The record's own words under the event that carried
+                // them: a progress line's reason and a close's conclusion.
+                if let reason {
+                    Text("\(String(localized: "Reason", comment: "任务详情·时间线：进度事件的原因")): \(reason)")
+                        .foregroundStyle(theme.textSecondary.color)
+                        .lineSpacing(Self.bodyLineSpacing)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, CGFloat(Metrics.logTime + Metrics.logTrack + Metrics.logWho))
+                        .padding(.bottom, 2)
+                }
+                if let conclusion {
+                    Text("\(String(localized: "Conclusion", comment: "任务详情·时间线：关单结论")): \(conclusion)")
+                        .foregroundStyle(theme.text.color)
+                        .lineSpacing(Self.bodyLineSpacing)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, CGFloat(Metrics.logTime + Metrics.logTrack + Metrics.logWho))
+                        .padding(.bottom, 2)
+                }
             }
-            .frame(height: CGFloat(Metrics.logRow))
         case let .gap(text):
             HStack(spacing: 0) {
                 Color.clear.frame(width: CGFloat(Metrics.logTime))

@@ -40,6 +40,12 @@ struct ProjectPages: Equatable {
 
     private(set) var windows: [Window]
     private var nextID: Int
+    /// The snapshot names of the panes the project's supervisor opened
+    /// (task 3491, the file's `opened_by_supervisor`). Carried with the
+    /// pages so a save that cannot tell -- no supervisor right now -- keeps
+    /// the file's marks instead of writing them away. Never written for a
+    /// name no page has: a page taken out takes its panes' names with it.
+    private(set) var openedBySupervisor: Set<String> = []
 
     /// A project with no page yet.
     init() {
@@ -60,6 +66,7 @@ struct ProjectPages: Equatable {
             return Window(frame: window.frame, front: pages[front].id, pages: pages)
         }
         nextID = next
+        openedBySupervisor = Set(file.openedBySupervisor)
     }
 
     /// An id for a page that is being added. The page itself arrives with
@@ -314,7 +321,8 @@ struct ProjectPages: Equatable {
         group: String?,
         color: PaneColor,
         nextScrollback: Int?,
-        screen: Screen
+        screen: Screen,
+        openedBySupervisor openedNow: Set<String> = []
     ) -> (pages: ProjectPages, file: ProjectFile) {
         let (live, frames, keepingFront) = (screen.live, screen.frames, screen.keepingFront)
         let seated = live.contains { $0.root.seatCount > 0 }
@@ -328,10 +336,19 @@ struct ProjectPages: Equatable {
             Live(id: $0.id, window: $0.window, index: $0.index, selected: $0.selected,
                  root: $0.root.keepingWhatTheFileKnew(known), title: $0.title)
         }
-        let pages = base.updated(live: told, frames: frames, keepingFront: keepingFront)
+        var pages = base.updated(live: told, frames: frames, keepingFront: keepingFront)
+        // Task 3491: the panes the supervisor opened. What a save could see
+        // is added; what the file knew stays -- a save with no supervisor
+        // to compare cannot say "no" -- and a name no page has any more
+        // goes with its page.
+        var opened = self.openedBySupervisor
+        opened.formUnion(openedNow)
+        let still = Set(pages.scrollbackFilenames)
+        pages.openedBySupervisor = opened.intersection(still)
         return (pages, ProjectFile(
             name: name, savedAt: savedAt, group: group, color: color,
-            windows: pages.fileWindows, nextScrollback: nextScrollback))
+            windows: pages.fileWindows, nextScrollback: nextScrollback,
+            openedBySupervisor: pages.scrollbackFilenames.filter { pages.openedBySupervisor.contains($0) }))
     }
 
     // MARK: Across a restart
@@ -373,9 +390,17 @@ struct ProjectPages: Equatable {
         return nil
     }
 
-    /// The snapshot names of the panes the project's supervisor opened.
+    /// The snapshot names of the panes the project's supervisor opened as
+    /// its workers.
     var workerPanes: [String] {
         windows.flatMap { $0.pages.flatMap(\.tab.root.workerPanes) }
+    }
+
+    /// The snapshot names of every pane the project says its supervisor
+    /// opened (task 3491), workers and plain terminals alike, in the order
+    /// the panes stand in the file.
+    var openedPanes: [String] {
+        scrollbackFilenames.filter { openedBySupervisor.contains($0) }
     }
 
     /// Mark the pane called `name` as the supervisor's, **and no other**: a

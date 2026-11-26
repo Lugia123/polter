@@ -48,15 +48,18 @@
   {"name":"web-app","group":"web-app","pages":3,
    "open":[["0x…a1","0x…b1"],["0x…b2"]],
    "supervisor":"0x…a1",
-   "workers":["0x…b1","0x…b2"]},
-  {"name":"notes","group":null,"pages":1,"open":null,"supervisor":null,"workers":[]}
+   "workers":["0x…b1","0x…b2"],
+   "opened":["0x…b1","0x…b2"]},
+  {"name":"notes","group":null,"pages":1,"open":null,"supervisor":null,"workers":[],"opened":[]}
 ]}
 ```
 
 - **每次都是全部**：每个项目、它文件里写的群（没有写 `null`）、它一共几页、**开着的话**每一页上有哪些
   终端（`ghostty_surface_poltergeist_id` 的那个号，`0x` 加 16 位十六进制）、文件标成总管的那一格里现在是
   哪个终端，文件标成「总管开的」那些格里现在是哪些终端（`workers`，任务 #1495，见第 9 节）。没开就是
-  `"open":null`、`"supervisor":null`、`"workers":[]`。**六个键每一项都要写**，漏写不是「没有」，整句被拒。
+  `"open":null`、`"supervisor":null`、`"workers":[]`。**六个键每一项都要写**，漏写不是「没有」，整句被拒；
+  `"opened"`（任务 #3491）是后来加的，**可以不说**——不说就是「不知道宿主那边的文件记了什么」，核心不会把任何格
+  子认成总管开的，已有归属一个也不改。
 - `"unreadable":["notes.json",…]`（#1807，可选）：项目目录里**有、但读不出**的项目文件名。只有 `.json` 算，
   临时文件、`.snap`、`.prev` 不算（不然一个残留的临时文件会让被删项目的群永远解不了绑）。没有就不写，
   不写等于空。核心见 §2：有它在，清单里找不到的绑定先留着。
@@ -248,6 +251,17 @@
 `ProjectPages.workerPanes`；Windows 是 `polter_projects::pages::mark_workers` 与 `Stated::of_open`（任务 #1799，
 在这之前 Windows 恒写 `false`、恒发 `"workers": []`，重开项目以后总管认不出自己的 worker）。两边都把它当成「一旦是
 就一直是」：保存时没有总管可比（项目没有总管、或总管那格没开）就沿用文件里的标记，不写成「不是」。
+
+**「总管开的」还有一份更宽的记录（任务 #3491）**：控制台关总管时，要把它开的**普通终端分屏**也一起关，不只是
+worker。`worker_of` 管的是放置，不能拿来当这个用（#1498）；`opened_by` 才是「这个 agent 开的」，含 worker 与普通
+分屏。它活过重启的通道与上面三段同形：
+
+1. 核心 → 宿主：`who.opened_by`。
+2. 宿主 ↔ 项目文件：这一格的 `opened_by` 等于项目总管那格的终端 → 项目级写一个 `opened_by_supervisor`
+   （快照名列表，格式 4，见 `src/Project.zig`）。**不是 leaf 的 `by_supervisor`**：那条仍只管 worker，恢复时
+   会把它放回总管右边那一摞。
+3. 宿主 → 核心：`projects` 陈述的 `opened`——开着的项目里那些格现在是哪些终端。核心把本轮**还没有人说是谁开的**
+   那些记成总管开的；本轮已经知道的不改。命令是 `项目文件缺这个键`（格式 3）时，宿主发空表，核心不猜、不认领。
 
 ⚠️ Windows 认「哪一格是总管那格」读的是 leaf 的 `agent.supervisor`（`Stated::of_open`、`Pages::mark_supervisor`），
 不是 `supervisor_seat`；mac 只看 `supervisor_seat`。`by_supervisor` 比的是那一格的终端，所以跟着各自宿主认的那一格走。

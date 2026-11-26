@@ -4,16 +4,20 @@
 <meta charset="utf-8">
 <title>Markdown</title>
 <!--
-  The `view-markdown` plugin's preview page (task 3156).
+  The `view-markdown` plugin's preview page (task 3156; look and reading
+  typography, task 3497).
 
-  **Read-only, and it says so by what it calls.** The page uses two of the
-  bridge's eight calls -- `info` and `read` -- and never `propose`, `dirty`,
-  `readRel`, `openPath`, `watch` or `look`. There is no edit button because
-  the manifest declares neither `edits` nor `hands_edit_to`.
+  **Display first; the source is editable on request.** The page reads with
+  `look`, `info` and `read`; when the matched plugin declares `edits` (task
+  3493) it also calls `propose`, `confirmSave` and `dirty`, never
+  `readRel`, `openPath` or `watch`. **Saving is the host's**: the page hands
+  over text and a proposal id, the host asks the person, and the core
+  writes -- there is no `write` call here. A draft survives switching back
+  to Rendered or Source.
 
   **Nothing a document says can load anything.** This is the security rule
-  the page exists around, and it has three halves, all of them in the marked
-  renderers below:
+  the page exists around, and it has three halves, all of them in the
+  renderers in `markdown.js`:
 
     * an image (`![alt](target)`) becomes a line of text carrying its alt and
       its target -- **no `<img>` element is produced at all**, so no request
@@ -28,6 +32,19 @@
   `img-src 'self' data:` are the host's policy, and not making a request is
   what makes that a second line rather than the only one.
 
+  **The look is the host's, and it is one source.** `look()` hands over
+  colours, font names, the body size and its floor, the line height the host
+  measures rows by, the corner radius, the seven syntax colours
+  (`colours.syntax_*`) and the Markdown reading numbers (`markdown.*`);
+  `markdown.js`'s `cssTokens()` writes them as `--pv-*`. The body size is
+  `max(size.body, size.min)`, so the page follows the menu font instead of
+  pinning 13 px, and the source view's line height is the host's point size
+  with `px` written on it (the unit mistake `edit-text` documents). **The
+  page keeps no palette and no second set of numbers**: the shared data
+  (`src/input/control-room-look.json`) is the only one, and a host that does
+  not answer a key leaves the CSS's structural fallback in charge rather
+  than a copy here.
+
   **The bytes come from `window.polter`**: `info` to know what the file is,
   `read(0, n)` for its text. The marked and highlight.js builds are the ones
   under `vendor/`, copied byte for byte from `web/chat/vendor/` (marked
@@ -36,100 +53,290 @@
   highlight.js knows; a block with no language stays plain.
 -->
 <style>
-  :root { color-scheme: light dark; }
+  :root {
+    /* The host's answer decides the theme; until `look()` replies, the
+       system's own preference is the fallback. The numbers below are
+       structural fallbacks for a host that has not answered (or has no
+       `markdown` keys), not a second source: `look.markdown` overrides
+       every one of them. There is deliberately no fallback palette -- an
+       unanswered syntax colour inherits the text colour. */
+    color-scheme: light dark;
+    --pv-size: 13px;
+    --pv-radius: 6px;
+    --pv-source-line: 20px;
+    --pv-text: CanvasText;
+    --pv-secondary: CanvasText;
+    --pv-tertiary: CanvasText;
+    --pv-ground: Canvas;
+    --pv-row: rgba(128,128,128,.12);
+    --pv-line: rgba(128,128,128,.4);
+    --pv-line-faint: rgba(128,128,128,.2);
+    --pv-accent: Highlight;
+    --pv-font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    --pv-font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  :root[data-theme="light"] { color-scheme: light; }
+  :root[data-theme="dark"] { color-scheme: dark; }
   * { box-sizing: border-box; }
   html, body { height: 100%; }
   body {
     margin: 0; display: flex; flex-direction: column;
-    font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
-    font-size: var(--size-body, 13px);
-    background: var(--well, Canvas); color: var(--text, CanvasText);
+    font-family: var(--pv-font-ui);
+    font-size: var(--pv-size);
+    line-height: var(--pv-line-body, 1.65);
+    background: var(--pv-ground); color: var(--pv-text);
   }
   header {
-    flex: 0 0 auto; display: flex; align-items: baseline; gap: 8px;
-    padding: 6px 10px; border-bottom: 1px solid var(--line, rgba(128,128,128,.3));
-    color: var(--text-secondary, inherit);
+    flex: 0 0 auto; display: flex; flex-wrap: wrap; align-items: baseline;
+    gap: 4px 8px; padding: 6px 12px;
+    border-bottom: 1px solid var(--pv-line);
+    color: var(--pv-secondary);
   }
-  header .name { color: var(--text, CanvasText); font-weight: 600; }
-  header .meta { margin-left: auto; font-variant-numeric: tabular-nums; }
-  header .hint { color: var(--text-tertiary, inherit); font-size: .85em; }
+  header .name { color: var(--pv-text); font-weight: 600; }
+  header .meta { font-variant-numeric: tabular-nums; }
+  header .hint { color: var(--pv-tertiary); margin-left: auto; }
   header button {
-    font: inherit; font-size: .85em; color: var(--text-secondary, inherit);
-    background: transparent; border: 1px solid var(--line, rgba(128,128,128,.4));
-    border-radius: var(--radius-card, 4px); padding: 1px 7px; cursor: pointer;
+    font: inherit; font-size: 1em; line-height: 1.3;
+    color: var(--pv-secondary); background: transparent;
+    border: 1px solid var(--pv-line);
+    border-radius: var(--pv-radius); padding: 1px 8px; cursor: pointer;
   }
-  header button.on { color: var(--text, CanvasText); border-color: var(--text-secondary, rgba(128,128,128,.7)); }
+  header button.on {
+    color: var(--pv-text); border-color: var(--pv-secondary);
+  }
+  button:focus-visible, a:focus-visible, summary:focus-visible {
+    outline: 2px solid var(--pv-accent); outline-offset: 2px;
+  }
 
-  main { flex: 1 1 auto; min-height: 0; overflow: auto; }
+  .layout { flex: 1 1 auto; display: flex; min-height: 0; }
+  main { flex: 1 1 auto; min-width: 0; overflow: auto; }
 
-  article { padding: 10px 14px; max-width: 52em; }
+  /* The reading column: the host's size and line height, and a measure in
+     `ch` so it follows the face rather than a width the page invented. A
+     literal 1000 px would make a 440 px preview scroll sideways. */
+  article {
+    max-width: var(--pv-measure, 70ch);
+    padding: 14px 16px 28px;
+    user-select: text;
+  }
   article > :first-child { margin-top: 0; }
   article h1, article h2, article h3, article h4, article h5, article h6 {
-    line-height: 1.25; margin: 1.1em 0 .5em;
+    line-height: 1.3; letter-spacing: 0; margin: 1.3em 0 .4em;
   }
-  article h1 { font-size: 1.5em; }
-  article h2 { font-size: 1.3em; }
-  article h3 { font-size: 1.15em; }
-  article p { margin: .6em 0; }
-  article ul, article ol { padding-left: 1.6em; }
+  /* `look.markdown.heading_*` is the source. The `var(...)` fallbacks are
+     the design's steps off the host's size, and `max()` keeps the menu-font
+     floor: a heading is never drawn smaller than body text. */
+  article h1 {
+    font-size: max(var(--pv-size), var(--pv-h1, calc(var(--pv-size) + 4px)));
+    font-weight: 600;
+    margin-top: 1.5em; margin-bottom: .5em;
+  }
+  article h2 {
+    font-size: max(var(--pv-size), var(--pv-h2, calc(var(--pv-size) + 2px)));
+    font-weight: 600;
+    margin-top: 1.4em; margin-bottom: .45em;
+  }
+  article h3 {
+    font-size: max(var(--pv-size), var(--pv-h3, var(--pv-size)));
+    font-weight: 600;
+  }
+  article h4, article h5, article h6 { font-weight: 600; color: var(--pv-secondary); }
+  article h4 { font-size: max(var(--pv-size), var(--pv-h4, var(--pv-size))); }
+  article h5 { font-size: max(var(--pv-size), var(--pv-h5, var(--pv-size))); }
+  article h6 { font-size: max(var(--pv-size), var(--pv-h6, var(--pv-size))); }
+  article p { margin: .65em 0; }
+  article ul, article ol { margin: .65em 0; padding-left: 1.5em; }
   article li { margin: .2em 0; }
-  article blockquote {
-    margin: .6em 0; padding: .1em .8em;
-    border-left: 3px solid var(--line, rgba(128,128,128,.4));
-    color: var(--text-secondary, inherit);
+  article li::marker { color: var(--pv-secondary); }
+  article li > ul, article li > ol { margin: .2em 0; padding-left: 1.25em; }
+  /* A task list's box, drawn rather than `<input>`: there is nothing to
+     operate, and the check is the host's accent. */
+  .pv-task {
+    display: inline-block; width: 1em; height: 1em; margin-right: .35em;
+    vertical-align: -.1em;
+    border: 1px solid var(--pv-line); border-radius: 3px;
   }
-  article hr { border: 0; border-top: 1px solid var(--line, rgba(128,128,128,.4)); margin: 1.2em 0; }
-  article table { border-collapse: collapse; margin: .8em 0; }
-  article th, article td { border: 1px solid var(--line, rgba(128,128,128,.4)); padding: 3px 8px; }
+  .pv-task.on { border-color: var(--pv-accent); }
+  .pv-task.on::after {
+    content: "✓"; display: block; line-height: 1;
+    font-size: 1em; text-align: center; color: var(--pv-accent);
+  }
+  article blockquote {
+    margin: .65em 0; padding: 0 .75em;
+    border-left: 2px solid var(--pv-line);
+    color: var(--pv-secondary); font-style: normal;
+  }
+  article hr {
+    border: 0; border-top: 1px solid var(--pv-line-faint); margin: 1.5em 0;
+  }
+  article strong { font-weight: 600; }
+  article em { font-style: italic; }
+  article del { color: var(--pv-secondary); }
   article a { color: inherit; text-decoration: none; }
+
   article code {
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-size: .95em;
+    font-family: var(--pv-font-mono);
+    font-size: 1em;
   }
   article :not(pre) > code {
-    background: var(--panel, rgba(128,128,128,.12));
-    border-radius: var(--radius-card, 4px); padding: 0 3px;
+    background: var(--pv-row); border-radius: 4px;
+    padding: 0 3px; color: inherit;
   }
+
+  /* The fallback when marked never loaded: `renderMarkdown` draws the text
+     as a `<pre>` rather than nothing, and it should look like code too. */
   article pre {
-    margin: .8em 0; padding: 8px 10px; overflow: auto;
-    background: var(--panel, rgba(128,128,128,.1));
-    border: 1px solid var(--line, rgba(128,128,128,.25));
-    border-radius: var(--radius-card, 4px);
+    margin: .8em 0; padding: 10px 12px; overflow: auto;
+    background: var(--pv-row); border-radius: var(--pv-radius);
+    line-height: var(--pv-line-code, 1.45); tab-size: 4; white-space: pre;
   }
-  article pre code {
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-size: .95em; line-height: 1.45; white-space: pre;
+  .pv-code { position: relative; margin: .8em 0; }
+  .pv-code pre {
+    margin: 0; padding: 10px 12px; overflow: auto;
+    background: var(--pv-row); border-radius: var(--pv-radius);
+    line-height: var(--pv-line-code, 1.45); tab-size: 4; white-space: pre;
+  }
+  .pv-code pre.has-lang { padding-top: 1.9em; }
+  .pv-code code {
+    background: transparent; padding: 0; border-radius: 0;
+    white-space: pre;
+  }
+  .pv-code-lang {
+    position: absolute; top: 4px; right: 10px;
+    font-family: var(--pv-font-mono); font-size: 1em; line-height: 1.3;
+    color: var(--pv-tertiary); pointer-events: none;
+  }
+
+  /* The seven syntax tokens, written by `cssTokens()`. `inherit` is the
+     fallback rather than a second palette: a page that somehow never got the
+     tokens stays legible instead of coloured by a guess. */
+  .hljs-keyword, .hljs-literal, .hljs-doctag, .hljs-meta,
+  .hljs-selector-tag { color: var(--pv-syn-keyword, inherit); }
+  .hljs-string, .hljs-regexp, .hljs-addition, .hljs-template-tag,
+  .hljs-template-variable { color: var(--pv-syn-string, inherit); }
+  .hljs-number, .hljs-symbol, .hljs-bullet { color: var(--pv-syn-number, inherit); }
+  .hljs-comment, .hljs-quote { color: var(--pv-syn-comment, inherit); }
+  .hljs-title, .hljs-function, .hljs-section,
+  .hljs-title.function_ { color: var(--pv-syn-function, inherit); }
+  .hljs-type, .hljs-built_in, .hljs-title.class_,
+  .hljs-class .hljs-title { color: var(--pv-syn-type, inherit); }
+  .hljs-punctuation, .hljs-operator { color: var(--pv-syn-punctuation, inherit); }
+  .hljs-deletion { color: var(--pv-problem, #c0392b); }
+
+  /* A wide table scrolls in its own box, never the page. Until it is wide
+     the wrapper has no box at all (`display: contents`), so a fitting table
+     is a direct child of the reading column and `th { position: sticky }`
+     resolves against `main`. Once `is-wide` it becomes the sideways scroll
+     container; its header travels with it, because a box cannot scroll in
+     one axis and let a child stick to an ancestor in the other. */
+  .pv-table-scroll { display: contents; }
+  .pv-table-scroll.is-wide {
+    display: block; overflow-x: auto;
+    border-right: 1px solid var(--pv-line-faint);
+  }
+  article table {
+    margin: .8em 0;
+    border-collapse: collapse; width: 100%; table-layout: auto;
+    font-variant-numeric: tabular-nums;
+  }
+  .pv-table-scroll.is-wide > table { margin: 0; }
+  article th, article td {
+    padding: 5px 10px; text-align: left;
+    border-bottom: 1px solid var(--pv-line-faint);
+  }
+  article th {
+    background: var(--pv-row); color: var(--pv-text);
+    font-weight: 600; border-bottom: 1px solid var(--pv-line);
+    position: sticky; top: 0; z-index: 1;
   }
 
   /* An image is a line of text, and it looks like a line of text -- the
      placeholder must not read as a broken picture or an empty box. */
-  .md-image {
+  .pv-image {
     display: inline-block; margin: 2px 0; padding: 1px 6px;
-    border: 1px dashed var(--line, rgba(128,128,128,.5));
-    border-radius: var(--radius-card, 4px);
-    color: var(--text-secondary, inherit);
+    border: 1px dashed var(--pv-line);
+    border-radius: var(--pv-radius);
+    color: var(--pv-secondary);
   }
-  .md-image-target, .md-link-target {
-    color: var(--text-tertiary, inherit);
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-size: .9em;
+  .pv-image-badge { color: var(--pv-secondary); }
+  .pv-image-alt { color: var(--pv-text); }
+  .pv-image-target, .pv-image-title, .pv-link-target {
+    color: var(--pv-tertiary);
+    font-family: var(--pv-font-mono);
+    font-size: 1em;
+  }
+  .pv-link { color: var(--pv-text); }
+
+  /* The contents, once there are two headings. Wide: a sticky sidebar.
+     Narrow: a `<details>` at the top of the document, closed by default. */
+  .pv-toc-narrow { margin: 0 0 1em; }
+  .pv-toc-narrow summary { cursor: pointer; color: var(--pv-secondary); }
+  .pv-toc-narrow ul, .pv-toc-wide ul {
+    list-style: none; margin: .4em 0 0; padding: 0;
+  }
+  .pv-toc-narrow li, .pv-toc-wide li { margin: 0 0 .2em; }
+  .pv-toc-narrow a, .pv-toc-wide a {
+    display: block; padding: 2px 8px; text-decoration: none;
+    color: var(--pv-secondary);
+    border-left: 2px solid transparent;
+  }
+  .pv-toc-narrow li[data-level="2"] a,
+  .pv-toc-wide li[data-level="2"] a { padding-left: 20px; }
+  .pv-toc-narrow li[data-level="3"] a,
+  .pv-toc-wide li[data-level="3"] a { padding-left: 32px; }
+  .pv-toc-narrow a[aria-current="location"],
+  .pv-toc-wide a[aria-current="location"] {
+    color: var(--pv-text); border-left-color: var(--pv-accent);
+  }
+  .pv-toc-wide {
+    flex: 0 0 176px; align-self: stretch; overflow: auto;
+    padding: 14px 8px 14px 0;
+    border-left: 1px solid var(--pv-line-faint);
+    display: none;
+  }
+  @media (min-width: 720px) {
+    .pv-toc-wide:not([hidden]) { display: block; }
+    .pv-toc-narrow { display: none; }
   }
 
   .source {
-    margin: 0; padding: 10px 12px;
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-    font-size: var(--size-body, 13px); line-height: 1.5;
+    margin: 0; padding: 12px 14px;
+    font-family: var(--pv-font-mono);
+    font-size: var(--pv-size);
+    line-height: var(--pv-source-line);
     white-space: pre; tab-size: 4; overflow: auto;
+    user-select: text;
+  }
+
+  /* The source editor (task 3493). **A textarea, not the full editor**: this
+     plugin's job is the display/edit switch, and `edit-text` is the full
+     editor. Colours and type come from the same `--pv-*` tokens as the rest
+     of the page; this block adds no palette. */
+  #editor {
+    display: block; width: 100%; height: 100%; min-height: 0; resize: none;
+    margin: 0; padding: 12px 14px; border: 0; outline: none;
+    background: transparent; color: var(--pv-text);
+    font-family: var(--pv-font-mono); font-size: var(--pv-size);
+    line-height: var(--pv-source-line);
+    white-space: pre; tab-size: 4;
+  }
+  header .pv-dirty {
+    border: 1px solid var(--pv-accent); color: var(--pv-accent);
+    border-radius: var(--pv-radius); padding: 0 5px; font-size: .85em;
   }
 
   .notice {
-    margin: 10px 14px; padding: 8px 10px;
-    border: 1px solid var(--line, rgba(128,128,128,.3));
-    border-radius: var(--radius-card, 4px);
-    background: var(--panel, transparent); color: var(--text-secondary, inherit);
+    margin: 12px 16px; padding: 8px 10px;
+    border: 1px solid var(--pv-line); border-radius: var(--pv-radius);
+    color: var(--pv-secondary);
   }
-  .notice.problem { color: var(--problem, #c0392b); }
-  .empty { padding: 16px 14px; color: var(--text-tertiary, inherit); }
+  .notice.problem { color: var(--pv-problem, #c0392b); }
+  .empty { padding: 16px; color: var(--pv-tertiary); }
+  [hidden] { display: none !important; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { scroll-behavior: auto !important; transition: none !important; }
+  }
 </style>
 </head>
 <body>
@@ -137,20 +344,37 @@
   <span class="name" id="name">&nbsp;</span>
   <span class="meta" id="meta"></span>
   <span class="hint" id="hint"></span>
+  <span class="pv-dirty" id="dirty" hidden></span>
   <button type="button" id="btnRender">Rendered</button>
   <button type="button" id="btnSource">Source</button>
+  <button type="button" id="btnEdit" hidden></button>
+  <button type="button" id="btnSave" hidden></button>
+  <button type="button" id="btnDone" hidden></button>
 </header>
-<main>
-  <article id="doc"></article>
-  <pre class="source" id="source" hidden></pre>
-  <div class="empty" id="empty"></div>
-</main>
+<div class="layout">
+  <main id="main">
+    <details class="pv-toc-narrow" id="tocNarrow" hidden>
+      <summary id="tocNarrowSummary"></summary>
+      <ul id="tocNarrowList"></ul>
+    </details>
+    <article id="doc"></article>
+    <pre class="source" id="source" hidden></pre>
+    <textarea id="editor" hidden spellcheck="false" wrap="off"></textarea>
+    <div class="empty" id="empty"></div>
+  </main>
+  <nav class="pv-toc-wide" id="tocWide" hidden>
+    <ul id="tocWideList"></ul>
+  </nav>
+</div>
 
+<script src="markdown.js"></script>
 <script src="vendor/marked.min.js"></script>
 <script src="vendor/highlight.min.js"></script>
 <script>
 (function () {
   "use strict";
+
+  var PV = window.PV;
 
   // The most this page reads and draws. **The host's own ceiling rather than
   // a number invented here**: `PreviewRoutes.readMax` is 4 MiB, so asking for
@@ -167,9 +391,23 @@
       truncated: "Showing the first {Shown} of {Total}. The rest is not loaded.",
       truncatedUnknown: "Showing {Shown}. The file's total size is unknown; there may be more.",
       image: "image",
+      remote: "remote",
       rendered: "Rendered",
       source: "Source",
+      contents: "Contents",
+      contentsCount: "Contents · {N}",
+      tableScrollHint: "Wide table — scroll sideways",
+      imagesBlockedShort: "Images are text here",
       imagesBlocked: "Images are never loaded here — a security limit. Each one is shown with its alt text and target.",
+      edit: "Edit source", done: "Done", save: "Save", dirty: "Unsaved",
+      saved: "Saved.", cancelled: "Nothing was written (cancelled).",
+      changed: "The file changed while writing. Nothing was written; look at it again.",
+      blocked: "Nothing was written: the file changed after you opened it.",
+      conflicts: "Nothing was written: both sides changed the same place.",
+      readOnly: "This preview is read-only; no editing plugin claimed this file.",
+      noSaveBridge: "This host cannot confirm a write, so nothing can be saved here.",
+      saveFailed: "It could not be written: {Why}",
+      noChange: "There is nothing to write.",
       owned: "UTF-8"
     },
     "zh-Hans": {
@@ -181,9 +419,23 @@
       truncated: "只显示了前 {Shown}（共 {Total}），其余没有加载。",
       truncatedUnknown: "已显示 {Shown}。文件总大小未知，可能还有内容。",
       image: "图片",
+      remote: "远程",
       rendered: "渲染",
       source: "源码",
+      contents: "目录",
+      contentsCount: "目录 · {N}",
+      tableScrollHint: "宽表格——可以左右滚动",
+      imagesBlockedShort: "图片只显示为文字",
       imagesBlocked: "这里从不加载图片——这是安全限制。每张图都只显示它的 alt 文本和原目标。",
+      edit: "编辑源码", done: "完成", save: "保存", dirty: "未保存",
+      saved: "已保存。", cancelled: "没有写入（已取消）。",
+      changed: "写入时文件变了。没有写入；请重新查看。",
+      blocked: "没有写入：打开后文件变了。",
+      conflicts: "没有写入：两边改了同一个地方。",
+      readOnly: "这个预览是只读的；没有编辑插件认领这个文件。",
+      noSaveBridge: "这个宿主还不能确认写入，所以这里存不了盘。",
+      saveFailed: "没法写入：{Why}",
+      noChange: "没有可写入的改动。",
       owned: "UTF-8"
     }
   };
@@ -200,15 +452,31 @@
     name: document.getElementById("name"),
     meta: document.getElementById("meta"),
     hint: document.getElementById("hint"),
+    main: document.getElementById("main"),
     doc: document.getElementById("doc"),
     source: document.getElementById("source"),
     empty: document.getElementById("empty"),
     btnRender: document.getElementById("btnRender"),
-    btnSource: document.getElementById("btnSource")
+    btnSource: document.getElementById("btnSource"),
+    btnEdit: document.getElementById("btnEdit"),
+    btnSave: document.getElementById("btnSave"),
+    btnDone: document.getElementById("btnDone"),
+    dirty: document.getElementById("dirty"),
+    editor: document.getElementById("editor"),
+    tocWide: document.getElementById("tocWide"),
+    tocWideList: document.getElementById("tocWideList"),
+    tocNarrow: document.getElementById("tocNarrow"),
+    tocNarrowSummary: document.getElementById("tocNarrowSummary"),
+    tocNarrowList: document.getElementById("tocNarrowList")
   };
-  el.hint.textContent = say("imagesBlocked");
+  el.hint.textContent = say("imagesBlockedShort");
+  el.hint.title = say("imagesBlocked");
   el.btnRender.textContent = say("rendered");
   el.btnSource.textContent = say("source");
+  el.btnEdit.textContent = say("edit");
+  el.btnSave.textContent = say("save");
+  el.btnDone.textContent = say("done");
+  el.tocWide.setAttribute("aria-label", say("contents"));
 
   function esc(s) {
     return String(s).replace(/[&<>"']/g, function (c) {
@@ -223,90 +491,361 @@
     return (i === 0 ? v : v.toFixed(v < 10 ? 1 : 0)) + " " + units[i];
   }
 
-  function failed(why) {
-    el.doc.hidden = true;
-    el.source.hidden = true;
-    el.empty.className = "notice problem";
-    el.empty.textContent = say("refused", { Why: String(why) });
+  function reduceMotion() {
+    return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   }
 
-  function plain(key) {
-    el.doc.hidden = true;
-    el.source.hidden = true;
-    el.empty.className = "empty";
-    el.empty.textContent = say(key);
-  }
-
-  // ---- Rendering ---------------------------------------------------------
+  // ---- The host's look ---------------------------------------------------
   //
-  // **The three ways a document could load or open something are all
-  // overridden here** (task 3156): an image is text, raw HTML is text, a
-  // link is text. `code` is the fourth and the only one that produces
-  // markup: a fenced block whose language highlight.js knows is highlighted,
-  // and one with no language (or a language it does not know) stays plain.
-  function configureRenderers() {
-    if (!window.marked) return false;
-    window.marked.use({
-      gfm: true,
-      breaks: false,
-      async: false,
-      renderer: {
-        // **marked 12's renderers take positional arguments, not tokens**:
-        // `image(href, title, text)`, `link(href, title, text)`,
-        // `html(raw, block)` and `code(text, lang, escaped)`.
-        image: function (href, title, alt) {
-          var target = href ? String(href) : "";
-          var text = alt ? String(alt) : "";
-          var out = '<span class="md-image">' + esc(say("image"));
-          if (text) out += ": " + esc(text);
-          if (target) out += ' — <span class="md-image-target">' + esc(target) + "</span>";
-          return out + "</span>";
-        },
-        link: function (href, title, text) {
-          var target = href ? String(href) : "";
-          var label = text ? String(text) : "";
-          if (!target || target === label) return '<span class="md-link">' + esc(label) + "</span>";
-          return '<span class="md-link">' + esc(label) +
-            ' <span class="md-link-target">' + esc(target) + "</span></span>";
-        },
-        html: function (raw) {
-          return esc(raw || "");
-        },
-        code: function (source, infostring) {
-          var text = source ? String(source) : "";
-          var lang = String(infostring || "").trim().split(/\s+/)[0];
-          var plainCode = "<pre><code" +
-            (lang ? ' class="language-' + esc(lang) + '"' : "") + ">" +
-            esc(text) + "</code></pre>";
-          if (!lang || !window.hljs || !window.hljs.getLanguage(lang)) return plainCode;
-          try {
-            var out = window.hljs.highlight(text, {
-              language: lang, ignoreIllegals: true
-            }).value;
-            return '<pre><code class="hljs language-' + esc(lang) + '">' + out + "</code></pre>";
-          } catch (e) {
-            // Highlighting is cosmetic; a failure leaves the plain code.
-            return plainCode;
-          }
-        }
-      }
-    });
-    return true;
+  // Asked first and best-effort: a bridge that cannot answer `look` must not
+  // stop the file being shown. The tokens are the window's, not the page's --
+  // this is the gap the design found (`plugins/view-markdown/page/index.html`
+  // used to paint the CSS fallbacks and never ask).
+  async function applyLook() {
+    var dark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    var look = null;
+    if (window.polter && typeof window.polter.look === "function") {
+      try { look = await window.polter.look(); } catch (e) { look = null; }
+    }
+    if (look && typeof look === "object") {
+      if (typeof look.dark === "boolean") dark = look.dark;
+      else look = Object.assign({}, look, { dark: dark });
+    } else {
+      look = { dark: dark };
+    }
+    var root = document.documentElement;
+    var tokens = PV.cssTokens(look);
+    for (var key in tokens) {
+      if (tokens[key]) root.style.setProperty(key, tokens[key]);
+    }
+    root.setAttribute("data-theme", dark ? "dark" : "light");
   }
 
-  function renderMarkdown(text) {
-    if (!window.marked) return "<pre>" + esc(text) + "</pre>";
-    var html;
+  // ---- The document, the contents, and the two views ---------------------
+
+  var view = null;
+  var scrolls = { render: 0, source: 0, edit: 0 };
+  var headings = [];
+  var tocCount = 0;
+  // **The page's document and its draft** (task 3493). `text` is what the
+  // editor shows; `original` is what the core last confirmed. They are the
+  // same object across the three views, which is what keeps a draft when
+  // the person switches to Rendered or Source.
+  var doc = {
+    info: null,
+    text: "",
+    original: "",
+    baseVersion: null,
+    dirty: false,
+    proposal: null
+  };
+  var returnView = "render";
+  var caret = null;
+  var painted = null;
+  var notice = null;
+  var saving = false;
+
+  function canEdit() {
+    return !!(doc.info && doc.info.editable && doc.info.can_edit === true);
+  }
+
+  function setDirty(dirty) {
+    doc.dirty = dirty;
+    el.dirty.hidden = !dirty;
+    if (dirty) el.dirty.textContent = say("dirty");
     try {
-      html = window.marked.parse(text);
-    } catch (e) {
-      return "<pre>" + esc(text) + "</pre>";
+      if (window.polter && polter.dirty) polter.dirty(dirty);
+    } catch (e) { /* the host may not keep it */ }
+  }
+
+  function showNotice(text, problem) {
+    if (!notice) {
+      notice = document.createElement("div");
+      notice.className = "notice";
+      el.empty.parentNode.insertBefore(notice, el.empty);
     }
-    // The belt over the renderers' braces: `<img` cannot be produced by any
-    // of them, but if a marked release ever emits one another way it is text
-    // here too. Text that *says* `<img` is already escaped to `&lt;img` by
-    // the renderers, so this cannot corrupt a code sample.
-    return html.replace(/<img\b/gi, "&lt;img");
+    notice.className = "notice" + (problem ? " problem" : "");
+    notice.hidden = !text;
+    notice.textContent = text || "";
+  }
+
+  function fillToc(list, entries) {
+    list.textContent = "";
+    for (var i = 0; i < entries.length; i++) {
+      var entry = entries[i];
+      var li = document.createElement("li");
+      li.setAttribute("data-level", String(entry.level));
+      var a = document.createElement("a");
+      a.href = "#" + entry.id;
+      a.textContent = entry.text;
+      a.addEventListener("click", jumpTo(entry.id));
+      li.appendChild(a);
+      list.appendChild(li);
+    }
+  }
+
+  function jumpTo(id) {
+    return function (ev) {
+      ev.preventDefault();
+      var node = document.getElementById(id);
+      if (!node) return;
+      var top = node.getBoundingClientRect().top -
+        el.main.getBoundingClientRect().top + el.main.scrollTop - 8;
+      el.main.scrollTo({
+        top: Math.max(0, top),
+        behavior: reduceMotion() ? "auto" : "smooth"
+      });
+    };
+  }
+
+  function showToc() {
+    var show = view === "render" && tocCount >= 2;
+    el.tocWide.hidden = !show;
+    el.tocNarrow.hidden = !show;
+  }
+
+  function buildToc() {
+    var items = PV.headingsFrom(el.doc);
+    var entries = PV.assignIds(items);
+    headings = [];
+    for (var i = 0; i < items.length; i++) {
+      items[i].node.id = entries[i].id;
+      headings.push(items[i].node);
+    }
+    tocCount = entries.length;
+    fillToc(el.tocWideList, entries);
+    fillToc(el.tocNarrowList, entries);
+    el.tocNarrowSummary.textContent = say("contentsCount", { N: entries.length });
+    showToc();
+  }
+
+  // The entry nearest above the reading line, as the document scrolls.
+  function updateCurrent() {
+    if (view !== "render" || !headings.length) return;
+    var mainTop = el.main.getBoundingClientRect().top;
+    var tops = [];
+    for (var i = 0; i < headings.length; i++) {
+      tops.push(headings[i].getBoundingClientRect().top - mainTop);
+    }
+    var index = PV.currentIndex(tops, 24);
+    if (index < 0) return;
+    var current = "#" + headings[index].id;
+    var links = document.querySelectorAll(".pv-toc-narrow a, .pv-toc-wide a");
+    for (var j = 0; j < links.length; j++) {
+      if (links[j].getAttribute("href") === current) {
+        links[j].setAttribute("aria-current", "location");
+      } else {
+        links[j].removeAttribute("aria-current");
+      }
+    }
+  }
+
+  function readingWidth() {
+    var style = window.getComputedStyle(el.doc);
+    var left = parseFloat(style.paddingLeft) || 0;
+    var right = parseFloat(style.paddingRight) || 0;
+    return el.doc.clientWidth - left - right;
+  }
+
+  function relayoutTables() {
+    PV.markWideTables(el.doc, readingWidth(), say("tableScrollHint"));
+  }
+
+  function rememberCaret() {
+    if (view === "edit" && el.editor) {
+      caret = [el.editor.selectionStart || 0, el.editor.selectionEnd || 0];
+    }
+  }
+
+  function setView(next) {
+    if (view === next) return;
+    if (view !== null) {
+      scrolls[view] = el.main.scrollTop;
+      rememberCaret();
+    }
+    view = next;
+    var rendered = view === "render";
+    var sourceView = view === "source";
+    var editing = view === "edit";
+    // **The draft follows the person between the views.** Entering Rendered
+    // repaints with the current text; entering Source shows it; neither
+    // touches `original`, so the unsaved mark stays until the core writes.
+    if (rendered && painted !== doc.text) paint(doc.text);
+    if (sourceView) el.source.textContent = doc.text;
+    el.doc.hidden = !rendered;
+    el.source.hidden = !sourceView;
+    el.editor.hidden = !editing;
+    el.btnRender.classList.toggle("on", rendered);
+    el.btnSource.classList.toggle("on", sourceView);
+    el.btnEdit.classList.toggle("on", editing);
+    el.btnSave.hidden = !editing;
+    el.btnDone.hidden = !editing;
+    showToc();
+    el.main.scrollTop = scrolls[view] || 0;
+    if (editing) {
+      el.editor.value = doc.text;
+      if (caret) {
+        try { el.editor.setSelectionRange(caret[0], caret[1]); } catch (e) { /* not focused yet */ }
+      }
+      el.editor.focus();
+    }
+    if (rendered) {
+      requestAnimationFrame(function () {
+        relayoutTables();
+        updateCurrent();
+      });
+    }
+  }
+  el.btnRender.addEventListener("click", function () { setView("render"); });
+  el.btnSource.addEventListener("click", function () { setView("source"); });
+  el.btnEdit.addEventListener("click", function () {
+    if (!canEdit()) { showNotice(say("readOnly"), true); return; }
+    if (view !== "edit") returnView = view === "source" ? "source" : "render";
+    showNotice("");
+    setView("edit");
+  });
+  el.btnDone.addEventListener("click", function () { setView(returnView); });
+  el.editor.addEventListener("input", function () {
+    doc.text = el.editor.value;
+    setDirty(doc.text !== doc.original);
+  });
+
+  // ---- Saving (task 3493) ------------------------------------------------
+  // **The same proposal and native confirmation as `edit-text`.** The page
+  // never writes; `propose` reads the core's answer, and only a clean one
+  // is handed to `confirmSave`, whose host dialog is the person's consent.
+  async function proposeReview() {
+    if (!doc.dirty) return null;
+    doc.proposal = null;
+    try {
+      var p = await polter.propose(doc.text, doc.baseVersion || "");
+      if (!p || typeof p !== "object" || p.status === "failed") {
+        showNotice(say("saveFailed", { Why: (p && (p.why || p.failure)) || "refused" }), true);
+        return null;
+      }
+      doc.proposal = p;
+      return p;
+    } catch (why) {
+      showNotice(say("saveFailed", { Why: String(why) }), true);
+      return null;
+    }
+  }
+
+  async function confirmWrite() {
+    if (!doc.proposal) return false;
+    if (!window.polter.confirmSave) {
+      showNotice(say("noSaveBridge"), true);
+      return false;
+    }
+    var id = doc.proposal.proposal_id;
+    if (!id) { showNotice(say("noChange"), true); return false; }
+    var answer;
+    try {
+      answer = await polter.confirmSave(id);
+    } catch (why) {
+      showNotice(say("saveFailed", { Why: String(why) }), true);
+      return false;
+    }
+    if (answer && answer.status === "written") {
+      doc.original = doc.text;
+      doc.proposal = null;
+      setDirty(false);
+      showNotice(say("saved"));
+      try {
+        var fresh = await polter.info();
+        if (fresh && typeof fresh === "object") {
+          doc.info = Object.assign({}, doc.info, fresh);
+          if (typeof fresh.version === "string") doc.baseVersion = fresh.version;
+        }
+      } catch (e) { /* the write is done; the version is a convenience */ }
+      return true;
+    }
+    if (answer && answer.status === "cancelled") {
+      showNotice(say("cancelled"));
+      return false;
+    }
+    if (answer && answer.status === "blocked") {
+      showNotice(answer.why === "conflicts" ? say("conflicts") : say("blocked"), true);
+      return false;
+    }
+    if (answer && answer.status === "changed") {
+      doc.proposal = answer.proposal || null;
+      showNotice(say("changed"), true);
+      return false;
+    }
+    showNotice(say("saveFailed", { Why: (answer && (answer.why || answer.failure)) || "refused" }), true);
+    return false;
+  }
+
+  /// Save, and report whether the core wrote the file. **No write on
+  /// cancel, conflict or a moved disk**, and the draft stays.
+  async function saveNow() {
+    // **The contract with the host: true only when the core wrote the
+    // file.** No capability, no draft, a second call while one is in
+    // flight, cancel, conflict, a moved disk and a failure are all false.
+    if (!canEdit()) return false;
+    if (!doc.dirty) {
+      // The host thought this tab was dirty and the page knows it is not.
+      // Tell it so and answer false; a caller that retries once finds it
+      // clean.
+      setDirty(false);
+      return false;
+    }
+    if (saving) return false;
+    saving = true;
+    try {
+      var p = await proposeReview();
+      if (!p) return false;
+      var s = PV.summarizeProposal ? PV.summarizeProposal(p) : {
+        conflicts: typeof p.conflicts === "number" ? p.conflicts : 0,
+        diskChanged: p.disk_changed === true
+      };
+      if (s.conflicts > 0) {
+        showNotice(say("conflicts"), true);
+        return false;
+      }
+      if (s.diskChanged) {
+        showNotice(say("blocked"), true);
+        return false;
+      }
+      return await confirmWrite();
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function saveFromButton() {
+    var ok = await saveNow();
+    if (ok) setView(returnView);
+  }
+  el.btnSave.addEventListener("click", saveFromButton);
+  document.addEventListener("keydown", function (event) {
+    if (event.isComposing) return;
+    if ((event.metaKey || event.ctrlKey) && !event.altKey &&
+        (event.key === "s" || event.key === "S")) {
+      event.preventDefault();
+      saveFromButton();
+      return;
+    }
+    if (event.key === "Escape" && view === "edit") {
+      event.preventDefault();
+      setView(returnView);
+    }
+  });
+
+  var ticking = false;
+  el.main.addEventListener("scroll", function () {
+    if (ticking) return;
+    ticking = true;
+    requestAnimationFrame(function () {
+      ticking = false;
+      updateCurrent();
+    });
+  }, { passive: true });
+
+  if (typeof ResizeObserver === "function") {
+    var observer = new ResizeObserver(relayoutTables);
+    observer.observe(el.main);
   }
 
   // ---- Reading -----------------------------------------------------------
@@ -329,29 +868,69 @@
 
   var READABLE = { utf8: true, utf8_bom: true, other: true };
 
-  // ---- The view switch ---------------------------------------------------
-
-  var view = "render";
-  function setView(next) {
-    view = next;
-    var rendered = view === "render";
-    el.doc.hidden = !rendered;
-    el.source.hidden = rendered;
-    el.btnRender.classList.toggle("on", rendered);
-    el.btnSource.classList.toggle("on", !rendered);
+  function hideDocument() {
+    el.doc.hidden = true;
+    el.source.hidden = true;
+    tocCount = 0;
+    showToc();
   }
-  el.btnRender.addEventListener("click", function () { setView("render"); });
-  el.btnSource.addEventListener("click", function () { setView("source"); });
+
+  function failed(why) {
+    hideDocument();
+    el.empty.className = "notice problem";
+    el.empty.textContent = say("refused", { Why: String(why) });
+  }
+
+  function plain(key) {
+    hideDocument();
+    el.empty.className = "empty";
+    el.empty.textContent = say(key);
+  }
+
+  function paint(text) {
+    // The renderers are in `markdown.js`, and `renderMarkdown` installs them
+    // before parsing: an image is text, raw HTML is text, a link is text.
+    // **The draft goes through the same renderers**, so editing cannot
+    // widen what a document may load.
+    el.doc.innerHTML = PV.renderMarkdown(text, {
+      marked: window.marked,
+      hljs: window.hljs,
+      esc: esc,
+      say: say
+    });
+    PV.decorateDocument(el.doc, document);
+    el.source.textContent = text;
+    el.empty.textContent = "";
+    painted = text;
+    buildToc();
+  }
+
+  function show(text) {
+    paint(text);
+    setView("render");
+    requestAnimationFrame(function () {
+      relayoutTables();
+      updateCurrent();
+    });
+  }
 
   // ---- The run -----------------------------------------------------------
 
   async function run() {
+    if (!PV) {
+      el.empty.className = "notice problem";
+      el.empty.textContent = say("refused", { Why: "markdown.js did not load" });
+      return;
+    }
+
     var polter = window.polter;
     if (!polter || typeof polter.info !== "function" || typeof polter.read !== "function") {
       el.empty.className = "notice problem";
       el.empty.textContent = say("noBridge");
       return;
     }
+
+    await applyLook();
 
     el.empty.textContent = say("loading");
 
@@ -362,6 +941,8 @@
     }
     el.name.textContent = info.name || "";
     if (typeof info.size === "number") el.meta.textContent = bytes(info.size);
+    doc.info = info;
+    doc.baseVersion = typeof info.version === "string" ? info.version : null;
 
     if (info.kind !== "file") return plain("notText");
     if (typeof info.encoding === "string" && READABLE[info.encoding] !== true) {
@@ -377,6 +958,11 @@
     }
 
     var text = base64ToText(answer.base64);
+    doc.text = text;
+    doc.original = text;
+    setDirty(false);
+    el.btnEdit.hidden = !canEdit();
+    el.btnEdit.title = canEdit() ? "" : say("readOnly");
 
     if (typeof info.size === "number" && decodedBytes(answer.base64) < info.size) {
       var note = document.createElement("div");
@@ -386,17 +972,20 @@
         Total: bytes(info.size)
       });
       el.empty.parentNode.insertBefore(note, el.empty);
+      // A partial read is not edited: saving would write the part that was
+      // read over the part that was not.
+      doc.info.editable = false;
+      el.btnEdit.hidden = true;
     }
 
-    el.doc.innerHTML = renderMarkdown(text);
-    el.source.textContent = text;
-    el.empty.textContent = "";
-    setView("render");
+    show(text);
+
+    // **The host's leave-before-save seam** (task 3492). It is the same
+    // proposal and confirmation as the button; the boolean says whether the
+    // core wrote the file.
+    if (canEdit()) window.__polterSave = saveNow;
   }
 
-  // The renderers are configured before the first render; the page is useless
-  // without marked, and `renderMarkdown` says so by drawing the text itself.
-  configureRenderers();
   setView("render");
   run();
 })();

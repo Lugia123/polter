@@ -84,7 +84,7 @@ struct PreviewRoutesTests {
     }
 
     /// **The bridge's surface, said as an absence.** A method that is not one
-    /// of the eight is `nil`, and these six are the ones a page must not be
+    /// of the nine is `nil`, and these six are the ones a page must not be
     /// able to reach even by guessing the name.
     @Test func aPageCannotWriteAndTheNamesThatSaySoAreNotCalls() {
         for forbidden in ["write", "create", "delete", "rename", "exec", "fetch"] {
@@ -93,11 +93,13 @@ struct PreviewRoutesTests {
         for call in PreviewCall.allCases {
             #expect(PreviewCall.parse(call.name) == call)
         }
-        // The eight names themselves, spelled out: a name changed in
+        // The nine names themselves, spelled out: a name changed in
         // `rawValue` to something a page does not know is a call nobody can
         // make, and this is the only place that would go red for it.
+        // `confirmSave` is not a write -- it asks this host to ask the person
+        // about a proposal the core already made (task 3493).
         #expect(PreviewCall.allCases.map(\.name)
-                == ["info", "read", "readRel", "openPath", "watch", "look", "propose", "dirty"])
+                == ["info", "read", "readRel", "openPath", "watch", "look", "propose", "dirty", "confirmSave"])
     }
 
     @Test func aTokenIsHexAndExactlyHex() {

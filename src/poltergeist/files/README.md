@@ -100,6 +100,35 @@ call (SMB authentication included) before anything here gets to answer. The
 refusals still hold — a link out is `outside` — but the call that answers has
 already made the trip. What to do about that is not decided.
 
+## The ticket's own file, and what an editor needs (task 3493)
+
+`Tickets.resolve` now carries `editable`, `not_editable` and `version` **for the
+ticket's own file only** (an empty `rel`, or a resolved path equal to the
+anchor). They are written by the same `writeEditInfo` that `open` uses, so the
+two answers cannot drift. A sibling read through `readRel` has no proposal to
+be made against, and answering a version for it would invite one.
+
+Why it matters: a preview page's `info()` is `resolve("")`. Before these fields
+it could show a file but could not name the version to save against, so every
+`propose` came back `stale_base` and the editor had no way to save. The entry
+keeps `not_editable` rather than recomputing it at resolve time: the two
+moments can disagree (a file unreadable at open and readable now), and a
+resolve that invented a second reason would be a second answer about the same
+file.
+
+**`version` is the ticket's base, not the disk's current version.** That is
+what `propose` takes, and a file that changed since the ticket was made comes
+back as `disk_changed` against it -- which is the conflict the editor shows,
+not a version it silently adopts.
+
+**`resolve` also carries the editing capability: `can_edit` and `edit_plugin`**
+(task 3493). `open` alone does not grant it: `openPreview` binds it after the
+ticket is made, and only from a matched plugin whose manifest says
+`preview.edits`. `propose` and `commit` refuse with `read_only` when it is
+absent, so **holding a ticket is not holding an editor**; the host's native
+confirmation is the second layer, not the first. `edit_plugin` is the key the
+host compares with the page it actually loaded.
+
 ## Merging and writing (task 2562, C4 and C3)
 
 **Not wired to anything yet.** No MCP tool, no host and no `App` code calls

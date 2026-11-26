@@ -4,14 +4,11 @@
 <meta charset="utf-8">
 <title>Text</title>
 <!--
-  The `edit-text` plugin's preview page (task 2779 S7).
+  The `edit-text` plugin's page (task 2779 S7, editing added by task 3493).
 
-  **Read-only, and it says so by what it calls.** The page uses exactly three
-  of the preview bridge's eight calls -- `info`, `read` and `look` -- and never
-  `propose`, `dirty`, `readRel`, `openPath` or `watch`. There is no edit
-  button because there is nothing here that can edit: the manifest declares
-  neither `edits` nor `hands_edit_to`, so a page that drew one would be
-  promising a change screen the host never grows.
+  **It opens read-only and edits only after the person presses Edit.** A file
+  agent-written is one a hand can change by accident; the preview is the safe
+  state, and the button is the deliberate one.
 
   **The file's bytes come from `window.polter`, not from a URL.** `read`
   hands back base64 of a span of the ticket's own file, and every byte of it
@@ -22,6 +19,15 @@
   request anyway; not making one is what makes that policy a second line
   rather than the only one.
 
+  **Saving is not writing.** `propose` hands the text to the core, which
+  works out what would be written and hands back a segment table. `confirmSave`
+  asks this host to ask the person; only the host calls the core's
+  `files_commit`, and only for a proposal the core made for this ticket. A
+  conflict or a disk that moved is refused before the question is asked; a
+  disk that moves between the question and the write comes back `changed`,
+  and nothing is written. This page has no way to write bytes, and that is
+  the point.
+
   **A file too large to show is said to be too large.** `info` gives the size
   before anything is read, and `read` answers with `truncated`, which is about
   the ask rather than the file. Both are shown: "that is all of it" and "that
@@ -31,6 +37,10 @@
   **Nothing here decides whether the file may be read.** A refusal arrives as
   a rejected promise carrying the core's own words, and it is printed as it
   arrived. The page has no second opinion about the scope.
+
+  **Markdown is edited as source.** The rendered document is `view-markdown`'s;
+  this page must not grow a second Markdown renderer, and the mode/split
+  contract between the two is `dev-docs/poltergeist/editing.md` (task 3493).
 -->
 <style>
   :root { color-scheme: light dark; }
@@ -49,12 +59,18 @@
   }
   header .name { color: var(--text, CanvasText); font-weight: 600; }
   header .meta { margin-left: auto; font-variant-numeric: tabular-nums; }
-  header .badge {
+  header .badge, header .dirty {
     border: 1px solid var(--line, rgba(128,128,128,.4));
     border-radius: var(--radius-card, 4px); padding: 0 5px;
     color: var(--text-tertiary, inherit); font-size: .85em;
   }
-  main { flex: 1 1 auto; min-height: 0; overflow: auto; }
+  header .dirty { color: var(--attention, #d19a66); border-color: var(--attention, #d19a66); }
+  header .grow { flex: 1 1 auto; }
+  main { flex: 1 1 auto; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+  #editor { flex: 1 1 auto; min-height: 0; overflow: hidden;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: var(--size-body, 13px); line-height: var(--line-height, 1.5);
+  }
   #text {
     display: block; width: 100%; height: 100%; resize: none; border: 0; outline: none;
     background: transparent; color: inherit; margin: 0; padding: 10px 12px;
@@ -65,12 +81,30 @@
   [hidden] { display: none !important; }
   footer {
     flex: 0 0 auto; position: relative; display: flex; align-items: center;
-    gap: 12px; padding: 3px 10px; font-size: 12px;
+    gap: 10px; padding: 3px 10px; font-size: 12px; min-width: 0;
     border-top: 1px solid var(--line, rgba(128,128,128,.3));
     color: var(--text-secondary, inherit); font-variant-numeric: tabular-nums;
   }
-  .zoom { margin-left: auto; display: flex; align-items: center; gap: 4px; }
+  /* The status fields keep their width; the legend is the one that gives
+     (task 3492). */
+  #position, #lines, #indent, #encoding, #eol { flex: 0 0 auto; white-space: nowrap; }
+  .grow { flex: 1 1 0; min-width: 0; }
+  /* **The bars' legend shares this one line with the status** (task 3492).
+     It keeps to the right, is cut with an ellipsis rather than squeezing the
+     status, and the whole sentence is the hover text. */
+  .legend {
+    flex: 0 1 auto; min-width: 0; max-width: 45%;
+    overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+    color: var(--text-tertiary, inherit);
+  }
+  .zoom { flex: 0 0 auto; display: flex; align-items: center; gap: 4px; }
   button { font: inherit; color: inherit; background: transparent; border: 0; cursor: pointer; padding: 3px 6px; }
+  header button {
+    font-size: .85em; border: 1px solid var(--line, rgba(128,128,128,.4));
+    border-radius: var(--radius-card, 4px); padding: 1px 7px;
+  }
+  header button.primary { border-color: var(--accent, #61afef); color: var(--accent, #61afef); }
+  header button:disabled { opacity: .45; cursor: default; }
   button:focus-visible, input:focus-visible { outline: 2px solid var(--text-secondary, Highlight); }
   #zoom-menu {
     position: absolute; right: 12px; bottom: 100%; padding: 12px;
@@ -85,22 +119,50 @@
     background: var(--panel, transparent); color: var(--text-secondary, inherit);
   }
   .notice.problem { color: var(--problem, #c0392b); }
+  .notice.warn { color: var(--attention, #d19a66); }
+  .review {
+    flex: 0 0 auto; display: flex; align-items: center; gap: 12px;
+    margin: 8px 12px; padding: 8px 10px;
+    border: 1px solid var(--line, rgba(128,128,128,.3));
+    border-radius: var(--radius-card, 4px);
+    background: var(--panel, transparent);
+  }
+  .review .summary { color: var(--text, CanvasText); }
+  .review .why { color: var(--attention, #d19a66); }
+  .review .grow { flex: 1 1 auto; }
   .empty { padding: 16px 12px; color: var(--text-tertiary, inherit); }
 </style>
 </head>
 <body>
 <header>
   <span class="name" id="name">&nbsp;</span>
-  <span class="badge" id="badge"></span>
+  <span class="badge" id="badge" hidden></span>
+  <span class="dirty" id="dirty" hidden></span>
+  <span class="grow"></span>
+  <button id="edit" type="button" hidden></button>
+  <button id="discard" type="button" hidden></button>
+  <button id="done" type="button" hidden></button>
+  <button id="save" type="button" class="primary" hidden></button>
   <span class="meta" id="meta"></span>
 </header>
+<div class="notice" id="banner" hidden></div>
+<div class="review" id="review" hidden>
+  <span class="summary" id="review-summary"></span>
+  <span class="why" id="review-why"></span>
+  <span class="grow"></span>
+  <button id="write" type="button" class="primary" hidden></button>
+  <button id="keep-editing" type="button" hidden></button>
+</div>
 <main>
+  <div id="editor"></div>
   <textarea id="text" readonly wrap="off" spellcheck="false" hidden></textarea>
   <div class="empty" id="empty"></div>
 </main>
 <footer id="status" hidden>
   <span id="position"></span><span id="lines"></span><span id="indent"></span>
   <span id="encoding"></span><span id="eol"></span>
+  <span class="grow"></span>
+  <span id="theirs" class="legend" hidden></span>
   <div class="zoom">
     <button id="zoom-out" type="button">−</button>
     <button id="zoom-percent" type="button" aria-expanded="false" aria-controls="zoom-menu">100%</button>
@@ -109,7 +171,16 @@
   </div>
 </footer>
 
-<script>
+<script src="vendor/codemirror.bundle.js"></script>
+<script type="module">
+import {
+  languageForName,
+  labelForLanguage,
+  indentOf,
+  proposalSummary,
+  saveBlocked,
+} from "./editor-model.mjs";
+
 (function () {
   "use strict";
 
@@ -117,6 +188,9 @@
   // than a number invented here**: `PreviewRoutes.readMax` is what `read`
   // will answer with at most, so asking for more would only come back short.
   var READ_MAX = 4 * 1024 * 1024;
+  // Above this a CodeMirror document is a poor trade for a log somebody is
+  // scrolling. The file is still shown, by the plain read-only view.
+  var CODE_MIRROR_MAX = 2 * 1024 * 1024;
 
   var strings = {
     en: {
@@ -125,19 +199,39 @@
       empty: "This file is empty.",
       notText: "This file is not text, so there is nothing to show here.",
       truncated: "Showing the first {Shown} of {Total}. The rest is not loaded.",
-      // **A different sentence, because it is a different fact.** When the
-      // host did not say how big the file is there is no total to print, and
-      // the one above would print `{Total}` as nothing -- "of , the rest is
-      // not loaded" -- which reads as a total of zero and still claims there
-      // is a rest. Unknown size and a known remainder are two answers.
       truncatedUnknown: "Showing {Shown}. The file's total size is unknown; there may be more.",
       refused: "The preview could not be shown: {Why}",
       noBridge: "This page was opened without the preview bridge, so the file cannot be read.",
       encoding: "encoding",
       eol: "end of line",
-      position: "Ln {Line}, Col {Column}", lines: "{Count} lines", spaces: "Spaces: 4",
+      position: "Ln {Line}, Col {Column}", lines: "{Count} lines",
+      indentSpaces: "Spaces: {Width}", indentTabs: "Tabs: {Width}",
+      indentMixed: "Mixed indentation", indentNone: "Spaces: {Width}",
       lineEnding: "End of Line: {EOL}", mixed: "Mixed", none: "None", otherEncoding: "Other encoding",
-      zoomOut: "Zoom Out", zoomIn: "Zoom In", zoom: "Zoom"
+      theirs: "The bars at the left mark lines changed after you opened this file",
+      zoomOut: "Zoom Out", zoomIn: "Zoom In", zoom: "Zoom",
+      edit: "Edit", done: "Done", save: "Save", discard: "Discard changes",
+      discardAgain: "Discard unsaved changes?", unsaved: "Unsaved",
+      write: "Write", keepEditing: "Keep editing",
+      reviewTitle: "What saving would write",
+      summary: "{Added} added, {Removed} removed, {Changed} changed",
+      conflicts: "{Count} place(s) both sides changed. Nothing is written; resolve them first.",
+      diskChanged: "The file changed on disk after you opened it. Nothing is written; reopen it to edit the new version.",
+      blocked: "The host refused to write it: {Why}",
+      blockedConflicts: "Nothing was written: both sides changed the same place.",
+      blockedVersion: "Nothing was written: the file was opened on another version.",
+      saved: "Saved.", notWritten: "Nothing was written.",
+      cancelled: "Nothing was written (cancelled).",
+      changedAgain: "The file changed again while writing. Nothing was written; look at it again.",
+      saveFailed: "It could not be written: {Why}",
+      noProposal: "There is nothing to write.",
+      noSaveBridge: "This host cannot confirm a write, so nothing can be saved here.",
+      editorUnavailable: "The editor could not be loaded, so this file is read-only here.",
+      reloaded: "Reloaded: the file changed on disk.",
+      changedWhileEditing: "This file changed on disk after you opened it. Your text is untouched; saving is blocked rather than overwriting it.",
+      notEditable: "This file cannot be edited: {Why}",
+      readOnlyPreview: "This preview is read-only; no editing plugin claimed this file.",
+      watching: "Watching this file for changes…"
     },
     "zh-Hans": {
       loading: "正在读取文件…",
@@ -150,9 +244,34 @@
       noBridge: "这个页面没有带着预览桥打开，所以读不到文件。",
       encoding: "编码",
       eol: "换行",
-      position: "行 {Line}，列 {Column}", lines: "{Count} 行", spaces: "空格: 4",
+      position: "行 {Line}，列 {Column}", lines: "{Count} 行",
+      indentSpaces: "空格: {Width}", indentTabs: "制表符: {Width}",
+      indentMixed: "混合缩进", indentNone: "空格: {Width}",
       lineEnding: "换行: {EOL}", mixed: "混合", none: "无", otherEncoding: "其他编码",
-      zoomOut: "缩小", zoomIn: "放大", zoom: "缩放"
+      theirs: "左边的竖条：这个文件在你打开以后被改过的行",
+      zoomOut: "缩小", zoomIn: "放大", zoom: "缩放",
+      edit: "编辑", done: "完成", save: "保存", discard: "放弃改动",
+      discardAgain: "放弃未保存的改动？", unsaved: "未保存",
+      write: "写入", keepEditing: "继续编辑",
+      reviewTitle: "保存将写入的改动",
+      summary: "{Added} 行新增，{Removed} 行删除，{Changed} 行修改",
+      conflicts: "{Count} 处两边都改了。没有写入；请先处理这些地方。",
+      diskChanged: "打开后文件在磁盘上变了。没有写入；请重新打开文件编辑新版本。",
+      blocked: "宿主没有写入：{Why}",
+      blockedConflicts: "没有写入：两边改了同一个地方。",
+      blockedVersion: "没有写入：这个文件是在另一个版本上打开的。",
+      saved: "已保存。", notWritten: "没有写入。",
+      cancelled: "没有写入（已取消）。",
+      changedAgain: "写入时文件又变了。没有写入；请重新查看。",
+      saveFailed: "没法写入：{Why}",
+      noProposal: "没有可写入的改动。",
+      noSaveBridge: "这个宿主还不能确认写入，所以这里存不了盘。",
+      editorUnavailable: "编辑器加载失败，这里只能只读查看。",
+      reloaded: "已重新载入：文件在磁盘上变了。",
+      changedWhileEditing: "打开后文件在磁盘上变了。你的文字没有动；保存会被拦住，不会覆盖它。",
+      notEditable: "这个文件不能编辑：{Why}",
+      readOnlyPreview: "这个预览是只读的；没有编辑插件认领这个文件。",
+      watching: "正在监视这个文件的变化…"
     }
   };
   var lang = (navigator.language || "en").toLowerCase();
@@ -167,15 +286,49 @@
   var el = {
     name: document.getElementById("name"),
     badge: document.getElementById("badge"),
+    dirty: document.getElementById("dirty"),
     meta: document.getElementById("meta"),
+    edit: document.getElementById("edit"),
+    discard: document.getElementById("discard"),
+    done: document.getElementById("done"),
+    save: document.getElementById("save"),
+    banner: document.getElementById("banner"),
+    review: document.getElementById("review"),
+    reviewSummary: document.getElementById("review-summary"),
+    reviewWhy: document.getElementById("review-why"),
+    write: document.getElementById("write"),
+    keepEditing: document.getElementById("keep-editing"),
+    editor: document.getElementById("editor"),
     text: document.getElementById("text"),
     empty: document.getElementById("empty"),
     status: document.getElementById("status"), position: document.getElementById("position"),
     lines: document.getElementById("lines"), indent: document.getElementById("indent"),
     encoding: document.getElementById("encoding"), eol: document.getElementById("eol"),
+    theirs: document.getElementById("theirs"),
     zoomOut: document.getElementById("zoom-out"), zoomIn: document.getElementById("zoom-in"),
     zoomPercent: document.getElementById("zoom-percent"), zoomMenu: document.getElementById("zoom-menu"),
     zoomSlider: document.getElementById("zoom-slider")
+  };
+
+  var state = {
+    info: null,
+    text: "",
+    original: "",
+    baseVersion: null,
+    language: null,
+    indent: { kind: "none", width: 4 },
+    view: null,
+    editing: false,
+    dirty: false,
+    reading: false,
+    truncated: false,
+    proposal: null,
+    summary: null,
+    armedDiscard: false,
+    armourTimer: 0,
+    hostSaving: false,
+    bundle: null,
+    supported: false
   };
 
   var zoom = 100, baseSize = 13, baseLineHeight = 19.5;
@@ -187,21 +340,42 @@
     el.zoomSlider.value = String(zoom);
   }
   function updatePosition() {
-    var before = el.text.value.slice(0, el.text.selectionStart || 0);
-    var rows = before.split(/\r\n|\r|\n/);
-    // Textarea's native selection and arrow navigation use UTF-16 offsets;
-    // count Unicode codepoints for the displayed column instead.
-    el.position.textContent = say("position", { Line: rows.length, Column: Array.from(rows[rows.length - 1]).length + 1 });
+    var line = 1, column = 1;
+    if (state.view) {
+      var head = state.view.state.selection.main.head;
+      var at = state.view.state.doc.lineAt(head);
+      line = at.number;
+      column = Array.from(at.text.slice(0, Math.max(0, head - at.from))).length + 1;
+    } else if (!el.text.hidden) {
+      var before = el.text.value.slice(0, el.text.selectionStart || 0);
+      var rows = before.split(/\r\n|\r|\n/);
+      line = rows.length;
+      column = Array.from(rows[rows.length - 1]).length + 1;
+    }
+    el.position.textContent = say("position", { Line: line, Column: column });
+  }
+  function indentWords(indent) {
+    switch (indent.kind) {
+      case "tabs": return say("indentTabs", { Width: indent.width });
+      case "mixed": return say("indentMixed");
+      case "none": return say("indentNone", { Width: indent.width });
+      default: return say("indentSpaces", { Width: indent.width });
+    }
   }
   function showStatus(info, text) {
     el.status.hidden = false;
     el.lines.textContent = say("lines", { Count: text.split(/\r\n|\r|\n/).length });
-    el.indent.textContent = say("spaces");
+    el.indent.textContent = indentWords(state.indent);
     el.encoding.textContent = ({ utf8: "UTF-8", utf8_bom: "UTF-8 BOM" })[info.encoding] || say("otherEncoding");
     var ending = ({ lf: "LF", crlf: "CRLF", mixed: say("mixed"), none: say("none") })[info.eol] || say("none");
     el.eol.textContent = ending;
     el.eol.title = say("lineEnding", { EOL: ending });
-    el.text.setSelectionRange(0, 0);
+    // **On this line, not a row of its own** (task 3492). The sentence is
+    // long, so it is cut with an ellipsis when there is no room and the
+    // whole of it is the hover text.
+    el.theirs.textContent = say("theirs");
+    el.theirs.title = el.theirs.textContent;
+    el.theirs.hidden = false;
     updatePosition();
   }
   el.text.addEventListener("click", updatePosition);
@@ -224,15 +398,6 @@
   document.addEventListener("click", function (event) {
     if (!el.zoomMenu.contains(event.target) && event.target !== el.zoomPercent) closeZoom();
   });
-  document.addEventListener("keydown", function (event) {
-    if (event.key === "Escape" && !el.zoomMenu.hidden) { closeZoom(); el.zoomPercent.focus(); return; }
-    if (!event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
-    if (event.key === "+" || event.key === "=") setZoom(zoom + 25);
-    else if (event.key === "-") setZoom(zoom - 25);
-    else if (event.key === "0") setZoom(100);
-    else return;
-    event.preventDefault();
-  });
 
   function bytes(n) {
     if (typeof n !== "number" || !isFinite(n)) return "";
@@ -245,9 +410,17 @@
   /// carrying the core's own sentence -- printing something of this page's
   /// instead would lose the one thing that says *why* the preview is empty.
   function failed(why) {
+    el.editor.hidden = true;
     el.text.hidden = true;
     el.empty.className = "notice problem";
+    el.empty.hidden = false;
     el.empty.textContent = say("refused", { Why: String(why) });
+  }
+
+  function banner(text, kind) {
+    el.banner.hidden = !text;
+    el.banner.className = "notice" + (kind ? " " + kind : "");
+    el.banner.textContent = text || "";
   }
 
   function base64ToText(b64) {
@@ -261,31 +434,414 @@
   }
 
   /// Whether the core's own reading says this is a file a person can read.
-  ///
-  /// **The core's tag, and `binary` is one of the tags it really answers.**
-  /// `Text.Encoding` is `utf8`, `utf8_bom`, `other`, `binary` (`Text.zig:30`),
-  /// so "there is a string here" is not the question -- a PNG answers
-  /// `"binary"` and would pass a check that only looked for a non-empty one.
-  /// What the core cannot sample answers with `null`, and that is a different
-  /// answer again: nothing was read, so the page has no reading to go on and
-  /// does not invent one.
-  ///
-  /// The list is written out rather than compared against `"binary"` alone:
-  /// a tag this page has not heard of is a core that learned a new one, and
-  /// drawing it as text without knowing that is the guess this check exists
-  /// to refuse.
   var READABLE = { utf8: true, utf8_bom: true, other: true };
-
   function looksTextual(info) {
     return typeof info.encoding === "string" && READABLE[info.encoding] === true;
   }
 
   function show(info) {
     el.name.textContent = info.name || "";
-    if (info.kind && info.kind !== "file") el.badge.textContent = info.kind;
+    var label = labelForLanguage(state.language);
+    el.badge.hidden = !label;
+    el.badge.textContent = label || "";
     var parts = [];
     if (typeof info.size === "number") parts.push(bytes(info.size));
     el.meta.textContent = parts.join(" · ");
+  }
+
+  function setDirty(dirty) {
+    state.dirty = dirty;
+    el.dirty.hidden = !dirty;
+    if (dirty) el.dirty.textContent = say("unsaved");
+    el.save.disabled = !dirty || !state.editing;
+    try { if (window.polter && polter.dirty) polter.dirty(dirty); } catch (e) { /* the host may not keep it */ }
+  }
+
+  function buildEditor() {
+    if (state.view) { state.view.destroy(); state.view = null; }
+    var bundle = state.bundle;
+    var tooBigForCode = state.text.length > CODE_MIRROR_MAX && !state.editing;
+    if (!bundle || typeof bundle.makeEditor !== "function" || tooBigForCode) {
+      el.editor.hidden = true;
+      el.text.hidden = false;
+      el.text.readOnly = true;
+      el.text.value = state.text;
+      el.text.textContent = state.text;
+      if (state.editing) {
+        state.editing = false;
+        banner(say("editorUnavailable"), "warn");
+      }
+      syncButtons();
+      return;
+    }
+    el.text.hidden = true;
+    el.editor.hidden = false;
+    el.editor.textContent = "";
+    state.supported = !!(bundle.languages && state.language && bundle.languages().indexOf(state.language) >= 0);
+    try {
+      state.view = bundle.makeEditor(el.editor, state.text, {
+        readOnly: !state.editing,
+        language: state.supported ? state.language : null,
+        indent: state.indent,
+        tabSize: state.indent.width,
+        onChange: function (text) {
+          state.text = text;
+          // **A proposal is about the text it was made from.** Editing after
+          // a Save would leave a Write button over a stale proposal; the
+          // core would write what was proposed, not what is on screen.
+          state.proposal = null;
+          state.summary = null;
+          hideReview();
+          setDirty(text !== state.original);
+          updatePosition();
+        }
+      });
+    } catch (why) {
+      state.view = null;
+      el.editor.hidden = true;
+      el.text.hidden = false;
+      el.text.value = state.text;
+      banner(say("editorUnavailable"), "warn");
+    }
+    el.editor.addEventListener("keyup", updatePosition);
+    el.editor.addEventListener("mouseup", updatePosition);
+    syncButtons();
+  }
+
+  function canEdit() {
+    // **The capability, not the file's text editability** (task 3493): the
+    // core binds it only when a matched plugin declared `edits`, and the
+    // host refuses the requests anyway. A read-only preview is not shown an
+    // Edit button it cannot use.
+    return !!(state.info && state.info.editable && state.info.can_edit === true);
+  }
+
+  function syncButtons() {
+    var editable = canEdit() && !state.truncated && !state.reading;
+    el.edit.hidden = state.editing || !editable;
+    el.edit.disabled = !editable;
+    el.edit.textContent = say("edit");
+    el.done.hidden = !state.editing;
+    el.done.textContent = say("done");
+    el.discard.hidden = !state.editing;
+    el.discard.textContent = state.armedDiscard ? say("discardAgain") : say("discard");
+    el.save.hidden = !state.editing;
+    el.save.textContent = say("save");
+    el.save.disabled = !state.dirty || state.reading;
+    if (!state.info) return;
+    if (!editable && state.info.not_editable) {
+      el.name.title = say("notEditable", { Why: state.info.not_editable });
+    } else if (state.info.editable && state.info.can_edit !== true) {
+      el.name.title = say("readOnlyPreview");
+    } else {
+      el.name.title = "";
+    }
+  }
+
+  function enterEdit() {
+    if (!canEdit()) return;
+    state.editing = true;
+    state.armedDiscard = false;
+    el.empty.hidden = true;
+    el.empty.textContent = "";
+    banner("");
+    hideReview();
+    buildEditor();
+    if (state.view) state.view.focus();
+  }
+
+  function leaveEdit() {
+    state.editing = false;
+    state.armedDiscard = false;
+    hideReview();
+    buildEditor();
+  }
+
+  function discardSoon() {
+    if (!state.dirty) {
+      state.text = state.original;
+      buildEditor();
+      return;
+    }
+    if (!state.armedDiscard) {
+      state.armedDiscard = true;
+      syncButtons();
+      state.armourTimer = setTimeout(function () {
+        state.armedDiscard = false;
+        syncButtons();
+      }, 4000);
+      return;
+    }
+    clearTimeout(state.armourTimer);
+    state.armedDiscard = false;
+    state.text = state.original;
+    state.proposal = null;
+    state.summary = null;
+    hideReview();
+    banner("");
+    buildEditor();
+    setDirty(false);
+  }
+
+  function hideReview() {
+    el.review.hidden = true;
+    el.reviewSummary.textContent = "";
+    el.reviewWhy.textContent = "";
+    el.write.hidden = true;
+    el.keepEditing.hidden = true;
+    el.write.disabled = false;
+  }
+
+  function showReview() {
+    var s = state.summary;
+    if (!s) return;
+    var blocked = saveBlocked(s);
+    el.review.hidden = false;
+    el.reviewSummary.textContent = say("summary", { Added: s.added, Removed: s.removed, Changed: s.changed });
+    if (blocked === "conflicts") {
+      el.reviewWhy.textContent = say("conflicts", { Count: s.conflicts });
+    } else if (blocked === "disk_changed") {
+      el.reviewWhy.textContent = say("diskChanged");
+    } else {
+      el.reviewWhy.textContent = "";
+    }
+    el.write.hidden = !!blocked;
+    el.write.textContent = say("write");
+    el.keepEditing.hidden = false;
+    el.keepEditing.textContent = say("keepEditing");
+    if (s.added + s.removed + s.changed === 0) {
+      el.write.hidden = true;
+      el.reviewWhy.textContent = say("noProposal");
+    }
+  }
+
+  /// Read the disk again and build a proposal. **The one place Save asks
+  /// the core**, shared by the page's own button and by the host's
+  /// leave-before-save seam (`window.__polterSave`), so the two cannot
+  /// differ about what would be written.
+  async function proposeReview() {
+    if (state.reading) return null;
+    // **Every Save asks the core again.** A proposal is a reading of the disk
+    // at one moment; keeping it across a second click would let a file that
+    // moved in between be written against the older reading, which is the
+    // one thing `propose` exists to prevent.
+    state.reading = true;
+    // **The old proposal cannot outlive its text or its disk reading.** A
+    // failed propose must leave no Write button over a proposal from before.
+    state.proposal = null;
+    state.summary = null;
+    hideReview();
+    syncButtons();
+    banner("");
+    try {
+      var proposal = await polter.propose(state.text, state.baseVersion || "");
+      if (!proposal || typeof proposal !== "object" || proposal.status === "failed") {
+        banner(say("saveFailed", { Why: (proposal && (proposal.why || proposal.failure)) || "refused" }), "problem");
+        state.reading = false;
+        syncButtons();
+        return null;
+      }
+      state.proposal = proposal;
+      state.summary = proposalSummary(proposal);
+    } catch (why) {
+      banner(say("saveFailed", { Why: String(why) }), "problem");
+      state.reading = false;
+      syncButtons();
+      return null;
+    }
+    state.reading = false;
+    syncButtons();
+    return state.proposal;
+  }
+
+  async function save() {
+    if (!state.editing || !state.dirty) return;
+    if (await proposeReview()) showReview();
+  }
+
+  /// Confirm and commit the current proposal. **True only when the core
+  /// wrote it**; cancel, a conflict, a disk that moved and a failure all
+  /// leave the text unsaved and return false, which is what the host's
+  /// leave-before-save seam needs to know before it lets the page go.
+  async function writeNow() {
+    if (!state.proposal) return false;
+    if (!window.polter.confirmSave) {
+      banner(say("noSaveBridge"), "warn");
+      return false;
+    }
+    var id = state.proposal.proposal_id;
+    if (!id) { banner(say("noProposal"), "problem"); return false; }
+    el.write.disabled = true;
+    banner("");
+    var answer;
+    try {
+      answer = await polter.confirmSave(id);
+    } catch (why) {
+      el.write.disabled = false;
+      banner(say("blocked", { Why: String(why) }), "problem");
+      return false;
+    }
+    var status = answer && answer.status;
+    if (status === "written") {
+      state.original = state.text;
+      state.proposal = null;
+      state.summary = null;
+      hideReview();
+      setDirty(false);
+      banner(say("saved"));
+      // The ticket's base is the file as it now is; `info` names it.
+      try {
+        var fresh = await polter.info();
+        if (fresh && typeof fresh === "object") {
+          state.info = Object.assign({}, state.info, fresh);
+          state.baseVersion = fresh.version || state.baseVersion;
+          show(state.info);
+        }
+      } catch (e) { /* the save is done; the version is a convenience */ }
+      return true;
+    }
+    if (status === "cancelled") {
+      el.write.disabled = false;
+      banner(say("cancelled"));
+      return false;
+    }
+    if (status === "blocked") {
+      el.write.disabled = false;
+      el.write.hidden = true;
+      var why = answer.why;
+      var words = why === "conflicts" ? say("blockedConflicts")
+        : why === "disk_changed" ? say("diskChanged")
+        : why === "version" ? say("blockedVersion")
+        : say("blocked", { Why: why || "refused" });
+      banner(words, "warn");
+      return false;
+    }
+    if (status === "changed") {
+      // Nothing was written. The core handed back a new proposal against the
+      // disk as it is; the person must look again before any write.
+      state.proposal = answer.proposal || null;
+      state.summary = state.proposal ? proposalSummary(state.proposal) : null;
+      el.write.disabled = false;
+      el.write.hidden = true;
+      if (state.summary) showReview();
+      banner(say("changedAgain"), "warn");
+      return false;
+    }
+    el.write.disabled = false;
+    banner(say("saveFailed", { Why: (answer && (answer.why || answer.failure)) || "refused" }), "problem");
+    return false;
+  }
+
+  async function write() {
+    await writeNow();
+  }
+
+  /// **The host's leave-before-save seam** (task 3492/3493). It is the same
+  /// proposal and the same native confirmation as the button; the only thing
+  /// it adds is a boolean for the host: true means the core wrote the file
+  /// and leaving cannot lose anything, false means the text is still here.
+  async function saveForHost() {
+    // **The contract with the host is one boolean and one meaning: true
+    // only when the core wrote the file.** No capability, no draft, a
+    // second call while the first is in flight, a cancel, a conflict, a
+    // moved disk, a version that no longer matches or a failure are all
+    // false; the text stays and the host must not leave.
+    if (!canEdit()) return false;
+    if (state.hostSaving) return false;
+    if (!state.dirty || state.text === state.original) {
+      // The host thought this tab was dirty and the page knows it is not.
+      // Tell it so (the tab's flag follows `dirty`) and answer false: no
+      // write happened, and a caller that retries once will find it clean.
+      setDirty(false);
+      return false;
+    }
+    state.hostSaving = true;
+    try {
+      if (!(await proposeReview())) return false;
+      if (saveBlocked(state.summary)) {
+        showReview();
+        return false;
+      }
+      return await writeNow();
+    } finally {
+      state.hostSaving = false;
+    }
+  }
+
+  async function reload() {
+    if (!state.info) return;
+    var length = Math.min(state.info.size || READ_MAX, READ_MAX);
+    var answer = await polter.read(0, length);
+    var text = base64ToText(answer.base64);
+    state.text = text;
+    state.original = text;
+    state.indent = indentOf(text);
+    state.proposal = null;
+    state.summary = null;
+    hideReview();
+    buildEditor();
+    setDirty(false);
+    showStatus(state.info, text);
+    banner(say("reloaded"));
+  }
+
+  async function recheckDisk() {
+    if (!state.info || state.reading) return;
+    try {
+      var fresh = await polter.info();
+    } catch (e) { return; }
+    if (!fresh || typeof fresh !== "object") return;
+    if (fresh.mtime_ns === state.info.mtime_ns && fresh.size === state.info.size) return;
+    var wasDirty = state.dirty;
+    state.info = Object.assign({}, state.info, fresh);
+    if (typeof fresh.version === "string") state.baseVersion = fresh.version;
+    if (!wasDirty) {
+      // Nothing of the person's is in the editor, so the new bytes replace
+      // the old ones -- the design's "已换成新版本" rather than a warning
+      // about a change that cannot lose anything.
+      try { await reload(); } catch (e) { /* leave what is shown */ }
+    } else {
+      banner(say("changedWhileEditing"), "warn");
+    }
+  }
+  window.addEventListener("focus", recheckDisk);
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) recheckDisk(); });
+
+  el.edit.addEventListener("click", enterEdit);
+  el.done.addEventListener("click", leaveEdit);
+  el.discard.addEventListener("click", discardSoon);
+  el.save.addEventListener("click", save);
+  el.write.addEventListener("click", write);
+  el.keepEditing.addEventListener("click", function () { hideReview(); });
+
+  // ⌘S / Ctrl+S is Save; Escape leaves editing (the changes stay, as the
+  // design says: leaving is not discarding).
+  document.addEventListener("keydown", function (event) {
+    if (event.isComposing) return;
+    var mod = event.metaKey || event.ctrlKey;
+    if (mod && !event.altKey && (event.key === "s" || event.key === "S")) {
+      event.preventDefault();
+      save();
+      return;
+    }
+    if (event.key === "Escape" && state.editing) {
+      event.preventDefault();
+      leaveEdit();
+    }
+  });
+
+  /// Whether anything of the file is missing -- asked of the file, not of
+  /// the ask. The bridge's `truncated` says the answer came back at the
+  /// length that was asked for, and that is not the same question.
+  function shortOf(info, answer, read) {
+    if (typeof info.size === "number") return read < info.size;
+    return answer.truncated === true;
+  }
+  function decodedBytes(b64) {
+    var pad = 0;
+    if (b64.length > 0 && b64.charAt(b64.length - 1) === "=") pad++;
+    if (b64.length > 1 && b64.charAt(b64.length - 2) === "=") pad++;
+    return Math.floor(b64.length * 3 / 4) - pad;
   }
 
   async function run() {
@@ -313,30 +869,17 @@
           if (c.panel) root.setProperty("--panel", c.panel);
           if (c.line) root.setProperty("--line", c.line);
           if (c.problem) root.setProperty("--problem", c.problem);
+          if (c.attention) root.setProperty("--attention", c.attention);
         }
         if (look && look.font) {
           if (look.font.ui) root.setProperty("--font-ui", "\"" + look.font.ui + "\", system-ui, sans-serif");
           if (look.font.mono) root.setProperty("--font-mono", "\"" + look.font.mono + "\", monospace");
         }
         if (look && look.size) {
-          // The host's floor, handed over rather than chosen here: a page set
-          // at a literal 13 px goes unreadable the day the system's text size
-          // moves (`SettingsFont.minimumPointSize`).
           var body = look.size.body, min = look.size.min;
           var size = typeof min === "number" ? Math.max(body || min, min) : body;
           if (typeof size === "number") baseSize = size;
-          if (typeof look.size.line_height === "number") {
-            // **px, because the host's number is a height and not a
-            // multiple.** `ControlRoomLook.Font.lineHeightTerminal` is a point
-            // size (20-ish) that the host measures a row by; a unitless CSS
-            // `line-height` is a *multiplier*, so handing the number straight
-            // to the property set every line 20 rows apart -- one line of text
-            // in a page full of space (root's reading of B). The unit has to
-            // be written here rather than guessed from the number: 20 is a
-            // plausible multiple as well as a plausible height, which is the
-            // whole reason the host names its token in points.
-            baseLineHeight = look.size.line_height;
-          }
+          if (typeof look.size.line_height === "number") baseLineHeight = look.size.line_height;
         }
         if (look && look.radius && typeof look.radius.card === "number") {
           root.setProperty("--radius-card", look.radius.card + "px");
@@ -355,25 +898,22 @@
     if (!info || typeof info !== "object") {
       return failed("the file could not be described");
     }
+    state.info = info;
+    state.baseVersion = typeof info.version === "string" ? info.version : null;
+    state.language = languageForName(info.name);
     show(info);
 
     if (info.kind === "directory") {
       el.empty.textContent = say("notText");
+      syncButtons();
       return;
     }
     if (!looksTextual(info)) {
       el.empty.textContent = say("notText");
-      return;
-    }
-    if (info.size === 0) {
-      el.empty.textContent = say("empty");
-      showStatus(info, "");
+      syncButtons();
       return;
     }
 
-    // A span, not the whole file, even when it fits: `read` answers at most
-    // `READ_MAX` and saying what was asked for keeps the two ceilings the
-    // same number.
     var length = Math.min(info.size || READ_MAX, READ_MAX);
     var answer;
     try {
@@ -385,60 +925,49 @@
     }
 
     var text = base64ToText(answer.base64);
-    el.text.value = text;
-    el.text.textContent = text;
+    state.text = text;
+    state.original = text;
+    state.indent = indentOf(text);
+    state.info = info;
+    state.bundle = window.PolterEditText || null;
+    if (!state.bundle) banner(say("editorUnavailable"), "warn");
+    buildEditor();
     showStatus(info, text);
-    el.text.hidden = false;
+    setDirty(false);
     el.empty.className = "empty";
+    el.empty.hidden = true;
     el.empty.textContent = "";
+    if (info.size === 0) {
+      el.empty.hidden = false;
+      el.empty.className = "empty";
+      el.empty.textContent = say("empty");
+    }
+    syncButtons();
 
-    // **Whether anything of the file is missing — asked of the file, not of
-    // the ask.** The bridge's `truncated` says the answer came back at the
-    // length that was asked for, and that is not the same question: this page
-    // asks for exactly `min(size, READ_MAX)` bytes, so for any file that fits
-    // the answer is cut at the file's own end and `truncated` is true of a
-    // file that is shown whole. A page that read that flag as "the file goes
-    // on" told every reader that a complete small file was incomplete
-    // (measured: 9 bytes of README shown, "only the first 9 B of 9").
-    //
-    // When the size is known that is a comparison against the size, and
-    // **equal is complete**: `read == size` says nothing to warn about. When
-    // it is not known there is no file to compare against, so the ask's own
-    // boundary is all there is — said as what it is, without inventing a
-    // total or claiming the file ends here.
-    function shortOf(info, answer, read) {
-      if (typeof info.size === "number") return read < info.size;
-      return answer.truncated === true;
+    if (typeof polter.watch === "function") {
+      try { polter.watch(function () { recheckDisk(); }); } catch (e) { /* the host may not watch yet */ }
     }
 
-    // **How many bytes the answer really carries.** `base64.length` counts
-    // characters of the encoding, and its last group may be padded with `=`
-    // — bytes that were never in the file. `4 chars -> 3 bytes` is exact only
-    // once the padding is taken off, and a shorter final group is what the
-    // `floor` and the two differences below correct. Over a 4 MB read the
-    // error is a few bytes; the point is that the number printed beside "of"
-    // is a byte count and has to be one.
-    function decodedBytes(b64) {
-      var pad = 0;
-      if (b64.length > 0 && b64.charAt(b64.length - 1) === "=") pad++;
-      if (b64.length > 1 && b64.charAt(b64.length - 2) === "=") pad++;
-      return Math.floor(b64.length * 3 / 4) - pad;
-    }
+    // **The one entry the host's save seam calls** (task 3492). It is
+    // defined only when the ticket has the editing capability; a read-only
+    // preview answers nothing, and the host's seam treats that as "not
+    // saved" rather than as a success.
+    if (canEdit()) window.__polterSave = saveForHost;
 
     var read = decodedBytes(answer.base64);
-    if (shortOf(info, answer, read)) {
+    state.truncated = shortOf(info, answer, read);
+    if (state.truncated) {
       var note = document.createElement("div");
       note.className = "notice";
-      // **Which sentence, by whether there is a total to name.** With a size
-      // the note is about the file ("of 8.8 KB"); without one it must not
-      // borrow that shape -- `bytes(undefined)` is the empty string, so the
-      // other sentence would print a blank where a total belongs, which reads
-      // as none at all, and go on to say the rest is not loaded.
       var known = typeof info.size === "number";
       note.textContent = known
         ? say("truncated", { Shown: bytes(read), Total: bytes(info.size) })
         : say("truncatedUnknown", { Shown: bytes(read) });
-      el.text.parentNode.insertBefore(note, el.text);
+      el.editor.parentNode.insertBefore(note, el.editor);
+      // A file only partly read is not edited here: saving would write the
+      // part that was read over the part that was not.
+      state.info.editable = false;
+      syncButtons();
     }
   }
 

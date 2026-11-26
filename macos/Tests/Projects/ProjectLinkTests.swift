@@ -22,8 +22,10 @@ struct ProjectLinkTests {
     private let webApp = Link.Stated(
         name: "web-app", group: "web-app", pages: 3,
         open: [[Link.terminal(0xa1), Link.terminal(0xb1)], [Link.terminal(0xb2)]],
-        supervisor: Link.terminal(0xa1), workers: [Link.terminal(0xb1)])
-    private let notes = Link.Stated(name: "notes \"2\" 写", group: nil, pages: 1, open: nil, supervisor: nil, workers: [])
+        supervisor: Link.terminal(0xa1), workers: [Link.terminal(0xb1)],
+        opened: [Link.terminal(0xb1), Link.terminal(0xb2)])
+    private let notes = Link.Stated(
+        name: "notes \"2\" 写", group: nil, pages: 1, open: nil, supervisor: nil, workers: [], opened: [])
 
     // MARK: Which pane a save says is the seat (task 1831)
 
@@ -131,11 +133,12 @@ struct ProjectLinkTests {
     @Test func aClosedProjectStillSaysEveryKey() throws {
         let said = try #require(JSONSerialization.jsonObject(with: Link.statement([notes], unreadable: [])) as? [String: Any])
         let project = try #require((said["list"] as? [[String: Any]])?.first)
-        #expect(Set(project.keys) == ["name", "group", "pages", "open", "supervisor", "workers"])
+        #expect(Set(project.keys) == ["name", "group", "pages", "open", "supervisor", "workers", "opened"])
         #expect(project["group"] is NSNull)
         #expect(project["open"] is NSNull)
         #expect(project["supervisor"] is NSNull)
         #expect((project["workers"] as? [String]) == [])
+        #expect((project["opened"] as? [String]) == [])
     }
 
     // MARK: Asking first
@@ -262,7 +265,8 @@ struct ProjectLinkTests {
     @Test func bindingTakesAProjectOfNoGroupAndIsDoneOnce() {
         var with = host
         with.projects = [
-            Link.Stated(name: "scratch", group: nil, pages: 1, open: [[Link.terminal(0xa1)]], supervisor: nil, workers: []),
+            Link.Stated(
+                name: "scratch", group: nil, pages: 1, open: [[Link.terminal(0xa1)]], supervisor: nil, workers: [], opened: []),
             webApp,
         ]
         with.projectOfTab = [Link.terminal(0xa1): "scratch"]
@@ -279,7 +283,8 @@ struct ProjectLinkTests {
         // Done: the file names the group, the pane is the supervisor's and
         // the name is the one asked for.
         var done = with
-        done.projects[0] = Link.Stated(name: "old", group: "old", pages: 1, open: [[Link.terminal(0xa1)]], supervisor: Link.terminal(0xa1), workers: [])
+        done.projects[0] = Link.Stated(
+                name: "old", group: "old", pages: 1, open: [[Link.terminal(0xa1)]], supervisor: Link.terminal(0xa1), workers: [], opened: [])
         done.projectOfTab = [Link.terminal(0xa1): "old"]
         #expect(Link.step(for: order(.bind, "old", group: "old", to: "old", terminal: 0xa1), host: done) == nil)
     }
@@ -372,8 +377,13 @@ struct ProjectLinkTests {
 
     // MARK: Who is in a pane
 
-    private func who(_ kind: Link.Who.Kind, role: String? = nil, cli: String? = nil, session: String? = nil, workerOf: UInt64? = nil) -> Link.Who {
-        Link.Who(kind: kind, role: role, cli: cli, session: session, workerOf: workerOf.map(Link.terminal))
+    private func who(
+        _ kind: Link.Who.Kind, role: String? = nil, cli: String? = nil, session: String? = nil,
+        workerOf: UInt64? = nil, openedBy: UInt64? = nil
+    ) -> Link.Who {
+        Link.Who(
+            kind: kind, role: role, cli: cli, session: session,
+            workerOf: workerOf.map(Link.terminal), openedBy: openedBy.map(Link.terminal))
     }
 
     /// The core's three answers are the file's three; a terminal the
@@ -402,6 +412,13 @@ struct ProjectLinkTests {
         #expect(Link.pane(who(.none, workerOf: 0xa1), supervisor: supervisor).bySupervisor)
         // Opened by somebody else's agent, by a person, or not in the snapshot.
         #expect(!Link.pane(who(.none, workerOf: 0xc9), supervisor: supervisor).bySupervisor)
+        // Task 3491: "opened by it" is its own answer -- a plain terminal
+        // it split off is not a worker and is still one it opened.
+        #expect(Link.pane(who(.none, openedBy: 0xa1), supervisor: supervisor).openedBySupervisor)
+        #expect(!Link.pane(who(.none, openedBy: 0xa1), supervisor: supervisor).bySupervisor)
+        #expect(!Link.pane(who(.none, openedBy: 0xc9), supervisor: supervisor).openedBySupervisor)
+        #expect(!Link.pane(who(.none), supervisor: supervisor).openedBySupervisor)
+        #expect(!Link.pane(who(.none, openedBy: 0xa1), supervisor: nil).openedBySupervisor)
         #expect(!Link.pane(who(.none), supervisor: supervisor).bySupervisor)
         #expect(!Link.pane(nil, supervisor: supervisor).bySupervisor)
         // The supervisor's page is closed: nothing to compare with -- and a

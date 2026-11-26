@@ -672,6 +672,276 @@ impl Page {
     }
 }
 
+// ---------------------------------------------------------------------- tabs
+
+/// One file the workbench has open (task 3492), and the two marks that make
+/// closing one more than closing one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Tab {
+    /// The working directory the file belongs to (`files_open`'s
+    /// `workdir_id`).
+    pub workdir_id: String,
+    /// The file's real path. **The tab's identity**, as the macOS host's
+    /// `PreviewSlot.Workbench.File.id` is: two tabs are one file when these
+    /// are equal.
+    pub path: String,
+    /// Where the file sits under `workdir_id`, as `files_list` takes it.
+    pub rel: String,
+    /// Pinned tabs stand before the unpinned ones, and Close Others / Close
+    /// to the Right leave them open.
+    pub pinned: bool,
+    /// The page says this file has unsaved changes (`preview_page`'s
+    /// `dirty`). **Kept by the tab and not cleared by a switch**: the draft
+    /// lives in the page, and the page is destroyed when the tab is left, so
+    /// clearing the flag on the way out would say "nothing to lose" about
+    /// text that is about to be lost (task 3492; the supervisor's ruling of
+    /// 2026-11-27).
+    pub dirty: bool,
+}
+
+impl Tab {
+    pub fn new(workdir_id: &str, path: &str, rel: &str) -> Tab {
+        Tab {
+            workdir_id: workdir_id.to_string(),
+            path: path.to_string(),
+            rel: rel.to_string(),
+            pinned: false,
+            dirty: false,
+        }
+    }
+
+    /// The path, elided in the middle to `limit` characters -- the macOS
+    /// host's `Workbench.File.title(limit:)`, and its default of 32.
+    pub fn label(&self, limit: usize) -> String {
+        if limit == 0 {
+            return String::new();
+        }
+        let chars: Vec<char> = self.path.chars().collect();
+        if chars.len() <= limit {
+            return self.path.clone();
+        }
+        let head = (limit - 1) / 2;
+        let tail = limit - head - 1;
+        let mut out: String = chars[..head].iter().collect();
+        out.push('…');
+        out.extend(&chars[chars.len() - tail..]);
+        out
+    }
+}
+
+/// The answer to "this file has unsaved changes -- save, discard or
+/// cancel?".
+///
+/// **`Cancel` is the default** (task 3492; the supervisor's ruling of
+/// 2026-11-27): a question about losing text must not lose it on Return.
+/// `Save` is not this model's -- the editor's save is 3493's -- and the
+/// caller performs it and then clears the flag; this model only knows that
+/// going on without either would throw the draft away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Draft {
+    Save,
+    Discard,
+    Cancel,
+}
+
+impl Draft {
+    /// What Return presses when the question is put.
+    pub const DEFAULT: Draft = Draft::Cancel;
+}
+
+/// The workbench's open files, in the order they are drawn.
+///
+/// **The rules are the macOS host's, one for one**
+/// (`PreviewSlot.Workbench`): pinned tabs first, Close Others and Close to
+/// the Right leave pinned tabs open, Close All closes them, every bulk close
+/// leaves an unsaved tab open, and closing the selected tab selects the tab
+/// at its old place (the right neighbour, or the last one at the end).
+///
+/// ⚠️ **Nothing here destroys a draft.** A tab's `dirty` is only cleared by
+/// `set_dirty` (the page's own answer or a save that finished) and by an
+/// explicit `Draft::Discard`; `open` and selection keep it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Tabs {
+    files: Vec<Tab>,
+    selected: Option<String>,
+}
+
+impl Tabs {
+    pub fn files(&self) -> &[Tab] {
+        &self.files
+    }
+
+    pub fn selected(&self) -> Option<&str> {
+        self.selected.as_deref()
+    }
+
+    pub fn current(&self) -> Option<&Tab> {
+        let id = self.selected.as_deref()?;
+        self.files.iter().find(|t| t.path == id)
+    }
+
+    pub fn is_selected(&self, path: &str) -> bool {
+        self.selected.as_deref() == Some(path)
+    }
+
+    pub fn tab(&self, path: &str) -> Option<&Tab> {
+        self.files.iter().find(|t| t.path == path)
+    }
+
+    /// Open a file, or select the tab it already has. **A tab already open
+    /// keeps its own two marks**: a caller that names a path (a click in the
+    /// tree) has no opinion about them, and copying the newcomer's defaults
+    /// over them would unpin a pinned tab and forget an unsaved one.
+    pub fn open(&mut self, tab: Tab) {
+        let id = tab.path.clone();
+        if let Some(i) = self.files.iter().position(|t| t.path == id) {
+            let mut merged = tab;
+            merged.pinned = self.files[i].pinned;
+            merged.dirty = self.files[i].dirty;
+            self.files[i] = merged;
+        } else if tab.pinned {
+            // A pinned tab goes to the end of the pinned run and never after
+            // an unpinned one.
+            let at = self
+                .files
+                .iter()
+                .rposition(|t| t.pinned)
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            self.files.insert(at, tab);
+        } else {
+            self.files.push(tab);
+        }
+        self.selected = Some(id);
+    }
+
+    /// Close one tab. **A tab whose page has unsaved changes is not closed
+    /// without `force`**: the caller has asked, and the answer was Discard
+    /// (or a save finished), before it says so.
+    pub fn close(&mut self, path: &str, force: bool) -> bool {
+        let Some(tab) = self.tab(path) else { return false };
+        if tab.dirty && !force {
+            return false;
+        }
+        self.remove(|t| t.path == path);
+        true
+    }
+
+    /// **Close Others**: every tab but `path`; pinned tabs stay whatever
+    /// they are, and so does every unsaved tab. Nothing is discarded here.
+    pub fn close_others(&mut self, path: &str, force: bool) {
+        if self.tab(path).is_none() {
+            return;
+        }
+        self.remove(|t| t.path != path && !t.pinned && (force || !t.dirty));
+    }
+
+    /// **Close to the Right**: the tabs after `path`, with the pinned and
+    /// the unsaved ones kept unless `force`.
+    pub fn close_to_right(&mut self, path: &str, force: bool) {
+        let Some(at) = self.files.iter().position(|t| t.path == path) else { return };
+        let right: Vec<String> = self.files[at + 1..].iter().map(|t| t.path.clone()).collect();
+        self.remove(|t| right.iter().any(|p| p == &t.path) && !t.pinned && (force || !t.dirty));
+    }
+
+    /// **Close All**: every tab, pinned ones included. **An unsaved tab is
+    /// kept open** unless `force`: this is the one close that would lose
+    /// text silently.
+    pub fn close_all(&mut self, force: bool) {
+        self.remove(|t| force || !t.dirty);
+    }
+
+    /// Pin or unpin one tab. Pinned tabs stand first; pinning puts the tab
+    /// after the ones already pinned, and unpinning puts it after the last
+    /// pinned tab, before the unpinned ones.
+    pub fn set_pinned(&mut self, path: &str, pinned: bool) {
+        let Some(i) = self.files.iter().position(|t| t.path == path) else { return };
+        self.files[i].pinned = pinned;
+        let tab = self.files.remove(i);
+        let at = if pinned {
+            self.files.iter().rposition(|t| t.pinned).map(|i| i + 1).unwrap_or(0)
+        } else {
+            self.files.iter().position(|t| !t.pinned).unwrap_or(self.files.len())
+        };
+        self.files.insert(at, tab);
+    }
+
+    /// The page's answer about unsaved changes, for one tab.
+    pub fn set_dirty(&mut self, path: &str, dirty: bool) {
+        if let Some(t) = self.files.iter_mut().find(|t| t.path == path) {
+            t.dirty = dirty;
+        }
+    }
+
+    /// Whether leaving `path` now would throw unsaved text away -- **the one
+    /// reason a switch or a close is not simply done**.
+    pub fn unsaved(&self, path: &str) -> bool {
+        self.tab(path).is_some_and(|t| t.dirty)
+    }
+
+    /// Apply the answer to a question about `path`: **true when the caller
+    /// may go on**. Cancel never may; Save does not either (the caller
+    /// performs 3493's save and then clears the flag with `set_dirty`); only
+    /// Discard clears the flag and lets the tab go.
+    pub fn answered(&mut self, path: &str, answer: Draft) -> bool {
+        match answer {
+            Draft::Cancel | Draft::Save => false,
+            Draft::Discard => {
+                self.set_dirty(path, false);
+                true
+            }
+        }
+    }
+
+    /// Whether any tab has unsaved changes -- what a bulk close leaves
+    /// behind, so the host can say so rather than let it pass in silence.
+    pub fn any_unsaved(&self) -> bool {
+        self.files.iter().any(|t| t.dirty)
+    }
+
+    /// Remove every tab `closes` names. **The selection follows the same
+    /// rule a single close had**: the selected tab survives if it was not
+    /// closed; otherwise the tab at its old place is selected, or the last
+    /// one when it was the end; nothing selected stays nothing.
+    fn remove<F: Fn(&Tab) -> bool>(&mut self, closes: F) {
+        if !self.files.iter().any(|t| closes(t)) {
+            return;
+        }
+        let selected = self.selected.clone();
+        let index = selected
+            .as_deref()
+            .and_then(|id| self.files.iter().position(|t| t.path == id));
+        self.files.retain(|t| !closes(t));
+        if self.files.is_empty() {
+            self.selected = None;
+            return;
+        }
+        if let Some(id) = &selected {
+            if self.files.iter().any(|t| &t.path == id) {
+                return;
+            }
+        }
+        let Some(index) = index else { return };
+        self.selected = Some(self.files[index.min(self.files.len() - 1)].path.clone());
+    }
+}
+
+/// Where `path` sits under `root`, as `files_list`'s `rel`, or `None` when
+/// it is not under it.
+///
+/// **By whole pieces and on `/`**, the macOS host's `rel(of:under:)`: the
+/// core joins a `rel` onto the ticket's anchor with `/`, and a name with a
+/// separator in it is not a name the core could have sent (`Listing` reads
+/// one directory).
+pub fn rel_of(root: &str, path: &str) -> Option<String> {
+    let r: Vec<&str> = parts(root).collect();
+    let p: Vec<&str> = parts(path).collect();
+    if p.len() <= r.len() || p[..r.len()] != r[..] {
+        return None;
+    }
+    Some(p[r.len()..].join("/"))
+}
+
 /// One row as the page draws it, worked out from the answer and the tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Visible {
@@ -980,5 +1250,163 @@ mod tests {
         assert_eq!(v[1].key, "/w/a.txt");
         assert_eq!(v[1].depth, 1);
         assert!(!v[1].open);
+    }
+
+    // ------------------------------------------------- 3492: the workbench tabs
+
+    fn tabs(names: &[&str]) -> Tabs {
+        let mut t = Tabs::default();
+        for n in names {
+            t.open(Tab::new("root", &format!("/root/{n}"), n));
+        }
+        t
+    }
+
+    fn rels(t: &Tabs) -> Vec<&str> {
+        t.files().iter().map(|f| f.rel.as_str()).collect()
+    }
+
+    /// **A tab already open keeps its two marks**: a click in the tree names
+    /// a path and has no opinion about pinned or dirty, and replacing them
+    /// with the newcomer's defaults would quietly unpin or forget.
+    #[test]
+    fn reopening_a_tab_keeps_its_pinned_and_unsaved_state_3492() {
+        let mut t = tabs(&["a", "b"]);
+        t.set_pinned("/root/a", true);
+        t.set_dirty("/root/b", true);
+        t.open(Tab::new("root", "/root/a", "a"));
+        t.open(Tab::new("root", "/root/b", "b"));
+        assert_eq!(rels(&t), vec!["a", "b"]);
+        assert!(t.files()[0].pinned, "a click in the tree does not unpin");
+        assert!(t.files()[1].dirty, "a click in the tree does not forget a draft");
+    }
+
+    #[test]
+    fn close_others_keeps_the_target_and_pinned_tabs_3492() {
+        let mut t = tabs(&["a", "b", "c", "d"]);
+        t.set_pinned("/root/c", true);
+        assert_eq!(rels(&t), vec!["c", "a", "b", "d"], "a pinned tab stands before the unpinned ones");
+        t.open(Tab::new("root", "/root/b", "b"));
+        t.close_others("/root/b", false);
+        assert_eq!(rels(&t), vec!["c", "b"]);
+        assert_eq!(t.selected(), Some("/root/b"));
+    }
+
+    #[test]
+    fn close_to_the_right_closes_only_what_is_after_it_3492() {
+        let mut t = tabs(&["a", "b", "c", "d"]);
+        t.open(Tab::new("root", "/root/b", "b"));
+        t.close_to_right("/root/b", false);
+        assert_eq!(rels(&t), vec!["a", "b"]);
+        assert_eq!(t.selected(), Some("/root/b"));
+
+        // A selected tab that was on the closed side moves left.
+        t.open(Tab::new("root", "/root/d", "d"));
+        t.close_to_right("/root/b", false);
+        assert_eq!(rels(&t), vec!["a", "b"]);
+        assert_eq!(t.selected(), Some("/root/b"));
+    }
+
+    #[test]
+    fn close_all_closes_pinned_and_leaves_unsaved_tabs_3492() {
+        let mut t = tabs(&["a", "b", "c"]);
+        t.set_pinned("/root/c", true);
+        t.set_dirty("/root/b", true);
+        t.open(Tab::new("root", "/root/b", "b"));
+        t.close_all(false);
+        assert_eq!(rels(&t), vec!["b"], "Close All closes pinned tabs but an unsaved tab is kept");
+        assert_eq!(t.selected(), Some("/root/b"));
+        t.close_all(true);
+        assert!(t.files().is_empty());
+        assert_eq!(t.selected(), None);
+    }
+
+    #[test]
+    fn a_dirty_tab_closes_only_when_the_person_says_so_3492() {
+        let mut t = tabs(&["a"]);
+        t.set_dirty("/root/a", true);
+        assert!(!t.close("/root/a", false), "an unsaved tab is not closed by the plain Close");
+        assert_eq!(rels(&t), vec!["a"]);
+        assert!(t.close("/root/a", true));
+        assert!(t.files().is_empty());
+    }
+
+    /// **The question's three answers, and the default**: only Discard lets
+    /// the tab go, and Cancel is what Return presses.
+    #[test]
+    fn leaving_unsaved_text_needs_an_explicit_discard_3492() {
+        let mut t = tabs(&["a"]);
+        t.set_dirty("/root/a", true);
+        assert_eq!(Draft::DEFAULT, Draft::Cancel, "Return must not discard text");
+        assert!(t.unsaved("/root/a"));
+        assert!(!t.answered("/root/a", Draft::Cancel));
+        assert!(t.unsaved("/root/a"));
+        assert!(!t.answered("/root/a", Draft::Save), "the model cannot save; the caller comes back");
+        assert!(t.unsaved("/root/a"));
+        assert!(t.answered("/root/a", Draft::Discard));
+        assert!(!t.unsaved("/root/a"));
+    }
+
+    #[test]
+    fn pinning_puts_a_tab_after_the_pinned_ones_3492() {
+        let mut t = tabs(&["a", "b", "c"]);
+        t.set_pinned("/root/c", true);
+        t.set_pinned("/root/b", true);
+        assert_eq!(rels(&t), vec!["c", "b", "a"]);
+        t.set_pinned("/root/c", false);
+        assert_eq!(rels(&t), vec!["b", "c", "a"], "unpinning puts the tab after the last pinned one");
+        // A tab opened as pinned lands at the end of the pinned run.
+        let mut p = Tab::new("root", "/root/p", "p");
+        p.pinned = true;
+        t.open(p);
+        assert_eq!(rels(&t), vec!["b", "p", "c", "a"]);
+    }
+
+    #[test]
+    fn bulk_close_keeps_the_selection_on_its_old_place_3492() {
+        let mut t = tabs(&["a", "b", "c", "d"]);
+        t.open(Tab::new("root", "/root/b", "b"));
+        t.close_to_right("/root/a", false);
+        assert_eq!(rels(&t), vec!["a"]);
+        assert_eq!(t.selected(), Some("/root/a"), "the selected tab was closed, so the tab at its old place takes over");
+    }
+
+    /// **A switch does not clear the draft**: the flag is the tab's, and
+    /// the caller decides what to do about it (`Draft`). This is the one
+    /// reading the supervisor's ruling of 2026-11-27 added: the page is
+    /// destroyed on a switch, so clearing the flag on the way out would
+    /// hide the loss instead of preventing it.
+    #[test]
+    fn switching_does_not_reset_the_draft_3492() {
+        let mut t = tabs(&["a", "b"]);
+        // The dirty tab is the one **left**, not a bystander: a tab becomes
+        // dirty only while it is the selected one (there is one live page).
+        t.open(Tab::new("root", "/root/a", "a"));
+        t.set_dirty("/root/a", true);
+        t.open(Tab::new("root", "/root/b", "b"));
+        assert_eq!(t.selected(), Some("/root/b"));
+        assert!(t.unsaved("/root/a"), "leaving a tab does not clear its dirty flag");
+        assert!(t.any_unsaved());
+    }
+
+    #[test]
+    fn a_tab_label_keeps_both_ends_with_middle_ellipsis_3492() {
+        let long = Tab::new("root", "/root/very/long/path/file.txt", "file.txt");
+        assert_eq!(long.label(17), "/root/ve…file.txt");
+        assert_eq!(Tab::new("root", "/root/a", "a").label(32), "/root/a");
+        assert_eq!(long.label(1), "…");
+        assert!(long.label(0).is_empty());
+        let unicode = Tab::new("root", "/根目录/很长的路径/文档.txt", "文档.txt");
+        assert_eq!(unicode.label(9), "/根目录….txt");
+    }
+
+    #[test]
+    fn a_rel_is_by_whole_pieces_on_a_slash_3492() {
+        assert_eq!(rel_of("/w", "/w/a"), Some("a".into()));
+        assert_eq!(rel_of("/w/", "/w/a/b"), Some("a/b".into()));
+        assert_eq!(rel_of("C:\\w", "C:\\w\\a"), Some("a".into()));
+        assert_eq!(rel_of("C:\\w", "C:\\wx\\a"), None);
+        assert_eq!(rel_of("/w", "/w"), None);
+        assert_eq!(rel_of("/w", "/other/a"), None);
     }
 }

@@ -491,6 +491,28 @@ pub const Method = enum {
     /// arrangement.
     task_progress,
 
+    /// Send a task's instruction to one of its seats, and write down that
+    /// it was sent (task 3499).
+    ///
+    /// **A separate act from assigning**, because assigning says whose the
+    /// task is and this says what to do about it. The record keeps the
+    /// text, the seat, the terminal and session that received it, whether
+    /// it landed, and when -- and a `working` report from a seat no
+    /// successful dispatch reached is refused. Success and failure are
+    /// both written; a failure that left no line would read as a send
+    /// that never happened.
+    task_dispatch,
+
+    /// One task in full (task 3499): its stored body and acceptance, who
+    /// made it, what it refers to, every dispatch, the execution timeline,
+    /// and the messages of its own channel, paged.
+    ///
+    /// Open like `task_history`: a member may read its group's panel. The
+    /// channel is read under the caller's `Chat.Scope`, so a message the
+    /// caller may not see is not in the answer -- and `channel_visible`
+    /// separates "not yours to see" from "there were none".
+    task_detail,
+
     /// A supervisor's alarm for its group (task 2148): a line typed into
     /// its terminal when the minutes are up, at most `Alarms.max_minutes`.
     /// The group's supervisor's, and kept by group, so that it rings for
@@ -910,6 +932,14 @@ pub const Request = union(Method) {
     task_create: struct {
         group: []const u8,
         title: []const u8,
+        /// The task's own words (task 3499). Required: an empty body is
+        /// refused at the wire rather than stored, because "" is what a
+        /// task from before the field existed reads as.
+        body: []const u8 = "",
+        /// What would make the work acceptable. Required, same terms.
+        acceptance: []const u8 = "",
+        /// Other tasks of the same group this one refers to.
+        related: []const u64 = &.{},
         kind: []const u8 = "",
         /// A squad template's key. With it `members` is required: the
         /// aliases to plan for, and only those (squads S4).
@@ -920,7 +950,22 @@ pub const Request = union(Method) {
         /// uses none (the default for research and the rest).
         worktree: []const u8 = "",
     },
-    task_edit: struct { task: u64, title: []const u8 = "", kind: []const u8 = "" },
+    task_edit: struct {
+        task: u64,
+        title: []const u8 = "",
+        kind: []const u8 = "",
+        /// Empty means "leave it alone", like `title`; the wire tells the
+        /// two apart with `body_given`/`acceptance_given` because a body
+        /// may legitimately be the empty string only when clearing, and a
+        /// new task may not have one. A caller changing the kind restates
+        /// neither.
+        body: []const u8 = "",
+        body_given: bool = false,
+        acceptance: []const u8 = "",
+        acceptance_given: bool = false,
+        related: []const u64 = &.{},
+        related_given: bool = false,
+    },
     /// `fresh`: clear the worker's context first (#64). Default off: a
     /// worker reviewing the same change twice needs what it said the
     /// first time.
@@ -934,12 +979,42 @@ pub const Request = union(Method) {
     },
     task_close: struct {
         task: u64,
+        /// The supervisor's conclusion for this close (task 3499).
+        conclusion: []const u8 = "",
         /// `close_idle` (the default) closes the idle terminals the
         /// supervisor opened for the squad; `keep` closes none.
         release: []const u8 = "",
     },
-    task_cancel: struct { task: u64 },
-    task_progress: struct { task: u64, progress: []const u8 },
+    task_cancel: struct {
+        task: u64,
+        /// Why, in the supervisor's words (task 3499).
+        reason: []const u8 = "",
+    },
+    task_progress: struct {
+        task: u64,
+        progress: []const u8,
+        /// Required for `blocked`, optional otherwise (task 3499).
+        reason: []const u8 = "",
+    },
+    /// Send the task's instruction to a seat (task 3499). The target is a
+    /// seat, never a terminal the caller names.
+    task_dispatch: struct {
+        task: u64,
+        text: []const u8,
+        /// Required for a task with a squad; omitted for a task of one,
+        /// whose owner is its only seat.
+        seat: []const u8 = "",
+    },
+    /// One task in full (task 3499). The channel pages by the log `seq` the
+    /// messages carry; 0 is the newest. The history pages by `TaskLog`'s
+    /// own sequence, like `task_history`.
+    task_detail: struct {
+        task: u64,
+        channel_before: u64 = 0,
+        channel_limit: u64 = 0,
+        history_before_seq: u64 = 0,
+        history_limit: u64 = 0,
+    },
     alarm_set: struct { group: []const u8, minutes: u32, note: []const u8 = "" },
     alarm_list: struct { group: []const u8 },
     alarm_cancel: struct { group: []const u8, id: u64 },
@@ -1096,6 +1171,12 @@ pub fn capHistory(lines: []const ChatLine) struct {
 /// events is already a night's work in most groups.
 const default_task_history_limit: usize = 100;
 const max_task_history_limit: usize = 200;
+
+/// A task's own channel, paged (task 3499). Fifty is a screen, and the
+/// chat's own history ceiling is the same shape: a caller that wants more
+/// says so and is told there is more.
+const default_task_detail_limit: usize = 50;
+const max_task_detail_limit: usize = 200;
 
 /// And for the panel itself.
 ///
@@ -1434,6 +1515,10 @@ pub fn callableByPlugin(method: Method) bool {
         .task_edit,
         .task_cancel,
         .task_progress,
+        // A plugin holds no seat, so it has no dispatch to make and no
+        // channel of its own to read (task 3499).
+        .task_dispatch,
+        .task_detail,
         .alarm_set,
         .alarm_list,
         .alarm_cancel,
@@ -1798,6 +1883,10 @@ pub fn requiresSupervisor(method: Method) bool {
         .task_close,
         .task_edit,
         .task_cancel,
+        // Handing out the work itself, and it types into another terminal
+        // to do it: the same shape as `task_cancel`, and the same answer
+        // (task 3499).
+        .task_dispatch,
         // A supervisor's own wake (task 2148): no worker has a group to
         // set one for, and one set for somebody else's group would type
         // into that group's supervisor.
@@ -1819,8 +1908,11 @@ pub fn requiresSupervisor(method: Method) bool {
         // read what was said in its group, and the panel's events are that
         // same night written in another column. How much of it a member
         // added with `history: none` is shown is the host's to decide, the
-        // way `group_history` leaves the floor to the host.
+        // way `group_history` leaves the floor to the host. `task_detail`
+        // is the same reading with the task's own words and channel, and
+        // the channel is scoped by the host (task 3499).
         .task_history,
+        .task_detail,
         => false,
     };
 }
@@ -1922,11 +2014,15 @@ pub fn targetsTerminal(method: Method) bool {
         .task_edit,
         .task_cancel,
         .task_progress,
+        // Dispatch reaches the seat through the task, like `task_cancel`;
+        // the caller does not name a terminal, so there is no id to check.
+        .task_dispatch,
         .alarm_set,
         .alarm_list,
         .alarm_cancel,
         .task_list,
         .task_history,
+        .task_detail,
         => false,
 
         // Both name another terminal, so both go through the self-target
@@ -2060,6 +2156,8 @@ pub fn target(req: Request) ?Bus.Id {
         .task_edit,
         .task_cancel,
         .task_progress,
+        .task_dispatch,
+        .task_detail,
         .alarm_set,
         .alarm_list,
         .alarm_cancel,
@@ -2184,6 +2282,8 @@ pub fn selfPermitted(req: Request) bool {
         .task_edit,
         .task_cancel,
         .task_progress,
+        .task_dispatch,
+        .task_detail,
         .alarm_set,
         .alarm_list,
         .alarm_cancel,
@@ -2381,7 +2481,7 @@ pub fn promptReach(method: Method) enum {
         // Types into a terminal, but never one the caller chose: the
         // target is the task's owner, and what is typed is Polter's own
         // sentence rather than the caller's.
-        .task_assign, .task_cancel => .published,
+        .task_assign, .task_cancel, .task_dispatch => .published,
 
         // Rearranges windows; it cannot put a keystroke into one.
         .terminal_layout,
@@ -2474,6 +2574,7 @@ pub fn promptReach(method: Method) enum {
         .alarm_cancel,
         .task_list,
         .task_history,
+        .task_detail,
         .plugin_list,
         .plugin_configure,
         .plugin_test,
@@ -2994,6 +3095,36 @@ const testing = std.testing;
 const boss: Bus.Id = 0x1111;
 const worker: Bus.Id = 0x2222;
 const other: Bus.Id = 0x3333;
+
+/// Fixtures for the rpc tests, which are about permissions and replies
+/// rather than about the v2 rules. The v2 rules have their own tests in
+/// `Tasks`, called directly.
+const panel_filler = "A body written for a test, long enough to clear the sixty character floor with room to spare.";
+
+fn mkPanel(panel: *Tasks, group: []const u8, title: []const u8, kind: Tasks.Kind) Tasks.Error!Tasks.TaskId {
+    return panel.create(group, title, panel_filler, "the tests pass", kind, 0, &.{});
+}
+
+fn closeP(panel: *Tasks, id: Tasks.TaskId) Tasks.Error!void {
+    return panel.close(id, "checked in the test");
+}
+
+fn cancelP(panel: *Tasks, id: Tasks.TaskId) Tasks.Error!void {
+    return panel.cancel(id, "called off in the test");
+}
+
+fn progressP(panel: *Tasks, id: Tasks.TaskId, by: Bus.Id, p: Tasks.Progress) Tasks.Error!void {
+    if (p == .working) {
+        if (panel.get(id)) |t| {
+            var alias: []const u8 = "";
+            for (t.members) |m| if (m.slot == .filled and m.id == by) {
+                alias = m.alias;
+            };
+            panel.markDispatched(id, alias, by, "", 0) catch {};
+        }
+    }
+    return panel.setProgress(id, by, p, if (p == .blocked) "stuck in the test" else "", "");
+}
 
 fn testBus(alloc: std.mem.Allocator) !Bus {
     var b: Bus = .init(alloc, .{});
@@ -6867,6 +6998,20 @@ pub const HighlightAnswer = union(enum) {
 /// a stranger typed, and `Tasks.Page` speaks the panel's own enums. Turning
 /// one into the other is where a bad state name becomes a refusal instead
 /// of a silent "no filter at all".
+/// What a `task_dispatch` attempt did (task 3499). **Both halves are
+/// answers**: a refusal is not an error, because the record kept it and
+/// the caller needs to know which seat was not reached and why.
+pub const DispatchDone = struct {
+    seat: []const u8,
+
+    /// True only when the text was actually typed into a terminal with an
+    /// agent in it.
+    sent: bool,
+
+    /// Why not, when `sent` is false. Owned by the host's allocator.
+    why: []const u8 = "",
+};
+
 pub const TaskQuery = struct {
     limit: usize = 0,
     before: u64 = 0,
@@ -8193,7 +8338,11 @@ pub const Host = struct {
             ctx: *anyopaque,
             group: []const u8,
             title: []const u8,
+            body: []const u8,
+            acceptance: []const u8,
             kind: Tasks.Kind,
+            creator: Bus.Id,
+            related: []const u64,
         ) anyerror!u64,
 
         /// Put a task on a group's panel with a squad: the template's key
@@ -8202,7 +8351,11 @@ pub const Host = struct {
             ctx: *anyopaque,
             group: []const u8,
             title: []const u8,
+            body: []const u8,
+            acceptance: []const u8,
             kind: Tasks.Kind,
+            creator: Bus.Id,
+            related: []const u64,
             squad_key: []const u8,
             seats: []const PlannedSeat,
         ) anyerror!u64,
@@ -8333,12 +8486,16 @@ pub const Host = struct {
         /// usually just typed to.
         userPresent: *const fn (ctx: *anyopaque, id: Bus.Id, whole_tab: bool, except: Bus.Id) ?Present,
 
-        /// Change a task's title, its kind, or both. `null` leaves one alone.
+        /// Change a task's title, its kind, its body, its acceptance or its
+        /// references. `null` leaves one alone (task 3499).
         taskEdit: *const fn (
             ctx: *anyopaque,
             task: u64,
             title: ?[]const u8,
             kind: ?Tasks.Kind,
+            body: ?[]const u8,
+            acceptance: ?[]const u8,
+            related: ?[]const u64,
         ) anyerror!void,
 
         /// Hand a task to a terminal, or take it back with `0`.
@@ -8348,7 +8505,8 @@ pub const Host = struct {
             id: Bus.Id,
         ) anyerror!void,
 
-        taskClose: *const fn (ctx: *anyopaque, task: u64) anyerror!void,
+        /// The supervisor's conclusion for a close (task 3499).
+        taskClose: *const fn (ctx: *anyopaque, task: u64, conclusion: []const u8) anyerror!void,
 
         /// Who has a task, what it is called, and whether it is open.
         ///
@@ -8359,16 +8517,47 @@ pub const Host = struct {
         taskOwner: *const fn (ctx: *anyopaque, task: u64) anyerror!TaskOwner,
 
         /// Mark a task cancelled. **The worker has already been told**;
-        /// `dispatch` does the telling and only gets here if it worked.
-        taskCancel: *const fn (ctx: *anyopaque, task: u64) anyerror!void,
+        /// `dispatch` does the telling and only gets here if it worked. The
+        /// reason is required (task 3499) and is the record's.
+        taskCancel: *const fn (ctx: *anyopaque, task: u64, reason: []const u8) anyerror!void,
 
         /// A worker moving its own task along. Refused for anyone else's.
+        /// `reason` is required for `blocked` (task 3499).
         taskProgress: *const fn (
             ctx: *anyopaque,
             task: u64,
             by: Bus.Id,
             progress: []const u8,
+            reason: []const u8,
         ) anyerror!void,
+
+        /// Send a task's instruction to a seat and record the attempt
+        /// (task 3499). The host resolves the seat to a live terminal,
+        /// types, writes the `dispatched` line and returns what happened.
+        /// **A failure is a return value, not an error**: the record keeps
+        /// it, and the reply says it did not land.
+        taskDispatch: *const fn (
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            task: u64,
+            seat: []const u8,
+            text: []const u8,
+            by: Bus.Id,
+        ) anyerror!DispatchDone,
+
+        /// One task in full, as the frozen TaskPage detail document
+        /// (task 3499). The host owns the scope: the channel is the
+        /// caller's to see or not.
+        taskDetail: *const fn (
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            task: u64,
+            id: Bus.Id,
+            channel_before: u64,
+            channel_limit: usize,
+            history_before_seq: u64,
+            history_limit: usize,
+        ) anyerror![]const u8,
 
         /// Set, list or cancel an alarm for a group `by` supervises
         /// (task 2148); the answer is said to `by` as it is.
@@ -8930,20 +9119,28 @@ pub const Host = struct {
         self: Host,
         group: []const u8,
         title: []const u8,
+        body: []const u8,
+        acceptance: []const u8,
         kind: Tasks.Kind,
+        creator: Bus.Id,
+        related: []const u64,
     ) anyerror!u64 {
-        return self.vtable.taskCreate(self.ctx, group, title, kind);
+        return self.vtable.taskCreate(self.ctx, group, title, body, acceptance, kind, creator, related);
     }
 
     fn taskCreateSquad(
         self: Host,
         group: []const u8,
         title: []const u8,
+        body: []const u8,
+        acceptance: []const u8,
         kind: Tasks.Kind,
+        creator: Bus.Id,
+        related: []const u64,
         squad_key: []const u8,
         seats: []const PlannedSeat,
     ) anyerror!u64 {
-        return self.vtable.taskCreateSquad(self.ctx, group, title, kind, squad_key, seats);
+        return self.vtable.taskCreateSquad(self.ctx, group, title, body, acceptance, kind, creator, related, squad_key, seats);
     }
 
     fn taskJoin(self: Host, task: u64, alias: []const u8, id: Bus.Id, lead: bool) anyerror!void {
@@ -9037,24 +9234,27 @@ pub const Host = struct {
         task: u64,
         title: ?[]const u8,
         kind: ?Tasks.Kind,
+        body: ?[]const u8,
+        acceptance: ?[]const u8,
+        related: ?[]const u64,
     ) anyerror!void {
-        return self.vtable.taskEdit(self.ctx, task, title, kind);
+        return self.vtable.taskEdit(self.ctx, task, title, kind, body, acceptance, related);
     }
 
     fn taskAssign(self: Host, task: u64, id: Bus.Id) anyerror!void {
         return self.vtable.taskAssign(self.ctx, task, id);
     }
 
-    fn taskClose(self: Host, task: u64) anyerror!void {
-        return self.vtable.taskClose(self.ctx, task);
+    fn taskClose(self: Host, task: u64, conclusion: []const u8) anyerror!void {
+        return self.vtable.taskClose(self.ctx, task, conclusion);
     }
 
     fn taskOwner(self: Host, task: u64) anyerror!TaskOwner {
         return self.vtable.taskOwner(self.ctx, task);
     }
 
-    fn taskCancel(self: Host, task: u64) anyerror!void {
-        return self.vtable.taskCancel(self.ctx, task);
+    fn taskCancel(self: Host, task: u64, reason: []const u8) anyerror!void {
+        return self.vtable.taskCancel(self.ctx, task, reason);
     }
 
     fn taskProgress(
@@ -9062,8 +9262,33 @@ pub const Host = struct {
         task: u64,
         by: Bus.Id,
         progress: []const u8,
+        reason: []const u8,
     ) anyerror!void {
-        return self.vtable.taskProgress(self.ctx, task, by, progress);
+        return self.vtable.taskProgress(self.ctx, task, by, progress, reason);
+    }
+
+    fn taskDispatch(
+        self: Host,
+        alloc: std.mem.Allocator,
+        task: u64,
+        seat: []const u8,
+        text: []const u8,
+        by: Bus.Id,
+    ) anyerror!DispatchDone {
+        return self.vtable.taskDispatch(self.ctx, alloc, task, seat, text, by);
+    }
+
+    fn taskDetail(
+        self: Host,
+        alloc: std.mem.Allocator,
+        task: u64,
+        id: Bus.Id,
+        channel_before: u64,
+        channel_limit: usize,
+        history_before_seq: u64,
+        history_limit: usize,
+    ) anyerror![]const u8 {
+        return self.vtable.taskDetail(self.ctx, alloc, task, id, channel_before, channel_limit, history_before_seq, history_limit);
     }
 
     fn alarm(self: Host, alloc: std.mem.Allocator, by: Bus.Id, op: AlarmOp) anyerror![]const u8 {
@@ -9119,9 +9344,21 @@ fn closeTask(
     // the worktree down, and none of that is a stranger's to do.
     if (!host.ownsGroup(before.group, caller)) return failure(error.NotYours);
 
+    // **The conclusion is required, and asked before anything is given up**
+    // (task 3499): closing takes the seats and the tree with it, so a close
+    // that would be refused for having no conclusion must not have removed
+    // anything first. An old task is closed on today's check like any
+    // other; nothing here writes a `created` or a `dispatched` line for it.
+    if (std.mem.trim(u8, p.conclusion, " \t\r\n").len == 0) return hostFailure(
+        "EmptyConclusion",
+        "conclusion is required: what you checked, and what you found. It is the one thing " ++
+            "the record cannot derive -- and a close on an older task is closed on this check, " ++
+            "not on a history it never had.",
+    );
+
     const seats = try alloc.dupe(Tasks.Member, before.members);
 
-    host.taskClose(p.task) catch |err| return taskFailure(err);
+    host.taskClose(p.task, p.conclusion) catch |err| return taskFailure(err);
 
     // **In this order, and the order is the point** (plan 7.2): every
     // seat is given up first, then the idle terminals are closed, and
@@ -9326,6 +9563,7 @@ fn cancelSquad(
     host: Host,
     task: u64,
     what: TaskOwner,
+    reason: []const u8,
 ) WriteOom!wire.Response {
     var blocked: std.Io.Writer.Allocating = .init(alloc);
     var n_blocked: usize = 0;
@@ -9365,7 +9603,7 @@ fn cancelSquad(
     }
     // The seats as they were, copied: giving them up changes the panel's.
     const seats = try alloc.dupe(Tasks.Member, what.members);
-    host.taskCancel(task) catch |err| return taskFailure(err);
+    host.taskCancel(task, reason) catch |err| return taskFailure(err);
     // Every place given up (plan 7.1), so none stays `filled` on a task that
     // is over: its stretch is closed and the record says `left`. A terminal
     // reused for the next task is then not counted on two at once.
@@ -9481,7 +9719,10 @@ fn createSquadTask(
     caller: Bus.Id,
     group: []const u8,
     title: []const u8,
+    body: []const u8,
+    acceptance: []const u8,
     kind: Tasks.Kind,
+    related: []const u64,
     squad_key: []const u8,
     members: []const []const u8,
     wish: TreeWish,
@@ -9518,7 +9759,7 @@ fn createSquadTask(
         try seats.append(alloc, .{ .alias = m.alias, .role = m.role });
     }
 
-    const id = host.taskCreateSquad(group, title, kind, squad_key, seats.items) catch |err| return taskFailure(err);
+    const id = host.taskCreateSquad(group, title, body, acceptance, kind, caller, related, squad_key, seats.items) catch |err| return taskFailure(err);
     host.taskSetWorktree(id, wish.state) catch |err| return taskFailure(err);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -9982,6 +10223,8 @@ pub fn isAgentCall(method: Method) bool {
         .task_close,
         .task_cancel,
         .task_progress,
+        .task_dispatch,
+        .task_detail,
         .alarm_set,
         .alarm_list,
         .alarm_cancel,
@@ -10145,12 +10388,13 @@ fn previewAnswer(
         // exist.
         .match => |m| {
             const preview = m.preview.?;
-            w.print("{{\"status\":\"matched\",\"key\":{f},\"reads\":\"{s}\",\"render\":\"{s}\",\"page\":{f},\"plugin_dir\":{f}}}", .{
+            w.print("{{\"status\":\"matched\",\"key\":{f},\"reads\":\"{s}\",\"render\":\"{s}\",\"page\":{f},\"plugin_dir\":{f},\"edits\":{}}}", .{
                 std.json.fmt(m.key, .{}),
                 @tagName(preview.reads),
                 @tagName(preview.render),
                 std.json.fmt(preview.page, .{}),
                 std.json.fmt(Plugin.dirOf(candidates, m), .{}),
+                preview.edits,
             }) catch return error.OutOfMemory;
         },
         .none => w.writeAll("{\"status\":\"none\",\"key\":null}") catch return error.OutOfMemory,
@@ -10174,6 +10418,15 @@ pub fn openPreview(alloc: std.mem.Allocator, tickets: *files.Tickets, wd: files.
     } else null;
     errdefer if (minted) |token| {
         _ = tickets.close(alloc, &token) catch {};
+    };
+    // **The capability is bound here, from the manifest that won, and
+    // nowhere else** (task 3493). A ticket `open` made on its own is
+    // read-only; a matched plugin that did not declare `edits` is read-only;
+    // only a matched editor is bound, and the key is kept so a host can
+    // compare it with the page it loaded.
+    if (minted) |token| switch (choice) {
+        .match => |m| try tickets.bindEdit(&token, m.key, m.preview.?.edits),
+        else => {},
     };
     const result = try previewAnswer(alloc, opened, choice, candidates);
     return switch (result) {
@@ -12289,17 +12542,36 @@ fn dispatchOne(
                     "research and other are `none`.",
             );
 
+            // **The body is what the task is** (task 3499), and the
+            // acceptance is how the supervisor will know. Both are refused
+            // here when absent, with their own code, so an old client's
+            // bare `group,title,kind` call is told what is missing rather
+            // than being filed as a task whose body is "" -- which is what
+            // a task from *before* the fields reads as.
+            if (std.mem.trim(u8, p.body, " \t\r\n").len == 0) return hostFailure(
+                "BodyRequired",
+                "body is required: the task's own words, at least 60 Unicode characters. " ++
+                    "Write the background, the goal, the scope, what to deliver and the limits -- " ++
+                    "not padding to reach the count. The title stays the one-line name; body is what " ++
+                    "task_detail and the panel's detail show.",
+            );
+            if (std.mem.trim(u8, p.acceptance, " \t\r\n").len == 0) return hostFailure(
+                "AcceptanceRequired",
+                "acceptance is required: how a supervisor will know the work is done. " ++
+                    "It is what task_close's conclusion is measured against.",
+            );
+
             if (p.squad.len == 0) {
                 if (p.members.len > 0) return hostFailure(
                     "BadParams",
                     "`members` names seats of a squad; give the squad's key in `squad`, " ++
                         "or leave `members` out for a task of one.",
                 );
-                const id = host.taskCreate(p.group, p.title, kind) catch |err| return taskFailure(err);
+                const id = host.taskCreate(p.group, p.title, p.body, p.acceptance, kind, caller, p.related) catch |err| return taskFailure(err);
                 host.taskSetWorktree(id, wish.state) catch |err| return taskFailure(err);
                 return treeCreated(alloc, id, p.group, wish) catch return error.OutOfMemory;
             }
-            return createSquadTask(alloc, host, caller, p.group, p.title, kind, p.squad, p.members, wish) catch return error.OutOfMemory;
+            return createSquadTask(alloc, host, caller, p.group, p.title, p.body, p.acceptance, kind, p.related, p.squad, p.members, wish) catch return error.OutOfMemory;
         },
 
         .task_edit => |p| {
@@ -12311,17 +12583,22 @@ fn dispatchOne(
                 );
             } else null;
 
-            if (title == null and kind == null) return hostFailure(
-                "BadParams",
-                "nothing to change: give a title, a kind, or both.",
-            );
+            const body: ?[]const u8 = if (p.body_given) p.body else null;
+            const acceptance: ?[]const u8 = if (p.acceptance_given) p.acceptance else null;
+            const related: ?[]const u64 = if (p.related_given) p.related else null;
+
+            if (title == null and kind == null and body == null and acceptance == null and related == null)
+                return hostFailure(
+                    "BadParams",
+                    "nothing to change: give a title, a kind, a body, an acceptance, related tasks, or some of them.",
+                );
 
             // The same rule as the rest of the panel (task 2419): a task on
             // another group's panel is not this supervisor's to change.
             const what = host.taskOwner(p.task) catch |err| return taskFailure(err);
             if (!host.ownsGroup(what.group, caller)) return failure(error.NotYours);
 
-            host.taskEdit(p.task, title, kind) catch |err| return taskFailure(err);
+            host.taskEdit(p.task, title, kind, body, acceptance, related) catch |err| return taskFailure(err);
             return .ok;
         },
 
@@ -12401,6 +12678,17 @@ fn dispatchOne(
             // The second time round of a cancel that parked for its tree.
             if (host.parkedText(alloc)) |text| return .{ .text = text };
 
+            // **The reason is required, and asked before anybody is typed
+            // to** (task 3499): a cancellation that would be refused for
+            // having no reason must not have stopped anyone first. The
+            // sentence the worker gets stays the tool's own; the reason is
+            // the record's, and goes on the `cancelled` line.
+            if (std.mem.trim(u8, p.reason, " \t\r\n").len == 0) return hostFailure(
+                "EmptyCancelReason",
+                "reason is required: why this is being called off. The worker is still told the task " ++
+                    "is cancelled; the reason is what the record and task_detail keep.",
+            );
+
             // **Say it, then remove it, and this order is the whole of
             // the tool.** A worker whose task simply stopped being on the
             // panel has no reason to look at the panel again: it carries
@@ -12420,7 +12708,7 @@ fn dispatchOne(
             // with Polter's own sentence.
             if (!host.ownsGroup(what.group, caller)) return failure(error.NotYours);
 
-            if (what.members.len > 0) return cancelSquad(alloc, host, p.task, what) catch return error.OutOfMemory;
+            if (what.members.len > 0) return cancelSquad(alloc, host, p.task, what, p.reason) catch return error.OutOfMemory;
 
             var told: []const u8 = " Nobody was on it, so there was nobody to tell.";
             if (what.owner != 0 and !host.agentPresent(what.owner)) {
@@ -12436,7 +12724,7 @@ fn dispatchOne(
                 // terminal that has an agent but would not take the text
                 // right now (somebody is typing in it) still blocks the
                 // cancellation, because there the premise holds.
-                host.taskCancel(p.task) catch |err| return taskFailure(err);
+                host.taskCancel(p.task, p.reason) catch |err| return taskFailure(err);
                 const tail = " There is no agent in that terminal, so nobody was told -- and nobody is working on it.";
                 return withTree(alloc, host, p.task, .cancelled, &.{}, &.{}, tail, try std.fmt.allocPrint(alloc, "Task {d} cancelled.{s}", .{ p.task, tail })) catch return error.OutOfMemory;
             }
@@ -12458,7 +12746,7 @@ fn dispatchOne(
             }
 
             // Only now.
-            host.taskCancel(p.task) catch |err| return taskFailure(err);
+            host.taskCancel(p.task, p.reason) catch |err| return taskFailure(err);
 
             // A sentence, not `ok`: the supervisor has to know whether
             // anybody was actually told. And what became of the tree.
@@ -12466,9 +12754,61 @@ fn dispatchOne(
         },
 
         .task_progress => |p| {
-            host.taskProgress(p.task, caller, p.progress) catch |err|
+            // A blocked report with no reason is a worker that has stopped
+            // and said nothing about why (task 3499); the one thing a
+            // supervisor reads `blocked` for would be missing.
+            if (std.mem.eql(u8, p.progress, @tagName(Tasks.Progress.blocked)) and
+                std.mem.trim(u8, p.reason, " \t\r\n").len == 0)
+                return hostFailure(
+                    "EmptyBlockedReason",
+                    "reason is required for blocked: what it is waiting on, or what went wrong. " ++
+                        "That is the whole of what a supervisor acts on.",
+                );
+            host.taskProgress(p.task, caller, p.progress, p.reason) catch |err|
                 return taskFailure(err);
             return .ok;
+        },
+
+        .task_dispatch => |p| {
+            const what = host.taskOwner(p.task) catch |err| return taskFailure(err);
+            if (!host.ownsGroup(what.group, caller)) return failure(error.NotYours);
+            if (!what.open) return taskFailure(error.NotOpen);
+            if (std.mem.trim(u8, p.text, " \t\r\n").len == 0) return hostFailure(
+                "BadParams",
+                "text is required: the instruction to send. It is what the record keeps.",
+            );
+            // A seat is named for a squad; a task of one has only its
+            // owner, and naming a seat there would be a name nobody has.
+            if (what.members.len > 0 and p.seat.len == 0) return hostFailure(
+                "NoSuchSeat",
+                "seat is required for a task with a squad: which seat is this instruction for? " ++
+                    "task_list shows each seat's alias.",
+            );
+            if (what.members.len == 0 and p.seat.len > 0) return hostFailure(
+                "NoSuchSeat",
+                "this task has no squad, so it has no seat to name. Leave seat out.",
+            );
+
+            const done = host.taskDispatch(alloc, p.task, p.seat, p.text, caller) catch |err|
+                return taskFailure(err);
+            return .{ .text = if (done.sent)
+                try std.fmt.allocPrint(alloc, "Sent to {s}. task_detail shows the dispatch and when.", .{if (done.seat.len > 0) done.seat else "its owner"})
+            else
+                try std.fmt.allocPrint(alloc, "NOT sent to {s}: {s}. The attempt is in the record; fix it and dispatch again.", .{ if (done.seat.len > 0) done.seat else "its owner", done.why }) };
+        },
+
+        .task_detail => |p| {
+            const limit: usize = if (p.channel_limit == 0)
+                default_task_detail_limit
+            else
+                @intCast(@min(p.channel_limit, @as(u64, max_task_detail_limit)));
+            const hist: usize = if (p.history_limit == 0)
+                default_task_history_limit
+            else
+                @intCast(@min(p.history_limit, @as(u64, max_task_history_limit)));
+            const json = host.taskDetail(alloc, p.task, caller, p.channel_before, limit, p.history_before_seq, hist) catch |err|
+                return taskFailure(err);
+            return .{ .json = json };
         },
 
         .alarm_set => |p| return alarmAnswer(host.alarm(alloc, caller, .{ .set = .{ .group = p.group, .minutes = p.minutes, .note = p.note } })),
@@ -13991,6 +14331,8 @@ fn alarmAnswer(answer: anyerror![]const u8) wire.Response {
 fn taskFailure(err: anyerror) wire.Response {
     return switch (err) {
         error.LogsClosed => chatFailure(err),
+        // `task_detail` asks membership the way `chatHistory` does.
+        error.NotAMember => chatFailure(err),
         error.BadKind => hostFailure(
             "BadParams",
             "that is not a kind anybody may ask for. The four are: feature, bug, " ++
@@ -14011,6 +14353,51 @@ fn taskFailure(err: anyerror) wire.Response {
         error.BadTitle => hostFailure(
             "BadTitle",
             "a task needs a one-line title.",
+        ),
+        // Task records v2 (task 3499). Each asks the caller for something
+        // different, so each gets its own code rather than one "bad body".
+        error.BodyTooShort => hostFailure(
+            "BodyTooShort",
+            "the body is shorter than 60 Unicode characters. Write the background, the goal, " ++
+                "the scope, what to deliver and the limits -- not padding to reach the count.",
+        ),
+        error.BodyEqualsTitle => hostFailure(
+            "BodyEqualsTitle",
+            "the body is the title said again. The title is the one-line name; the body is " ++
+                "what the work is, and the detail would draw it twice.",
+        ),
+        error.BadBody => hostFailure(
+            "BadBody",
+            "the body is not valid UTF-8, or is longer than 8 KiB. A body cut through a " ++
+                "character is written back as an array of numbers.",
+        ),
+        error.EmptyAcceptance => hostFailure(
+            "AcceptanceRequired",
+            "acceptance is required: how a supervisor will know the work is done.",
+        ),
+        error.AcceptanceTooLong => hostFailure(
+            "AcceptanceTooLong",
+            "the acceptance is over 4 KiB. It is a criterion or two, not the whole brief.",
+        ),
+        error.BadRelated => hostFailure(
+            "BadRelated",
+            "related must be task numbers of this group that exist, at most 16, " ++
+                "without repeats and without this task.",
+        ),
+        error.EmptyConclusion => hostFailure(
+            "EmptyConclusion",
+            "conclusion is required: what you checked, and what you found.",
+        ),
+        error.EmptyReason => hostFailure(
+            "EmptyCancelReason",
+            "reason is required: why this is being called off.",
+        ),
+        error.NotDispatched => hostFailure(
+            "NotDispatched",
+            "working refused: this task has a body, and no successful dispatch has reached " ++
+                "your seat in this terminal and session. Ask the supervisor to task_dispatch the " ++
+                "instruction, or dispatch it yourself if you are the supervisor. A replacement " ++
+                "terminal or a new session does not inherit an earlier send.",
         ),
         error.BadProgress => hostFailure(
             "BadProgress",
@@ -14732,6 +15119,10 @@ const FakeHost = struct {
     sent: ?struct { id: Bus.Id, text: []const u8, submit: bool } = null,
     /// How many `sendText` calls were carried out.
     sent_n: usize = 0,
+    /// Whether `taskDispatch` should answer "not sent" (task 3499).
+    dispatch_fails: bool = false,
+    /// How many dispatches landed, for a test to count.
+    dispatched: usize = 0,
     /// What `readTerminal` answers.
     screen: []const u8 = "screen contents",
     /// What `promptScreens` answers.
@@ -15319,6 +15710,8 @@ const FakeHost = struct {
             .taskOwner = taskOwner,
             .taskCancel = taskCancel,
             .taskProgress = taskProgress,
+            .taskDispatch = taskDispatch,
+            .taskDetail = taskDetail,
             .alarm = alarm,
             .taskList = taskList,
             .taskHistory = taskHistory,
@@ -15377,24 +15770,32 @@ const FakeHost = struct {
         ctx: *anyopaque,
         group: []const u8,
         title: []const u8,
+        body: []const u8,
+        acceptance: []const u8,
         kind: Tasks.Kind,
+        creator: Bus.Id,
+        related: []const u64,
     ) anyerror!u64 {
         const self: *FakeHost = @ptrCast(@alignCast(ctx));
         const panel = self.panel orelse return error.NotImplemented;
-        return panel.create(group, title, kind);
+        return panel.create(group, title, body, acceptance, kind, creator, related);
     }
 
     fn taskCreateSquad(
         ctx: *anyopaque,
         group: []const u8,
         title: []const u8,
+        body: []const u8,
+        acceptance: []const u8,
         kind: Tasks.Kind,
+        creator: Bus.Id,
+        related: []const u64,
         squad_key: []const u8,
         seats: []const PlannedSeat,
     ) anyerror!u64 {
         const self: *FakeHost = @ptrCast(@alignCast(ctx));
         const panel = self.panel orelse return error.NotImplemented;
-        const id = try panel.create(group, title, kind);
+        const id = try panel.create(group, title, body, acceptance, kind, creator, related);
         try panel.setSquad(id, squad_key);
         for (seats) |seat| try panel.addSlot(id, seat.alias, seat.role);
         self.seats_planned = seats.len;
@@ -15541,11 +15942,17 @@ const FakeHost = struct {
         task: u64,
         title: ?[]const u8,
         kind: ?Tasks.Kind,
+        body: ?[]const u8,
+        acceptance: ?[]const u8,
+        related: ?[]const u64,
     ) anyerror!void {
         const self: *FakeHost = @ptrCast(@alignCast(ctx));
         const panel = self.panel orelse return error.NotImplemented;
         if (title) |t| try panel.setTitle(task, t);
         if (kind) |k| try panel.setKind(task, k);
+        if (body) |b| try panel.setBody(task, b);
+        if (acceptance) |a| try panel.setAcceptance(task, a);
+        if (related) |r| try panel.setRelated(task, r);
     }
 
     fn taskAssign(ctx: *anyopaque, task: u64, id: Bus.Id) anyerror!void {
@@ -15554,10 +15961,10 @@ const FakeHost = struct {
         return panel.assign(task, id);
     }
 
-    fn taskClose(ctx: *anyopaque, task: u64) anyerror!void {
+    fn taskClose(ctx: *anyopaque, task: u64, conclusion: []const u8) anyerror!void {
         const self: *FakeHost = @ptrCast(@alignCast(ctx));
         const panel = self.panel orelse return error.NotImplemented;
-        return panel.close(task);
+        return panel.close(task, conclusion);
     }
 
     fn taskOwner(ctx: *anyopaque, task: u64) anyerror!TaskOwner {
@@ -15567,10 +15974,10 @@ const FakeHost = struct {
         return ownerOf(t);
     }
 
-    fn taskCancel(ctx: *anyopaque, task: u64) anyerror!void {
+    fn taskCancel(ctx: *anyopaque, task: u64, reason: []const u8) anyerror!void {
         const self: *FakeHost = @ptrCast(@alignCast(ctx));
         const panel = self.panel orelse return error.NotImplemented;
-        return panel.cancel(task);
+        return panel.cancel(task, reason);
     }
 
     fn alarm(ctx: *anyopaque, alloc: std.mem.Allocator, by: Bus.Id, op: AlarmOp) anyerror![]const u8 {
@@ -15588,12 +15995,75 @@ const FakeHost = struct {
         task: u64,
         by: Bus.Id,
         progress: []const u8,
+        reason: []const u8,
     ) anyerror!void {
         const self: *FakeHost = @ptrCast(@alignCast(ctx));
         const panel = self.panel orelse return error.NotImplemented;
         const value = std.meta.stringToEnum(Tasks.Progress, progress) orelse
             return error.BadProgress;
-        return panel.setProgress(task, by, value);
+        // The fake is a host, so it runs the guard the app runs: a
+        // `working` here needs a dispatch mark, and it makes one so the
+        // tests about permissions are not tests about dispatch.
+        if (value == .working) {
+            var alias: []const u8 = "";
+            if (panel.get(task)) |t| for (t.members) |m| if (m.slot == .filled and m.id == by) {
+                alias = m.alias;
+            };
+            panel.markDispatched(task, alias, by, "", 0) catch {};
+        }
+        return panel.setProgress(task, by, value, reason, "");
+    }
+
+    /// A dispatch that always lands, unless a test put the host in
+    /// `dispatch_fails`.
+    fn taskDispatch(
+        ctx: *anyopaque,
+        alloc: std.mem.Allocator,
+        task: u64,
+        seat: []const u8,
+        text: []const u8,
+        by: Bus.Id,
+    ) anyerror!DispatchDone {
+        const self: *FakeHost = @ptrCast(@alignCast(ctx));
+        const panel = self.panel orelse return error.NotImplemented;
+        _ = text;
+        _ = by;
+        if (self.dispatch_fails) {
+            return .{ .seat = try alloc.dupe(u8, seat), .sent = false, .why = "DraftInLine" };
+        }
+        // Resolve the seat to a terminal like the app does, so the record
+        // carries a real target.
+        const t = panel.get(task) orelse return error.NoSuchTask;
+        var dest: Tasks.Id = 0;
+        if (t.members.len > 0) {
+            for (t.members) |m| {
+                if (m.slot == .filled and std.mem.eql(u8, m.alias, seat)) dest = m.id;
+            }
+        } else dest = t.owner;
+        if (dest == 0) return .{ .seat = try alloc.dupe(u8, seat), .sent = false, .why = "SeatEmpty" };
+        try panel.markDispatched(task, seat, dest, "", 0);
+        self.dispatched += 1;
+        return .{ .seat = try alloc.dupe(u8, seat), .sent = true };
+    }
+
+    fn taskDetail(
+        ctx: *anyopaque,
+        alloc: std.mem.Allocator,
+        task: u64,
+        id: Bus.Id,
+        channel_before: u64,
+        channel_limit: usize,
+        history_before_seq: u64,
+        history_limit: usize,
+    ) anyerror![]const u8 {
+        _ = ctx;
+        _ = task;
+        _ = id;
+        _ = channel_before;
+        _ = channel_limit;
+        _ = history_before_seq;
+        _ = history_limit;
+        return alloc.dupe(u8, "{\"task\":0}");
     }
 
     fn taskList(
@@ -19186,7 +19656,7 @@ test "fresh: /clear is typed, the request is held, and nothing is assigned yet" 
     var fake = panelFixture(&panel);
     freshAgent(&b, .ended, "claude-code");
 
-    const id = try panel.create("build", "take the machine", .bug);
+    const id = try mkPanel(&panel, "build", "take the machine", .bug);
     _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
         .id = worker,
@@ -19224,7 +19694,7 @@ test "1668: codex is cleared with /clear, held only to settle, and the reply say
     freshAgent(&b, .ended, "codex");
     try testing.expect(freshRefusal(b.agentOf(worker).*) == null);
 
-    const id = try panel.create("build", "take the machine", .bug);
+    const id = try mkPanel(&panel, "build", "take the machine", .bug);
     _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
         .id = worker,
@@ -19257,7 +19727,7 @@ test "1682: antigravity is cleared with /clear and confirmed only by its next tu
     freshAgent(&b, .idle, "antigravity");
     try testing.expect(freshRefusal(b.agentOf(worker).*) == null);
 
-    const id = try panel.create("build", "t", .bug);
+    const id = try mkPanel(&panel, "build", "t", .bug);
     _ = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
         .id = worker,
@@ -19278,7 +19748,7 @@ test "1806: opencode is cleared with /new and confirmed only by its next turn" {
     freshAgent(&b, .idle, "opencode");
     try testing.expect(freshRefusal(b.agentOf(worker).*) == null);
 
-    const id = try panel.create("build", "t", .bug);
+    const id = try mkPanel(&panel, "build", "t", .bug);
     _ = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
         .id = worker,
@@ -19304,7 +19774,7 @@ test "2237: the 2.x opencode plugin's key is cleared exactly as the 1.x one is" 
     freshAgent(&b, .idle, "opencode-v2");
     try testing.expect(freshRefusal(b.agentOf(worker).*) == null);
 
-    const id = try panel.create("build", "t", .bug);
+    const id = try mkPanel(&panel, "build", "t", .bug);
     _ = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
         .id = worker,
@@ -19324,7 +19794,7 @@ test "1668: a host that cannot hold a codex clear finishes it at once, pending" 
     var fake = panelFixture(&panel);
     fake.park_error = error.NothingToHold;
     freshAgent(&b, .idle, "codex");
-    const id = try panel.create("build", "t", .bug);
+    const id = try mkPanel(&panel, "build", "t", .bug);
     const res = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
         .id = worker,
@@ -19342,7 +19812,7 @@ test "fresh: a clear never confirmed still hands the task over, and says so" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     var fake = panelFixture(&panel);
-    const id = try panel.create("build", "t", .bug);
+    const id = try mkPanel(&panel, "build", "t", .bug);
 
     const res = try finishFreshAssign(arena.allocator(), fake.host(), id, worker, .unconfirmed);
     try testing.expect(std.mem.indexOf(u8, res.text, "cleared: unconfirmed") != null);
@@ -19359,7 +19829,7 @@ test "fresh: a host that cannot hold the request finishes it at once, unconfirme
     var fake = panelFixture(&panel);
     fake.park_error = error.NothingToHold;
     freshAgent(&b, .idle, "claude-code");
-    const id = try panel.create("build", "t", .bug);
+    const id = try mkPanel(&panel, "build", "t", .bug);
 
     const res = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
@@ -19388,7 +19858,7 @@ test "fresh: a refused clear assigns nothing and types nothing more" {
         var fake = panelFixture(&panel);
         fake.send_error = c.send_err;
         freshAgent(&b, c.state, c.cli);
-        const id = try panel.create("build", "t", .bug);
+        const id = try mkPanel(&panel, "build", "t", .bug);
 
         const res = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{ .task_assign = .{
             .task = id,
@@ -19411,7 +19881,7 @@ test "fresh: absent is the ordinary assignment, with no clear typed" {
     defer arena.deinit();
     var fake = panelFixture(&panel);
     freshAgent(&b, .idle, "claude-code");
-    const id = try panel.create("build", "t", .bug);
+    const id = try mkPanel(&panel, "build", "t", .bug);
 
     const res = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
@@ -19449,7 +19919,7 @@ test "1682: a CLI showing its input box before it connects is given the work; on
         fake.agent_present = false;
         fake.startup = c.reach;
 
-        const id = try panel.create("build", "take the machine", .bug);
+        const id = try mkPanel(&panel, "build", "take the machine", .bug);
         const res = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{ .task_assign = .{
             .task = id,
             .id = worker,
@@ -19479,7 +19949,7 @@ test "a terminal with no agent listening is not given the work" {
     var fake = panelFixture(&panel);
     fake.agent_present = false;
 
-    const id = try panel.create("build", "take the machine", .bug);
+    const id = try mkPanel(&panel, "build", "take the machine", .bug);
 
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
@@ -19518,7 +19988,7 @@ test "cancelling reaches a task whose terminal has no agent left" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const id = try panel.create("build", "take the machine", .research);
+    const id = try mkPanel(&panel, "build", "take the machine", .research);
     try panel.assign(id, worker);
 
     // The agent that was assigned it has since gone.
@@ -19581,15 +20051,15 @@ test "a worker sees its own open work and nothing else" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const mine = try panel.create("build", "mine", .other);
+    const mine = try mkPanel(&panel, "build", "mine", .other);
     try panel.assign(mine, worker);
 
-    const theirs = try panel.create("build", "theirs", .feature);
+    const theirs = try mkPanel(&panel, "build", "theirs", .feature);
     try panel.assign(theirs, other);
 
-    const shut = try panel.create("build", "shut", .bug);
+    const shut = try mkPanel(&panel, "build", "shut", .bug);
     try panel.assign(shut, worker);
-    try panel.close(shut);
+    try closeP(&panel, shut);
 
     {
         const res = try dispatch(alloc, &b, fake.host(), term(worker), .{ .task_list = .{
@@ -19623,12 +20093,12 @@ test "a worker sees its own open work and nothing else" {
 /// the supervisor, which is the whole-panel view, because that is the view
 /// whose filters were the ones dropped.
 fn taskFilterPanel(panel: *Tasks) !void {
-    const a = try panel.create("build", "the parser is slow", .bug);
-    const b = try panel.create("build", "the parser is wrong", .bug);
-    const c = try panel.create("build", "something else", .feature);
+    const a = try mkPanel(&panel, "build", "the parser is slow", .bug);
+    const b = try mkPanel(&panel, "build", "the parser is wrong", .bug);
+    const c = try mkPanel(&panel, "build", "something else", .feature);
     try panel.assign(a, worker);
     try panel.assign(b, other);
-    try panel.close(c);
+    try closeP(&panel, c);
 }
 
 test "task_list: limit is a page, and says there is more" {
@@ -19641,7 +20111,7 @@ test "task_list: limit is a page, and says there is more" {
     var fake = panelFixture(&panel);
 
     var i: usize = 0;
-    while (i < 12) : (i += 1) _ = try panel.create("build", "a line", .other);
+    while (i < 12) : (i += 1) _ = try mkPanel(&panel, "build", "a line", .other);
 
     const res = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{
         .task_list = .{ .group = "build", .limit = 5 },
@@ -19660,7 +20130,7 @@ test "task_list: before walks from just before that task" {
     var fake = panelFixture(&panel);
 
     var i: usize = 0;
-    while (i < 6) : (i += 1) _ = try panel.create("build", "a line", .other);
+    while (i < 6) : (i += 1) _ = try mkPanel(&panel, "build", "a line", .other);
 
     const first = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{
         .task_list = .{ .group = "build", .limit = 2 },
@@ -19744,14 +20214,14 @@ test "task_list: done_unclosed counts the group and ignores the filters" {
     defer arena.deinit();
     var fake = panelFixture(&panel);
 
-    const finished = try panel.create("build", "finished, waiting on you", .bug);
+    const finished = try mkPanel(&panel, "build", "finished, waiting on you", .bug);
     try panel.assign(finished, worker);
-    try panel.setProgress(finished, worker, .done);
+    try progressP(&panel, finished, worker, .done);
 
-    const closed = try panel.create("build", "finished and closed", .bug);
+    const closed = try mkPanel(&panel, "build", "finished and closed", .bug);
     try panel.assign(closed, worker);
-    try panel.setProgress(closed, worker, .done);
-    try panel.close(closed);
+    try progressP(&panel, closed, worker, .done);
+    try closeP(&panel, closed);
 
     // The count is the same on every question, including the ones that
     // return none of it: a supervisor narrowing to `closed` must still
@@ -19792,7 +20262,7 @@ test "the conversations view is not paged, and an agent is" {
 
     var i: usize = 0;
     while (i < default_task_list_limit + 10) : (i += 1) {
-        _ = try panel.create("build", "a line", .other);
+        _ = try mkPanel(&panel, "build", "a line", .other);
     }
 
     {
@@ -19822,7 +20292,7 @@ test "a closed task is gone from the worker and still on the panel" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const id = try panel.create("build", "one", .research);
+    const id = try mkPanel(&panel, "build", "one", .research);
     try panel.assign(id, worker);
 
     // Visible before.
@@ -19866,7 +20336,7 @@ test "assigning says so to the worker before the panel says so" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const id = try panel.create("build", "take the machine", .other);
+    const id = try mkPanel(&panel, "build", "take the machine", .other);
 
     try testing.expect(fake.sent == null);
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_assign = .{
@@ -19905,7 +20375,7 @@ test "an assignment the worker could not be told leaves the panel alone" {
 
     fake.send_error = error.ChildExited;
 
-    const id = try panel.create("build", "take the machine", .feature);
+    const id = try mkPanel(&panel, "build", "take the machine", .feature);
 
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
@@ -19928,7 +20398,7 @@ test "taking a task off somebody types into nobody" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const id = try panel.create("build", "take the machine", .bug);
+    const id = try mkPanel(&panel, "build", "take the machine", .bug);
     try panel.assign(id, worker);
 
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_assign = .{
@@ -19954,8 +20424,8 @@ test "a closed task is refused before anybody is told it is theirs" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const id = try panel.create("build", "take the machine", .research);
-    try panel.close(id);
+    const id = try mkPanel(&panel, "build", "take the machine", .research);
+    try closeP(&panel, id);
 
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
@@ -19975,7 +20445,7 @@ test "cancelling says so to the worker before the task goes" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const id = try panel.create("build", "never mind", .other);
+    const id = try mkPanel(&panel, "build", "never mind", .other);
     try panel.assign(id, worker);
 
     try testing.expect(fake.sent == null);
@@ -20016,7 +20486,7 @@ test "a cancellation the worker could not be told leaves the task standing" {
     // The way a terminal whose process has gone answers.
     fake.send_error = error.ChildExited;
 
-    const id = try panel.create("build", "never mind", .feature);
+    const id = try mkPanel(&panel, "build", "never mind", .feature);
     try panel.assign(id, worker);
 
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{
@@ -20037,7 +20507,7 @@ test "closing sends nothing, because the worker already reported" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const id = try panel.create("build", "one", .bug);
+    const id = try mkPanel(&panel, "build", "one", .bug);
     try panel.assign(id, worker);
     _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = id } });
     try testing.expect(fake.sent == null);
@@ -20053,9 +20523,9 @@ test "a worker may move its own task and is refused another's" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const mine = try panel.create("build", "mine", .research);
+    const mine = try mkPanel(&panel, "build", "mine", .research);
     try panel.assign(mine, worker);
-    const theirs = try panel.create("build", "theirs", .other);
+    const theirs = try mkPanel(&panel, "build", "theirs", .other);
     try panel.assign(theirs, other);
 
     _ = try dispatch(alloc, &b, fake.host(), term(worker), .{ .task_progress = .{
@@ -20090,7 +20560,7 @@ test "progress on a cancelled task refuses, so a missed cancellation is heard" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const id = try panel.create("build", "one", .feature);
+    const id = try mkPanel(&panel, "build", "one", .feature);
     try panel.assign(id, worker);
     _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = id } });
 
@@ -20136,7 +20606,7 @@ test "2419: another group's supervisor cannot assign this group's task" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const id = try panel.create("build", "one", .bug);
+    const id = try mkPanel(&panel, "build", "one", .bug);
     try panel.assign(id, worker);
 
     // Handing it to a terminal.
@@ -20183,7 +20653,7 @@ test "2419: the other panel writes ask the same question" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const id = try panel.create("build", "one", .bug);
+    const id = try mkPanel(&panel, "build", "one", .bug);
     try panel.assign(id, worker);
 
     const edited = try dispatch(alloc, &b, fake.host(), term(other), .{ .task_edit = .{
@@ -20241,7 +20711,7 @@ test "a task handed to an id nobody has is refused" {
     const alloc = arena.allocator();
     var fake: FakeHost = .{ .panel = &panel, .open = &.{} };
 
-    const id = try panel.create("build", "one", .bug);
+    const id = try mkPanel(&panel, "build", "one", .bug);
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
         .id = 0x9999,
@@ -20270,7 +20740,7 @@ test "a shielded terminal cannot be given work" {
     const alloc = arena.allocator();
     var fake = panelFixture(&panel);
 
-    const id = try panel.create("build", "one", .research);
+    const id = try mkPanel(&panel, "build", "one", .research);
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
         .id = other,
@@ -20505,7 +20975,7 @@ test "a supervisor already using the panel is not told anything" {
     const alloc = arena.allocator();
     var fake: FakeHost = .{ .panel = &panel, .open = &.{}, .member_count = 4 };
 
-    _ = try panel.create("build", "something is on the panel", .other);
+    _ = try mkPanel(&panel, "build", "something is on the panel", .other);
 
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .group_post = .{
         .group = "build",
@@ -22167,7 +22637,7 @@ test "1682: a terminal with a permission box up is not given the work, and nothi
     defer arena.deinit();
     var fake = panelFixture(&panel);
     fake.send_error = error.ApprovalOnScreen;
-    const id = try panel.create("build", "take the machine", .bug);
+    const id = try mkPanel(&panel, "build", "take the machine", .bug);
     const res = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{ .task_assign = .{
         .task = id,
         .id = worker,
@@ -22661,6 +23131,16 @@ const FilesRig = struct {
         return self.askf("{{\"method\":\"files_open\",\"params\":{{\"workdir_id\":\"abcd\",\"path\":\"{s}\",\"scope\":\"{s}\"}}}}", .{ path, scope });
     }
 
+    /// **A ticket opened through the preview door and bound to an editor**
+    /// (task 3493). `open` alone is read-only now -- the capability comes
+    /// from `openPreview`'s matched plugin -- so a test about proposing must
+    /// say which editor holds it.
+    fn openEditing(self: *FilesRig, path: []const u8, scope: []const u8) !std.json.Value {
+        const o = try self.open(path, scope);
+        if (o.object.get("token")) |tok| try self.fake.tickets.bindEdit(tok.string, "edit-text", true);
+        return o;
+    }
+
     /// The same request through the **host's own door** (`filesAnswer`) and
     /// not through `dispatch`: nothing here is authorized, because a host is
     /// not a caller and the ticket is what decides.
@@ -22705,6 +23185,26 @@ fn rigPreview(
         // spells it with -- rather than inventing a path. Where the root is
         // what is being measured, `rigPagePreview` says one.
         .dir = "",
+    };
+}
+
+/// A page plugin that declares `edits` (task 3493), so the capability
+/// binding can be measured from the manifest's own flag.
+fn rigEditingPage(key: []const u8, dir: []const u8, edits: bool) FakePreview {
+    return .{
+        .manifest = .{
+            .key = key,
+            .preview = .{
+                .extensions = &.{".md"},
+                .reads = .file,
+                .render = .page,
+                .page = "view/index.html",
+                .edits = edits,
+            },
+            .exec = null,
+        },
+        .enabled = true,
+        .dir = dir,
     };
 }
 
@@ -22872,6 +23372,54 @@ test "2789: a matched plugin carries the page a host loads, and the directory it
     // The page itself is still the manifest's: what is unknown is where the
     // plugin is, not what it declares.
     try testing.expectEqualStrings("view/index.html", nowhere.object.get("plugin").?.object.get("page").?.string);
+}
+
+test "3493: only a matched plugin that declares edits binds the ticket's capability" {
+    var r: FilesRig = undefined;
+    try r.init();
+    defer r.deinit();
+    try r.put("w/a.md", "one\n");
+
+    var views = [_]FakePreview{rigEditingPage("editor", "/plugins/editor", true)};
+    r.fake.previews = &views;
+
+    const o = try r.open("a.md", "file");
+    const plugin = o.object.get("plugin").?.object;
+    try testing.expectEqualStrings("editor", plugin.get("key").?.string);
+    try testing.expect(plugin.get("edits").?.bool);
+    const t = o.object.get("token").?.string;
+    const ver = o.object.get("info").?.object.get("version").?.string;
+
+    // The page's `info()` is resolve(""): it must say the capability is
+    // there and name the plugin the host loaded.
+    var now = try r.resolve(t, "");
+    try testing.expect(now.object.get("can_edit").?.bool);
+    try testing.expectEqualStrings("editor", now.object.get("edit_plugin").?.string);
+    const p = try r.askf("{{\"method\":\"files_propose\",\"params\":{{\"token\":\"{s}\",\"full_text\":\"two\\n\",\"base_version\":\"{s}\"}}}}", .{ t, ver });
+    try testing.expect(p.object.get("refused") == null);
+    try testing.expect(p.object.get("proposal_id") != null);
+
+    // The same manifest with `edits` false is a read-only plugin, and the
+    // ticket it wins is read-only too -- not because the file is not text,
+    // but because no editor claimed it.
+    views[0].manifest.preview.?.edits = false;
+    const plain = try r.open("a.md", "file");
+    try testing.expect(!plain.object.get("plugin").?.object.get("edits").?.bool);
+    const pt = plain.object.get("token").?.string;
+    const pver = plain.object.get("info").?.object.get("version").?.string;
+    now = try r.resolve(pt, "");
+    try testing.expect(!now.object.get("can_edit").?.bool);
+    try testing.expect(now.object.get("edit_plugin").? == .null);
+    const denied = try r.askf("{{\"method\":\"files_propose\",\"params\":{{\"token\":\"{s}\",\"full_text\":\"two\\n\",\"base_version\":\"{s}\"}}}}", .{ pt, pver });
+    try testing.expectEqualStrings("read_only", if (denied.object.get("refused")) |why| why.string else "");
+
+    // A file no plugin claims is read-only for the same reason.
+    views[0].enabled = false;
+    const none = try r.open("a.md", "file");
+    try testing.expectEqualStrings("none", none.object.get("plugin").?.object.get("status").?.string);
+    const nt = none.object.get("token").?.string;
+    now = try r.resolve(nt, "");
+    try testing.expect(!now.object.get("can_edit").?.bool);
 }
 
 test "2758 S6: a plugin asked for by name is answered on its own, and is never quietly replaced" {
@@ -23079,7 +23627,7 @@ test "2573 C7: a closed ticket reads nothing, and its proposals write nothing" {
     try r.init();
     defer r.deinit();
     try r.put("w/a.md", "one\n");
-    const o = try r.open("a.md", "file");
+    const o = try r.openEditing("a.md", "file");
     const t = o.object.get("token").?.string;
     const ver = o.object.get("info").?.object.get("version").?.string;
     const p = try r.askf("{{\"method\":\"files_propose\",\"params\":{{\"token\":\"{s}\",\"full_text\":\"two\\n\",\"base_version\":\"{s}\"}}}}", .{ t, ver });
@@ -23098,7 +23646,7 @@ test "2573 C7: propose and commit through the request writes the file, with a co
     try r.init();
     defer r.deinit();
     try r.put("w/a.md", "one\ntwo\n");
-    const o = try r.open("a.md", "file");
+    const o = try r.openEditing("a.md", "file");
     const t = o.object.get("token").?.string;
     const ver = o.object.get("info").?.object.get("version").?.string;
     const p = try r.askf("{{\"method\":\"files_propose\",\"params\":{{\"token\":\"{s}\",\"full_text\":\"ONE\\ntwo\\n\",\"base_version\":\"{s}\"}}}}", .{ t, ver });
@@ -24873,7 +25421,7 @@ test "worktree: assigning a task ties it to the tree its terminal is in" {
     defer arena.deinit();
 
     var fake = panelFixture(&panel);
-    const id = try panel.create("build", "one", .feature);
+    const id = try mkPanel(&panel, "build", "one", .feature);
     _ = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{ .task_assign = .{ .task = id, .id = worker } });
     try testing.expectEqual(worker, panel.get(id).?.owner);
     try testing.expectEqual(id, fake.worktree_tied.?.task);
@@ -25565,7 +26113,7 @@ test "rpc: task_assign alias 填位 / id 0 腾位；不带 alias 仍是设置 ow
     try testing.expectEqual(Tasks.Slot.vacated, panel.get(1).?.members[0].slot);
 
     // Without an alias it is the old thing: the owner, on a task of one.
-    const solo = try panel.create("build", "solo", .bug);
+    const solo = try mkPanel(&panel, "build", "solo", .bug);
     const set = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_assign = .{ .task = solo, .id = worker } });
     try testing.expect(set == .text or set == .ok);
     try testing.expectEqual(worker, panel.get(solo).?.owner);
@@ -25658,7 +26206,7 @@ test "squad: TaskOwner 由 ownerOf 造出，宿主问到的 squad 和 members �
     var fake = panelFixture(&panel);
     rig.wire(&fake);
     _ = try createTrio(alloc, &b, &fake, &.{ "dev", "test" });
-    const solo = try panel.create("build", "solo", .bug);
+    const solo = try mkPanel(&panel, "build", "solo", .bug);
 
     // What the app's `taskOwner` returns is `ownerOf(task)`: the same call.
     const got = ownerOf(panel.get(1).?);
@@ -25755,7 +26303,7 @@ test "squad: role_launch 位上的 agent 已不在 → 先腾空再开，之后 
 test "squad: takeSeat 先判后改——终端已占别的位、位上 agent 还在 → MemberTaken 且面板原样；agent 已不在 → 腾空再占" {
     var panel: Tasks = .init(testing.allocator, .{});
     defer panel.deinit();
-    const id = try panel.create("build", "squad work", .feature);
+    const id = try mkPanel(&panel, "build", "squad work", .feature);
     try panel.setSquad(id, "trio");
     try panel.addSlot(id, "dev", "worker-dev");
     try panel.addSlot(id, "test", "worker-test");
@@ -25834,7 +26382,7 @@ test "squad: 位上的终端 CLI 还在启动（agent 没连上）→ 再 role_l
 test "squad: takeSeat 目标位持有者已死且排在前面、本终端占着后面的另一个位 → 拒，死位不被腾空" {
     var panel: Tasks = .init(testing.allocator, .{});
     defer panel.deinit();
-    const id = try panel.create("build", "squad work", .feature);
+    const id = try mkPanel(&panel, "build", "squad work", .feature);
     try panel.setSquad(id, "trio");
     try panel.addSlot(id, "dev", "worker-dev");
     try panel.addSlot(id, "test", "worker-test");
@@ -26514,7 +27062,7 @@ test "worktree: task_cancel 的回执用 closeout，模式是 cancelled；单人
     var fake = panelFixture(&panel);
 
     // A task of one, with a tree.
-    const id = try panel.create("build", "one", .feature);
+    const id = try mkPanel(&panel, "build", "one", .feature);
     fake.closeout_text = "Task 1 cancelled. KEPT-OR-NOT";
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = id } });
     try testing.expectEqualStrings("Task 1 cancelled. KEPT-OR-NOT", res.text);
@@ -26524,7 +27072,7 @@ test "worktree: task_cancel 的回执用 closeout，模式是 cancelled；单人
 
     // No tree: the reply it had.
     var bare = panelFixture(&panel);
-    const id2 = try panel.create("build", "two", .feature);
+    const id2 = try mkPanel(&panel, "build", "two", .feature);
     const plain = try dispatch(alloc, &b, bare.host(), term(boss), .{ .task_cancel = .{ .task = id2 } });
     try testing.expectEqualStrings("Task 2 cancelled. Nobody was on it, so there was nobody to tell.", plain.text);
 }

@@ -72,6 +72,19 @@
 //!                                 it in. A host shows the button on this
 //!                                 and on nothing else
 //!         "terminal": "0x…"|null, the terminal one is being started in
+//!         "also_closes": ["0x…b1", "0x…b2"],
+//!                                 the terminals that close with the
+//!                                 supervisor when the person closes it
+//!                                 from the control room (task 3491): the
+//!                                 panes it opened -- as a worker
+//!                                 (`who.worker_of`) or as its own split
+//!                                 (`Entry.opened_by`) -- that nobody else
+//!                                 is minding and the person has not
+//!                                 marked. Empty with no supervisor, and
+//!                                 after a restart until the host says
+//!                                 which panes the project still marks.
+//!                                 A host asks one question and closes
+//!                                 these with it; it works nothing out.
 //!         "asking": false,        starting, and the CLI in its tab is
 //!                                 waiting for the person to answer a
 //!                                 question there (Antigravity's folder
@@ -285,7 +298,7 @@
 //!       "shown", "word", "text", "waiter", "reason", "what" } ],
 //!   "terminals": [ { the member fields but `role`, and "event_ms",
 //!       "who":{"is":"agent","role":"dev-worker","cli":"claude-code","launcher":null,"launcher_name":null,
-//!              "session":"…","worker_of":"0x…"|null},
+//!              "session":"…","worker_of":"0x…"|null,"opened_by":"0x…"|null},
 //!                             who is working in it (`WhoOut`). is:
 //!                             agent | none (nobody: no agent, and the
 //!                             shell is at its prompt) | unknown (the core
@@ -295,7 +308,11 @@
 //!                             that part not known, and for the other two
 //!                             all three are null. worker_of is the
 //!                             supervisor this one was opened for as a
-//!                             worker, in this run, whoever is in it now
+//!                             worker, in this run, whoever is in it now;
+//!                             opened_by is the terminal whose agent
+//!                             opened it, worker or plain terminal alike
+//!                             (not a worker mark, and not for placing),
+//!                             null for the person's own pane
 //!       "window":"0x…"|null, "tab":"0x…"|null,
 //!       "pane":"supervisor"|"worker"|"plain",
 //!       "bar":{"shown":"held","text":"Held"} } ],
@@ -1540,6 +1557,12 @@ pub const SupervisorOut = struct {
     state: State,
     can_start: bool,
     terminal: ?Hex,
+    /// The terminals that close with it (task 3491): the panes it opened --
+    /// `worker_of` or `opened_by` -- that no other supervisor minds and the
+    /// person has not marked held, shielded or their own. Empty with no
+    /// supervisor. A host closes the supervisor and these together, after
+    /// one question; it works none of it out.
+    also_closes: []const Hex,
     failed: Chat.StartFailure,
     /// The CLI being started is waiting for the person to answer a question
     /// in its tab (`Chat.Start.asking`); only ever with `starting`.
@@ -1835,6 +1858,18 @@ pub const WhoOut = struct {
     /// supervisor split off for itself: a restart made them workers.
     worker_of: ?Hex,
 
+    /// The terminal whose agent opened this one, in this run
+    /// (`Bus.Entry.opened_by`), whoever is in it now; null when no agent
+    /// opened it -- the person's own pane -- or before this run.
+    ///
+    /// **Not a worker mark** (`worker_of` is), and **not for placing
+    /// anything**: it is every pane an agent opened, plain terminals and
+    /// workers alike. A host keeps it with the project so that the panes a
+    /// supervisor opened still close with it after a restart (task 3491,
+    /// `Projects`, `opened`); a pane nothing says this of is kept as it is,
+    /// never guessed to be one.
+    opened_by: ?Hex,
+
     pub const Is = enum { unknown, none, agent };
 };
 
@@ -1852,8 +1887,9 @@ pub fn whoOf(arena: Allocator, bus: *const Bus, t: Terminal) Allocator.Error!Who
     else
         .unknown;
     const worker_of: ?Hex = .opt(bus.workerOf(t.id));
+    const opened_by: ?Hex = .opt(bus.openedBy(t.id));
     return switch (kind) {
-        .unknown, .none => .{ .is = kind, .role = null, .cli = null, .launcher = null, .launcher_name = null, .session = null, .worker_of = worker_of },
+        .unknown, .none => .{ .is = kind, .role = null, .cli = null, .launcher = null, .launcher_name = null, .session = null, .worker_of = worker_of, .opened_by = opened_by },
         .agent => .{
             .is = .agent,
             .role = try arena.dupe(u8, t.role),
@@ -1862,6 +1898,7 @@ pub fn whoOf(arena: Allocator, bus: *const Bus, t: Terminal) Allocator.Error!Who
             .launcher_name = if (a.launcher.get() != null) (if (a.launcher_name.get()) |n| try arena.dupe(u8, n) else null) else null,
             .session = try arena.dupe(u8, a.session_id.get() orelse ""),
             .worker_of = worker_of,
+            .opened_by = opened_by,
         },
     };
 }
@@ -2527,6 +2564,43 @@ fn projectOf(arena: Allocator, in: Input, name: []const u8) Allocator.Error!Proj
 /// a question its CLI asks the person come up or go (task 1746).
 pub const asking_look_ms: u64 = 2 * std.time.ms_per_s;
 
+/// The terminals that close with a supervisor (task 3491): the panes it
+/// opened, as a worker (`Entry.worker_of`) or as its own split
+/// (`Entry.opened_by`).
+///
+/// **Not everything it once opened is still its own.** A pane another
+/// supervisor has taken over is that one's now; one the person holds or
+/// shields, or keeps for their own commands, is the person's; and another
+/// supervisor is not a pane at all. Those are left where they are -- the
+/// rule is "the panes this supervisor opened and still answers for", and
+/// anything it cannot be said to answer for is not closed on its account.
+///
+/// Sorted by id so that two snapshots of the same state are the same
+/// bytes. Bounded by the number of terminals, and a session can have more
+/// than the 512 a `std.mem.sort` cache keeps on the stack, so this sorts
+/// without one.
+fn alsoCloses(arena: Allocator, bus: *const Bus, steward: ?Id) Allocator.Error![]const Hex {
+    const s = steward orelse return &.{};
+    var ids: std.ArrayListUnmanaged(Id) = .empty;
+    var it = bus.entries.iterator();
+    while (it.next()) |kv| {
+        const id = kv.key_ptr.*;
+        const e = kv.value_ptr.*;
+        if (id == s) continue;
+        if (e.worker_of != s and e.opened_by != s) continue;
+        if (bus.isSupervisor(id)) continue;
+        if (e.held or e.shielded or e.workers == .refused) continue;
+        if (e.watched_by) |w| {
+            if (w != s and bus.isSupervisor(w)) continue;
+        }
+        try ids.append(arena, id);
+    }
+    std.mem.sortUnstable(Id, ids.items, {}, std.sort.asc(Id));
+    const out = try arena.alloc(Hex, ids.items.len);
+    for (ids.items, out) |id, *h| h.* = .{ .id = id };
+    return out;
+}
+
 fn supervisorOf(arena: Allocator, in: Input, name: []const u8, steward: ?Id, wake: *Wake) Allocator.Error!SupervisorOut {
     const start = in.chat.startOf(name, in.now_ms);
     // Past its deadline a start reads as failed, and nothing else happens
@@ -2601,6 +2675,7 @@ fn supervisorOf(arena: Allocator, in: Input, name: []const u8, steward: ?Id, wak
         .state = state,
         .can_start = (state == .absent or state == .failed) and in.supervisor_roles.len > 0,
         .terminal = if (state == .starting or state == .failed) .opt(start.terminal) else null,
+        .also_closes = try alsoCloses(arena, in.bus, steward),
         .failed = if (state == .failed) start.failed else .none,
         .asking = state == .starting and start.asking,
         .role = if (role) |r| try arena.dupe(u8, r.key) else null,
@@ -7283,14 +7358,63 @@ test "Projects: who is in a terminal is an agent, nobody, or not known -- and no
 
     const json = try writeAlloc(aa, s, .{});
     try testing.expect(std.mem.indexOf(u8, json,
-        \\"who":{"is":"agent","role":"polter-supervisor","cli":"claude-code","launcher":null,"launcher_name":null,"session":"s","worker_of":null}
+        \\"who":{"is":"agent","role":"polter-supervisor","cli":"claude-code","launcher":null,"launcher_name":null,"session":"s","worker_of":null,"opened_by":null}
     ) != null);
     try testing.expect(std.mem.indexOf(u8, json,
-        \\"who":{"is":"none","role":null,"cli":null,"launcher":null,"launcher_name":null,"session":null,"worker_of":"0x00000000000000a1"}
+        \\"who":{"is":"none","role":null,"cli":null,"launcher":null,"launcher_name":null,"session":null,"worker_of":"0x00000000000000a1","opened_by":"0x00000000000000a1"}
     ) != null);
     try testing.expect(std.mem.indexOf(u8, json,
-        \\"who":{"is":"unknown","role":null,"cli":null,"launcher":null,"launcher_name":null,"session":null,"worker_of":"0x00000000000000a1"}
+        \\"who":{"is":"unknown","role":null,"cli":null,"launcher":null,"launcher_name":null,"session":null,"worker_of":"0x00000000000000a1","opened_by":"0x00000000000000a1"}
     ) != null);
+}
+
+test "3491: a supervisor's close takes the panes it opened and still answers for, and no others" {
+    var w: World = .init();
+    defer w.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var room: ControlRoom = .init(testing.allocator);
+    defer room.deinit();
+
+    try w.steward(0xa1, "web-app", 0x21, "web-app");
+    // A worker it launched, and a plain split it made for itself (#1498).
+    try w.worker(0xb1, "worker", 0x21, 0xa1, "web-app");
+    try w.bus.markWorkerOf(0xb1, 0xa1);
+    try w.bus.markOpenedByAgent(0xb1, 0xa1);
+    try w.terminal(0xb2, "shell it opened", 0x21);
+    try w.bus.markOpenedByAgent(0xb2, 0xa1);
+    // The person's own pane, which nobody opened.
+    try w.terminal(0xb3, "the person's", 0x21);
+    // Another group's supervisor, and a worker of that one: not this one's.
+    try w.steward(0xa2, "other", 0x22, "other");
+    try w.worker(0xb4, "other worker", 0x22, 0xa2, "other");
+    try w.bus.markWorkerOf(0xb4, 0xa2);
+    try w.bus.markOpenedByAgent(0xb4, 0xa2);
+    // Three the person has marked: held, shielded, and kept for themselves.
+    try w.terminal(0xb5, "held", 0x21);
+    try w.bus.markOpenedByAgent(0xb5, 0xa1);
+    try w.bus.setHeld(0xb5, true, .user);
+    try w.terminal(0xb6, "shielded", 0x21);
+    try w.bus.markOpenedByAgent(0xb6, 0xa1);
+    try w.bus.setShielded(0xb6, true, .user);
+    try w.terminal(0xb7, "the person's commands", 0x21);
+    try w.bus.markOpenedByAgent(0xb7, 0xa1);
+    try w.bus.setWorkers(0xb7, .refused, .user);
+    // One it opened that another supervisor minds now: that one's to close.
+    try w.terminal(0xb8, "handed over", 0x21);
+    try w.bus.markOpenedByAgent(0xb8, 0xa1);
+    try w.bus.watch(0xb8, 0xa2);
+
+    const s = (try room.compute(arena.allocator(), w.input(1_000))).snapshot;
+    const sup = (try rowNamed(s, "web-app")).supervisor;
+    try testing.expectEqual(@as(usize, 2), sup.also_closes.len);
+    try testing.expectEqual(@as(u64, 0xb1), sup.also_closes[0].id);
+    try testing.expectEqual(@as(u64, 0xb2), sup.also_closes[1].id);
+
+    // The other group's row says its own, and neither names the other's.
+    const other = (try rowNamed(s, "other")).supervisor;
+    try testing.expectEqual(@as(usize, 1), other.also_closes.len);
+    try testing.expectEqual(@as(u64, 0xb4), other.also_closes[0].id);
 }
 
 test "1741: the snapshot says whether the adapters have been read, for a host to say it is looking" {

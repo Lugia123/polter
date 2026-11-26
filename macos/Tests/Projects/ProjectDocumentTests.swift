@@ -505,3 +505,53 @@ struct ProjectStartDirectoryTests {
         #expect(none.startDirectory(forCwd: "", projectFile: Self.file) == "/state/polter/projects")
     }
 }
+
+// MARK: - The panes a supervisor opened (task 3491)
+
+@Suite
+struct ProjectOpenedBySupervisorFileTests {
+    private static func json(format: Int, list: String) -> Data {
+        Data(("{\"format\":\(format),\"name\":\"n\",\"saved_at\":1,\"opened_by_supervisor\":\(list),"
+            + "\"windows\":[{\"front\":0,\"tabs\":[{\"root\":{\"kind\":\"leaf\",\"agent\":{\"kind\":\"none\"}}}]}]}").utf8)
+    }
+
+    /// Written after the counter and before the windows, each name once,
+    /// and read back as it was.
+    @Test func thePanesTheSupervisorOpenedAreWrittenByNameAndReadBack() throws {
+        let file = ProjectFile(
+            name: "n", savedAt: 1, group: nil, color: .none,
+            windows: [ProjectWindow(frame: nil, front: 0, tabs: [ProjectTab(
+                root: .leaf(cwd: "/w", title: "", titleChosen: false, history: "", scrollback: "0.snap",
+                            bySupervisor: true, supervisorSeat: true, color: .none, workersRefused: false,
+                            shielded: false, agent: .none), title: "")])],
+            nextScrollback: 3, openedBySupervisor: ["0.snap", "2.snap"])
+        let text = try #require(String(bytes: try file.encoded(), encoding: .utf8))
+        #expect(text.contains(#","next_scrollback":3,"opened_by_supervisor":["0.snap","2.snap"],"windows":"#))
+        #expect(try ProjectFile.decode(from: try file.encoded()) == file)
+        // Empty is left out, and a file without it reads as none.
+        let none = ProjectFile(name: "n", savedAt: 1, group: nil, color: .none, windows: [], nextScrollback: nil)
+        let empty = try #require(String(bytes: try none.encoded(), encoding: .utf8))
+        #expect(!empty.contains("opened_by_supervisor"))
+        #expect(try ProjectFile.decode(from: Data(empty.utf8)).openedBySupervisor.isEmpty)
+    }
+
+    /// A format 3 file with the key is still a format 3 file: what it says
+    /// is not that format's, and reading it would be guessing.
+    @Test func aFormat3FileWithTheKeyIgnoresIt() throws {
+        let file = try ProjectFile.decode(from: Self.json(format: 3, list: #"["1.snap"]"#))
+        #expect(file.openedBySupervisor.isEmpty)
+    }
+
+    /// A name this format does not write, the same name twice, and a list
+    /// that is not one: each is a damaged file, never read as nothing.
+    @Test func aListThisBuildDoesNotWriteIsDamaged() {
+        for list in ["\"1.snap\"", "[1]", "[\"not a name\"]", "[\"../../x\"]", "[\"1.snap\",\"1.snap\"]", "null"] {
+            #expect(throws: (any Error).self, "opened_by_supervisor \(list): read without complaint") {
+                try ProjectFile.decode(from: Self.json(format: 4, list: list))
+            }
+        }
+        // The control: a list of names this format writes reads.
+        let ok = try? ProjectFile.decode(from: Self.json(format: 4, list: #"["1.snap","2.snap"]"#))
+        #expect(ok?.openedBySupervisor == ["1.snap", "2.snap"])
+    }
+}

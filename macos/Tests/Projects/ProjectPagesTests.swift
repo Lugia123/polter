@@ -67,6 +67,56 @@ struct ProjectPagesTests {
 
     // MARK: A save
 
+    /// Task 3491: the panes the file says the supervisor opened stay, what
+    /// the save saw of them is added, and a save that cannot tell -- no
+    /// supervisor now -- takes none of them away.
+    @Test func aSaveKeepsTheOpenedPanesTheFileSaidAndAddsWhatItSaw() {
+        let pages = ProjectPages(file: ProjectFile(
+            name: "p", savedAt: 1, group: "g", color: .none,
+            windows: [ProjectWindow(frame: nil, front: 0, tabs: [ProjectTab(root: leaf("/a", "0.snap"), title: "")])],
+            nextScrollback: 2, openedBySupervisor: ["0.snap"]))
+        #expect(pages.openedPanes == ["0.snap"])
+
+        // Nothing new seen: kept.
+        let (kept, keptFile) = pages.saving(
+            name: "p", savedAt: 2, group: "g", color: .none, nextScrollback: 2,
+            screen: .init(live: [], frames: [:], keepingFront: false))
+        #expect(kept.openedPanes == ["0.snap"])
+        #expect(keptFile.openedBySupervisor == ["0.snap"])
+
+        // A plain terminal the supervisor split off in the same page: the
+        // file keeps both, in the order the panes stand.
+        let both = ProjectNode.split(
+            direction: .horizontal, ratio: 0.5,
+            left: leaf("/a", "0.snap"), right: leaf("/b", "1.snap"))
+        let (grown, grownFile) = pages.saving(
+            name: "p", savedAt: 2, group: "g", color: .none, nextScrollback: 2,
+            screen: .init(live: [Live(id: 0, window: 1, index: 0, selected: true, root: both, title: "")],
+                          frames: [:], keepingFront: false),
+            openedBySupervisor: ["1.snap"])
+        #expect(grown.openedPanes == ["0.snap", "1.snap"])
+        #expect(grownFile.openedBySupervisor == ["0.snap", "1.snap"])
+    }
+
+    /// A page taken out takes its panes' names with it; a page still in the
+    /// project keeps its own.
+    @Test func aRemovedPagesOpenedPanesAreNotCarried() {
+        let pages = ProjectPages(file: ProjectFile(
+            name: "p", savedAt: 1, group: "g", color: .none,
+            windows: [
+                ProjectWindow(frame: nil, front: 0, tabs: [ProjectTab(root: leaf("/a", "0.snap"), title: "")]),
+                ProjectWindow(frame: nil, front: 0, tabs: [ProjectTab(root: leaf("/b", "1.snap"), title: "")]),
+            ],
+            nextScrollback: 2, openedBySupervisor: ["0.snap", "1.snap"]))
+        var left = pages
+        left.remove(0)
+        #expect(left.openedPanes == ["1.snap"])
+        let (_, file) = left.saving(
+            name: "p", savedAt: 2, group: "g", color: .none, nextScrollback: 2,
+            screen: .init(live: [], frames: [:], keepingFront: false))
+        #expect(file.openedBySupervisor == ["1.snap"])
+    }
+
     /// **A page that is not open stays in the project**, with what it was
     /// last saved as, in its place.
     @Test func aPageThatIsNotOpenStaysWhereItWas() {

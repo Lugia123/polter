@@ -61,7 +61,7 @@ fn project() -> Pages {
             Window { frame: Some(frame(10.0)), front: 1, tabs: vec![tab(leaf("/a", "0.snap")), tab(leaf("/b", "1.snap")), tab(leaf("/c", "2.snap"))] },
             Window { frame: Some(frame(20.0)), front: 0, tabs: vec![tab(leaf("/d", "3.snap"))] },
         ],
-        next_scrollback: Some(4),
+        next_scrollback: Some(4), opened_by_supervisor: Vec::new(),
     })
 }
 
@@ -113,7 +113,7 @@ fn the_files_pages_come_back_as_the_files_pages() {
             Window { frame: Some(frame(10.0)), front: 1, tabs: vec![tab(leaf("/a", "")), tab(leaf("/b", ""))] },
             Window { frame: None, front: 0, tabs: vec![tab(leaf("/c", ""))] },
         ],
-        next_scrollback: None,
+        next_scrollback: None, opened_by_supervisor: Vec::new(),
     };
     let pages = Pages::from_file(&file);
     assert_eq!(pages.file_windows(), file.windows);
@@ -316,7 +316,7 @@ fn worker() -> Agent {
 }
 
 fn one_tab(root: SavedNode, next: u64) -> Snapshot {
-    Snapshot { name: "p".into(), saved_at: 1, group: None, color: PaneColor::None, windows: vec![Window { frame: None, front: 0, tabs: vec![tab(root)] }], next_scrollback: Some(next) }
+    Snapshot { name: "p".into(), saved_at: 1, group: None, color: PaneColor::None, windows: vec![Window { frame: None, front: 0, tabs: vec![tab(root)] }], next_scrollback: Some(next) , opened_by_supervisor: Vec::new() }
 }
 
 /// **Not known does not overwrite what the file knew**; an answer does.
@@ -358,7 +358,7 @@ fn what_the_file_knew_of_a_pane_is_found_wherever_the_pane_is() {
         group: None,
         color: PaneColor::None,
         windows: vec![Window { frame: None, front: 0, tabs: vec![tab(leaf_of("/a", "0.snap", Agent::None)), tab(leaf_of("/b", "1.snap", worker()))] }],
-        next_scrollback: Some(2),
+        next_scrollback: Some(2), opened_by_supervisor: Vec::new(),
     };
     let known = Pages::from_file(&file).known();
     assert_eq!(keeping_what_the_file_knew(&leaf_of("/b", "1.snap", Agent::Unknown), &known), leaf_of("/b", "1.snap", worker()));
@@ -388,7 +388,7 @@ fn a_save_writes_the_open_tabs_as_they_are_and_the_rest_as_they_were() {
             Window { frame: Some(frame(10.0)), front: 0, tabs: vec![tab(leaf_of("/a", "0.snap", worker())), tab(leaf_of("/b", "1.snap", Agent::None))] },
             Window { frame: Some(frame(20.0)), front: 0, tabs: vec![tab(leaf_of("/d", "3.snap", worker()))] },
         ],
-        next_scrollback: Some(4),
+        next_scrollback: Some(4), opened_by_supervisor: Vec::new(),
     };
     let pages = Pages::from_file(&file);
     let screen = Screen {
@@ -408,7 +408,7 @@ fn a_save_writes_the_open_tabs_as_they_are_and_the_rest_as_they_were() {
         frames: frames(&[(7, 77.0)]),
         keeping_front: false,
     };
-    let (after, written) = pages.saving("p", 9, Some("g".into()), PaneColor::Teal, Some(5), &screen);
+    let (after, written) = pages.saving("p", 9, Some("g".into()), PaneColor::Teal, Some(5), &screen, &BTreeSet::new());
 
     assert_eq!(
         written,
@@ -430,15 +430,56 @@ fn a_save_writes_the_open_tabs_as_they_are_and_the_rest_as_they_were() {
                 // Not open: exactly as it was.
                 Window { frame: Some(frame(20.0)), front: 0, tabs: vec![tab(leaf_of("/d", "3.snap", worker()))] },
             ],
-            next_scrollback: Some(5),
+            next_scrollback: Some(5), opened_by_supervisor: Vec::new(),
         }
     );
     assert_eq!(after.file_windows(), written.windows);
     // What is written is a file all three implementations read back.
     assert_eq!(parse_snapshot(emit(&written).unwrap().as_bytes()).unwrap(), written);
     // And the next save starts from it: nothing changed, nothing to do.
-    let (again, _) = after.saving("p", 10, Some("g".into()), PaneColor::Teal, Some(5), &Screen::default());
+    let (again, _) = after.saving("p", 10, Some("g".into()), PaneColor::Teal, Some(5), &Screen::default(), &BTreeSet::new());
     assert_eq!(again, after);
+}
+
+/// Task 3491: the panes the file says the supervisor opened stay, what the
+/// save saw is added, and a save with nothing to tell takes none away.
+#[test]
+fn a_save_keeps_the_opened_panes_the_file_said_and_adds_what_it_saw() {
+    let file = Snapshot {
+        name: "p".into(),
+        saved_at: 1,
+        group: None,
+        color: PaneColor::None,
+        windows: vec![Window { frame: None, front: 0, tabs: vec![tab(leaf_of("/a", "0.snap", Agent::None))] }],
+        next_scrollback: Some(2), opened_by_supervisor: vec!["0.snap".into()],
+    };
+    let pages = Pages::from_file(&file);
+    assert_eq!(pages.opened_names(), vec!["0.snap".to_string()]);
+
+    // Nothing new seen: kept.
+    let (kept, kept_file) = pages.saving("p", 2, None, PaneColor::None, Some(2), &Screen::default(), &BTreeSet::new());
+    assert_eq!(kept.opened_names(), vec!["0.snap".to_string()]);
+    assert_eq!(kept_file.opened_by_supervisor, vec!["0.snap".to_string()]);
+
+    // A plain terminal the supervisor split off in the same page: both go,
+    // in the order the panes stand.
+    let screen = Screen {
+        live: vec![Live {
+            id: 0,
+            window: 1,
+            index: 0,
+            selected: true,
+            root: split(leaf_of("/a", "0.snap", Agent::None), leaf_of("/b", "1.snap", Agent::None), Axis::Horizontal),
+            title: None,
+        }],
+        frames: BTreeMap::new(),
+        keeping_front: true,
+    };
+    let seen: BTreeSet<String> = ["1.snap".to_string()].into_iter().collect();
+    let (grown, grown_file) = pages.saving("p", 2, None, PaneColor::None, Some(2), &screen, &seen);
+    assert_eq!(grown.opened_names(), vec!["0.snap".to_string(), "1.snap".to_string()]);
+    assert_eq!(grown_file.opened_by_supervisor, vec!["0.snap".to_string(), "1.snap".to_string()]);
+    assert_eq!(parse_snapshot(emit(&grown_file).unwrap().as_bytes()).unwrap(), grown_file);
 }
 
 // ---- where a window opens
@@ -676,7 +717,7 @@ fn tied() -> Pages {
             front: 0,
             tabs: vec![tab(split(seat_of("/a", "0.snap", chief()), leaf_of("/b", "1.snap", worker()), Axis::Horizontal)), tab(leaf("/c", "2.snap"))],
         }],
-        next_scrollback: Some(3),
+        next_scrollback: Some(3), opened_by_supervisor: Vec::new(),
     })
 }
 
@@ -691,15 +732,16 @@ fn the_statement_says_every_key_of_every_project() {
             open: Some(vec![terms(&["0xa1", "0xb1"]), terms(&["0xb2"])]),
             supervisor: Some("0xa1".into()),
             workers: terms(&["0xb1", "0xb2"]),
+            opened: terms(&["0xb1", "0xb2"]),
         },
-        Stated { name: "notes".into(), group: None, pages: 1, open: None, supervisor: None, workers: Vec::new() },
+        Stated { name: "notes".into(), group: None, pages: 1, open: None, supervisor: None, workers: Vec::new(), opened: Vec::new() },
     ];
     assert_eq!(
         stated::statement(&list, &[]),
         concat!(
             r#"{"act":"projects","list":["#,
-            r#"{"name":"web-app","group":"web-app","pages":3,"open":[["0xa1","0xb1"],["0xb2"]],"supervisor":"0xa1","workers":["0xb1","0xb2"]},"#,
-            r#"{"name":"notes","group":null,"pages":1,"open":null,"supervisor":null,"workers":[]}"#,
+            r#"{"name":"web-app","group":"web-app","pages":3,"open":[["0xa1","0xb1"],["0xb2"]],"supervisor":"0xa1","workers":["0xb1","0xb2"],"opened":["0xb1","0xb2"]},"#,
+            r#"{"name":"notes","group":null,"pages":1,"open":null,"supervisor":null,"workers":[],"opened":[]}"#,
             r#"]}"#
         )
     );
@@ -710,14 +752,14 @@ fn the_statement_says_every_key_of_every_project() {
     // Task 1807: the files that did not read, said only when there are any.
     assert_eq!(stated::statement(&[], &["notes.json".into()]), r#"{"act":"projects","list":[],"unreadable":["notes.json"]}"#);
     // A name is written as JSON writes it.
-    let odd = [Stated { name: "a\"b\\c".into(), group: None, pages: 0, open: None, supervisor: None, workers: Vec::new() }];
-    assert_eq!(stated::statement(&odd, &[]), r#"{"act":"projects","list":[{"name":"a\"b\\c","group":null,"pages":0,"open":null,"supervisor":null,"workers":[]}]}"#);
+    let odd = [Stated { name: "a\"b\\c".into(), group: None, pages: 0, open: None, supervisor: None, workers: Vec::new(), opened: Vec::new() }];
+    assert_eq!(stated::statement(&odd, &[]), r#"{"act":"projects","list":[{"name":"a\"b\\c","group":null,"pages":0,"open":null,"supervisor":null,"workers":[],"opened":[]}]}"#);
 }
 
 #[test]
 fn a_project_that_is_not_open_says_what_its_file_says() {
-    let file = Snapshot { name: "notes".into(), saved_at: 1, group: Some("g".into()), color: PaneColor::None, windows: tied().file_windows(), next_scrollback: None };
-    assert_eq!(Stated::of_closed(&file), Stated { name: "notes".into(), group: Some("g".into()), pages: 2, open: None, supervisor: None, workers: Vec::new() });
+    let file = Snapshot { name: "notes".into(), saved_at: 1, group: Some("g".into()), color: PaneColor::None, windows: tied().file_windows(), next_scrollback: None , opened_by_supervisor: Vec::new() };
+    assert_eq!(Stated::of_closed(&file), Stated { name: "notes".into(), group: Some("g".into()), pages: 2, open: None, supervisor: None, workers: Vec::new(), opened: Vec::new() });
 }
 
 /// The supervisor's terminal is the one in the pane the file marks, found
@@ -730,7 +772,7 @@ fn an_open_project_says_its_pages_terminals_and_where_its_supervisor_is() {
     let said = Stated::of_open("web-app", Some("web-app".into()), &pages, &[(1, terms(&["0xc"])), (0, terms(&["0xa", "0xb"]))]);
     assert_eq!(
         said,
-        Stated { name: "web-app".into(), group: Some("web-app".into()), pages: 2, open: Some(vec![terms(&["0xa", "0xb"]), terms(&["0xc"])]), supervisor: Some("0xa".into()), workers: Vec::new() }
+        Stated { name: "web-app".into(), group: Some("web-app".into()), pages: 2, open: Some(vec![terms(&["0xa", "0xb"]), terms(&["0xc"])]), supervisor: Some("0xa".into()), workers: Vec::new(), opened: Vec::new() }
     );
     assert_eq!(stated::refusal(&[said]), None);
 
@@ -751,6 +793,44 @@ fn an_open_project_says_its_pages_terminals_and_where_its_supervisor_is() {
     // And a project nobody is marked in names nobody.
     let unmarked = Pages::from_file(&one_tab(leaf_of("/b", "1.snap", worker()), 2));
     assert_eq!(Stated::of_open("p", None, &unmarked, &[(0, terms(&["0xw"]))]).supervisor, None);
+}
+
+/// Task 3491: the panes the file says the supervisor opened are said as the
+/// terminals behind them now -- workers and plain terminals alike.
+#[test]
+fn an_open_project_says_the_terminals_of_the_panes_the_supervisor_opened() {
+    let file = Snapshot {
+        name: "p".into(),
+        saved_at: 1,
+        group: None,
+        color: PaneColor::None,
+        windows: vec![Window { frame: None, front: 0, tabs: vec![tab(split(
+            seat_of("/a", "0.snap", chief()),
+            leaf_of("/b", "1.snap", worker()),
+            Axis::Horizontal,
+        ))] }],
+        next_scrollback: Some(2),
+        opened_by_supervisor: vec!["1.snap".into()],
+    };
+    let pages = Pages::from_file(&file);
+    let said = Stated::of_open("p", None, &pages, &[(0, terms(&["0xs", "0xp"]))]);
+    assert_eq!(said.supervisor, Some("0xs".into()));
+    assert_eq!(said.opened, terms(&["0xp"]));
+    assert_eq!(said.workers, Vec::<String>::new());
+    assert_eq!(stated::refusal(&[said]), None);
+
+    // A pane said to be opened by the supervisor that is on none of the
+    // project's pages is a statement that contradicts itself.
+    let off = Stated {
+        name: "p".into(),
+        group: None,
+        pages: 1,
+        open: Some(vec![terms(&["0xa"])]),
+        supervisor: None,
+        workers: Vec::new(),
+        opened: terms(&["0xb"]),
+    };
+    assert_eq!(stated::refusal(&[off]), Some(Refusal::OpenedOffPage("p".into(), "0xb".into())));
 }
 
 /// Task 1794: the supervisor's pane is the seat, as macOS writes it and as
@@ -791,6 +871,7 @@ fn what_the_core_would_refuse_is_found_before_it_is_said() {
         open,
         supervisor: supervisor.map(str::to_string),
         workers: terms(workers),
+        opened: Vec::new(),
     };
     let on = |t: &[&str]| Some(vec![terms(t)]);
     assert_eq!(stated::refusal(&[p("a", None, None, &[]), p("a", None, None, &[])]), Some(Refusal::SameName("a".into())));
@@ -1028,7 +1109,7 @@ fn one_pane_of_a_project_is_its_supervisors() {
     let cannot_tell = |cwd: &str, name: &str| SavedNode::Leaf(SavedLeaf { scrollback: name.into(), supervisor_seat: None, ..SavedLeaf::plain(cwd, Agent::Unknown) });
     let unknown = split(cannot_tell("/a", "0.snap"), cannot_tell("/b", "1.snap"), Axis::Horizontal);
     let screen = Screen { live: vec![Live { id: 0, window: 1, index: 0, selected: true, root: unknown, title: None }], frames: BTreeMap::new(), keeping_front: false };
-    let (after, _) = pages.saving("web-app", 2, None, PaneColor::None, Some(3), &screen);
+    let (after, _) = pages.saving("web-app", 2, None, PaneColor::None, Some(3), &screen, &BTreeSet::new());
     assert_eq!(supervisors(&after), ["1.snap"]);
 }
 
@@ -1195,8 +1276,9 @@ fn what_is_said_is_the_bytes_the_core_is_tested_on() {
             open: Some(vec![vec![id(0xa1), id(0xb1)], vec![id(0xb2)]]),
             supervisor: Some(id(0xa1)),
             workers: vec![id(0xb1), id(0xb2)],
+            opened: vec![id(0xb1), id(0xb2)],
         },
-        Stated { name: "notes".into(), group: None, pages: 1, open: None, supervisor: None, workers: Vec::new() },
+        Stated { name: "notes".into(), group: None, pages: 1, open: None, supervisor: None, workers: Vec::new(), opened: Vec::new() },
     ];
     assert_eq!(stated::refusal(&list), None);
     assert_eq!(
@@ -1250,7 +1332,7 @@ fn a_save_before_the_marks_are_taken_back_writes_what_the_file_had() {
     let pages = Pages::from_file(&file);
     let not_yet = split(marked("/a", "0.snap", None, None, None, None), marked("/b", "1.snap", None, None, None, None), Axis::Horizontal);
     let screen = Screen { live: vec![Live { id: 0, window: 1, index: 0, selected: true, root: not_yet, title: None }], frames: BTreeMap::new(), keeping_front: false };
-    let (_, written) = pages.saving("p", 2, None, PaneColor::None, Some(2), &screen);
+    let (_, written) = pages.saving("p", 2, None, PaneColor::None, Some(2), &screen, &BTreeSet::new());
     assert_eq!(written.windows[0].tabs[0].root, file.windows[0].tabs[0].root);
     // And it is the bytes: the file says the marks it said.
     let bytes = emit(&written).unwrap();
@@ -1265,7 +1347,7 @@ fn a_save_before_the_marks_are_taken_back_writes_what_the_file_had() {
         Axis::Horizontal,
     );
     let screen = Screen { live: vec![Live { id: 0, window: 1, index: 0, selected: true, root: told, title: None }], frames: BTreeMap::new(), keeping_front: false };
-    let (_, written) = pages.saving("p", 3, None, PaneColor::None, Some(2), &screen);
+    let (_, written) = pages.saving("p", 3, None, PaneColor::None, Some(2), &screen, &BTreeSet::new());
     let got: Vec<(Option<PaneColor>, Option<Workers>, Option<bool>)> =
         polter_projectfile::leaves(&written.windows[0].tabs[0].root).iter().map(|l| (l.color, l.workers, l.shielded)).collect();
     assert_eq!(got, vec![(Some(PaneColor::None), Some(Workers::Allowed), Some(false)), (Some(PaneColor::Pink), Some(Workers::Allowed), Some(false))]);
@@ -1279,7 +1361,7 @@ fn the_seat_moves_to_where_the_supervisor_is_and_stays_put_while_there_is_none()
     let pages = Pages::from_file(&file);
     let seats = |root: SavedNode| -> Vec<Option<bool>> {
         let screen = Screen { live: vec![Live { id: 0, window: 1, index: 0, selected: true, root, title: None }], frames: BTreeMap::new(), keeping_front: false };
-        let (_, written) = pages.saving("p", 2, None, PaneColor::None, Some(2), &screen);
+        let (_, written) = pages.saving("p", 2, None, PaneColor::None, Some(2), &screen, &BTreeSet::new());
         polter_projectfile::leaves(&written.windows[0].tabs[0].root).iter().map(|l| l.supervisor_seat).collect()
     };
     let nobody = |cwd: &str, snap: &str| marked(cwd, snap, None, Some(PaneColor::None), Some(Workers::Allowed), Some(false));
@@ -1305,7 +1387,7 @@ fn named_project(tabs: Vec<(SavedNode, Option<&str>)>) -> Pages {
         group: None,
         color: PaneColor::None,
         windows: vec![Window { frame: None, front: 0, tabs: tabs.into_iter().map(|(root, t)| Tab { root, title: t.map(str::to_string) }).collect() }],
-        next_scrollback: None,
+        next_scrollback: None, opened_by_supervisor: Vec::new(),
     })
 }
 
@@ -1324,7 +1406,7 @@ fn a_save_writes_the_name_somebody_gave_the_tab() {
         frames: BTreeMap::new(),
         keeping_front: false,
     };
-    let (_, file) = pages.saving("p", 2, None, PaneColor::None, None, &screen);
+    let (_, file) = pages.saving("p", 2, None, PaneColor::None, None, &screen, &BTreeSet::new());
     assert_eq!(tab_names(&file), vec![Some("web".to_string()), None]);
     // And it is in the bytes, where the format puts it.
     assert!(emit(&file).unwrap().contains(r#""agent":{"kind":"none"}},"title":"web"}"#));
@@ -1346,13 +1428,13 @@ fn a_save_before_the_name_is_put_back_writes_what_the_file_had() {
         frames: BTreeMap::new(),
         keeping_front: false,
     };
-    let (after, file) = pages.saving("p", 2, None, PaneColor::None, None, &screen);
+    let (after, file) = pages.saving("p", 2, None, PaneColor::None, None, &screen, &BTreeSet::new());
     // The tab's own name; a pane's chosen name in a tab that had none (what
     // Windows makes of it); and nothing for a tab nobody named.
     assert_eq!(tab_names(&file), vec![Some("web".to_string()), Some("dev server".to_string()), None]);
     // A name said now beats the file's.
     let renamed = Screen { live: vec![Live { title: Some("api".into()), ..screen.live[0].clone() }], ..screen.clone() };
-    let (_, file) = after.saving("p", 3, None, PaneColor::None, None, &renamed);
+    let (_, file) = after.saving("p", 3, None, PaneColor::None, None, &renamed, &BTreeSet::new());
     assert_eq!(tab_names(&file)[0].as_deref(), Some("api"));
 }
 
@@ -1360,7 +1442,7 @@ fn a_save_before_the_name_is_put_back_writes_what_the_file_had() {
 fn a_page_that_is_not_open_keeps_its_name() {
     let pages = named_project(vec![(leaf("/a", "0.snap"), Some("web")), (leaf("/b", "1.snap"), None)]);
     let screen = Screen { live: vec![Live { root: leaf("/b", "1.snap"), ..live(1, 1, 0, true, "/b") }], frames: BTreeMap::new(), keeping_front: false };
-    let (_, file) = pages.saving("p", 2, None, PaneColor::None, None, &screen);
+    let (_, file) = pages.saving("p", 2, None, PaneColor::None, None, &screen, &BTreeSet::new());
     assert_eq!(tab_names(&file), vec![Some("web".to_string()), None]);
 }
 
@@ -1654,7 +1736,7 @@ fn two_supervisors_panes_save_as_one_seat() {
         group: Some("g".into()),
         color: PaneColor::None,
         windows: vec![Window { frame: None, front: 0, tabs: vec![tab(split(seat_of("/a", "0.snap", Agent::Unknown), leaf_of("/c", "1.snap", Agent::Unknown), Axis::Horizontal))] }],
-        next_scrollback: Some(2),
+        next_scrollback: Some(2), opened_by_supervisor: Vec::new(),
     };
     let pages = Pages::from_file(&file);
     let id = pages.page_ids()[0];
@@ -1663,7 +1745,7 @@ fn two_supervisors_panes_save_as_one_seat() {
         frames: BTreeMap::new(),
         keeping_front: false,
     };
-    let (_, written) = pages.saving("p", 2, Some("g".into()), PaneColor::None, Some(2), &screen);
+    let (_, written) = pages.saving("p", 2, Some("g".into()), PaneColor::None, Some(2), &screen, &BTreeSet::new());
     let seats = written.windows.iter().flat_map(|w| &w.tabs).flat_map(|t| polter_projectfile::leaves(&t.root)).filter(|l| l.supervisor_seat == Some(true)).count();
     assert_eq!(seats, 1);
     assert_eq!(polter_projectfile::leaves(&written.windows[0].tabs[0].root)[1].supervisor_seat, Some(true));

@@ -1,0 +1,33 @@
+# 第二片冻结清单（任务 #3498：CSV 编辑 / 无损重写）
+
+- 冻结日期：2026-11-27
+- 树：worktree `wt-3498`，HEAD `6164ea8261402ecfca82a39f8b08ea735940af01`
+- 第一批 `tools/build-preview-batch1/FROZEN.txt` **原样保留**；本文件是它之后的增量，
+  下列文件的旧哈希由本文件取代。未 add/commit（提交由总管统一做）。
+- 重跑：
+  ```sh
+  node --test tools/csv-preview/scan.test.cjs tools/csv-preview/save.test.cjs
+  node --test --test-name-pattern=zz-nothing-matches tools/csv-preview/save.test.cjs
+  python3 tools/the-preview-pages-are-read-only.py
+  python3 tools/every-shipped-plugin-string-has-chinese.py
+  python3 tools/the-files-a-plugin-names-can-be-started.py
+  zig fmt --check src/build/GhosttyResources.zig
+  ```
+
+## 改动的文件
+
+```
+561c26931df000716421468b89efcf29d31ef501389a716919a06949cab3cefe  plugins/view-csv/i18n/zh-Hans.json
+f28c9351d1b5e1a5ccdf64b2f12b9b28408f8ba998161f679f7fe3dc641056d1  plugins/view-csv/page/index.html
+06679dedb57c7ca01f258f92e6b69d26215a0c858fe1270c1470b092c7d2ab22  plugins/view-csv/page/scan.js
+8be221068f30b53b9873d8d62c793a2e34d829bd7b30fc297eae099a899c7b22  plugins/view-csv/plugin.json
+5ab5efaf2014ce08cf2d8ee1cb9082a0cf505abb38cc1cad7e5c154692ab2c13  tools/the-preview-pages-are-read-only.py
+```
+
+## 新增的文件
+
+```
+56db16ac46cd8b500e4514802655b6b04996d96b4ec4528778aa49c300f32759  plugins/view-csv/page/save-model.js
+53bd0ccbda2bbf5af52e164afa68960decfd04ce69839f9d0579dfbb70725fa5  tools/csv-preview/save.test.cjs
+1eeaf8dd977769b29a8c57bc5b3794bdbd31fdfa58788fb59feb0aa291167e47  tools/build-preview-batch2/SAVE-DESIGN.md
+```

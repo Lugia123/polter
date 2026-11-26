@@ -948,9 +948,25 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         }
     }
 
-    /// Closes the current window (including any other tabs) immediately and without
-    /// confirmation. This will setup proper undo state so the action can be undone.
+    /// Closes the current window (including any other tabs) immediately and
+    /// without confirmation. This will setup proper undo state so the action
+    /// can be undone.
+    ///
+    /// **A control room tab in the same group is asked about first**
+    /// (task 3492): closing this window closes every tab in the group,
+    /// including its one live preview page. The pre-check is the control
+    /// room's own leave guard; Cancel leaves **everything** untouched --
+    /// the undo registration below has not run yet.
     func closeWindowImmediately() {
+        guard let window else { return }
+        let control = (window.tabGroup?.windows ?? [window])
+            .compactMap { $0.windowController as? ControlRoomController }
+            .first
+        guard let control else { return closeWindowImmediatelyNow() }
+        control.model.leaveWorkdirs(then: { [weak self] in self?.closeWindowImmediatelyNow() })
+    }
+
+    private func closeWindowImmediatelyNow() {
         guard let window = window else { return }
 
         cancelPendingInitialPresentation()
@@ -1115,6 +1131,19 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     }
 
     static private func closeAllWindowsImmediately() {
+        // **One question for the whole operation, before any window goes**
+        // (task 3492): a "Close All Windows" that cancelled at the control
+        // room after closing the terminals would have left half the request
+        // done. The control room's guard is the same one every other close
+        // entry uses.
+        if let control = ControlRoomController.shared {
+            control.model.leaveWorkdirs(then: { closeAllWindowsImmediatelyNow() })
+            return
+        }
+        closeAllWindowsImmediatelyNow()
+    }
+
+    static private func closeAllWindowsImmediatelyNow() {
         let undoManager = (NSApp.delegate as? AppDelegate)?.undoManager
         undoManager?.beginUndoGrouping()
         all.forEach { $0.closeWindowImmediately() }

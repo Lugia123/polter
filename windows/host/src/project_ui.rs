@@ -746,7 +746,7 @@ mod tests {
                     title: None,
                 }],
             }],
-            next_scrollback: None,
+            next_scrollback: None, opened_by_supervisor: Vec::new(),
         }
     }
 
@@ -861,7 +861,7 @@ mod tests {
             group: None,
             color: crate::project::PaneColor::None,
             windows: vec![Window { frame: None, front: 0, tabs: vec![Tab::unnamed(saved)] }],
-            next_scrollback: None,
+            next_scrollback: None, opened_by_supervisor: Vec::new(),
         };
 
         let dir = std::env::temp_dir().join(format!("polter-project-ui-rs-{}", std::process::id()));

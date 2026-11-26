@@ -39,6 +39,11 @@ enum ProjectLink {
         /// supervisor. Empty when there are none or the project is not
         /// open.
         let workers: [String]
+        /// The terminals in every pane the file says the supervisor opened
+        /// -- workers and plain terminals alike (task 3491). Empty when
+        /// there are none, the project is not open, or the file is from
+        /// before it said.
+        let opened: [String]
     }
 
     /// A terminal's number as the core writes it: `0x` and sixteen hex
@@ -70,7 +75,8 @@ enum ProjectLink {
                 out += "null"
             }
             out += ",\"supervisor\":" + (project.supervisor.map(quoted) ?? "null")
-            out += ",\"workers\":[" + project.workers.map(quoted).joined(separator: ",") + "]}"
+            out += ",\"workers\":[" + project.workers.map(quoted).joined(separator: ",") + "]"
+            out += ",\"opened\":[" + project.opened.map(quoted).joined(separator: ",") + "]}"
         }
         out += "]"
         if !unreadable.isEmpty {
@@ -264,6 +270,13 @@ enum ProjectLink {
         /// supervisor's own split is opened by it and is not a worker's
         /// pane (#1498).
         let workerOf: String?
+        /// The terminal whose agent opened this one, in this run (the
+        /// snapshot's `who.opened_by`); nil for the person's own pane and
+        /// before this run. **Not a worker mark**: it is every pane an
+        /// agent opened, plain terminals and workers alike, and it is what
+        /// the file keeps so those panes still close with the supervisor
+        /// after a restart (task 3491).
+        let openedBy: String?
     }
 
     /// What a save writes of a pane, given what the core says of its
@@ -298,8 +311,8 @@ enum ProjectLink {
         return terminal == steward
     }
 
-    static func pane(_ who: Who?, supervisor: String?) -> (agent: ProjectAgent, bySupervisor: Bool) {
-        guard let who else { return (.unknown, false) }
+    static func pane(_ who: Who?, supervisor: String?) -> (agent: ProjectAgent, bySupervisor: Bool, openedBySupervisor: Bool) {
+        guard let who else { return (.unknown, false, false) }
         let agent: ProjectAgent
         switch who.kind {
         case .unknown: agent = .unknown
@@ -307,7 +320,11 @@ enum ProjectLink {
         case .agent:
             agent = .agent(role: who.role ?? "", cli: who.cli ?? "", session: who.session ?? "", supervisor: false)
         }
-        return (agent, supervisor != nil && who.workerOf == supervisor)
+        // The worker mark and the opened mark are two: a worker is placed
+        // with the supervisor's workers when it comes back, a plain
+        // terminal is not -- and both close with it (`src/Project.zig`).
+        return (agent, supervisor != nil && who.workerOf == supervisor,
+                supervisor != nil && who.openedBy == supervisor)
     }
 
     /// What the core last said. Kept here, where the control room's views

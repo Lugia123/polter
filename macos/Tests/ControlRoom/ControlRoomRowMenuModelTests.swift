@@ -100,6 +100,24 @@ struct ControlRoomRowMenuModelTests {
             snapshot["groups"] = groups
             core.say(try #require(String(bytes: try JSONSerialization.data(withJSONObject: snapshot), encoding: .utf8)))
         }
+
+        /// The snapshot again, with `group`'s supervisor closing `ids` with
+        /// it (task 3491); `nil` takes the key away, as a core before it
+        /// said it.
+        func setAlsoCloses(_ group: String, to ids: [String]?) throws {
+            var snapshot = try #require(try JSONSerialization.jsonObject(with: Data(core.json.utf8)) as? [String: Any])
+            var groups = try #require(snapshot["groups"] as? [[String: Any]])
+            let i = try #require(groups.firstIndex { $0["name"] as? String == group })
+            var supervisor = try #require(groups[i]["supervisor"] as? [String: Any])
+            if let ids {
+                supervisor["also_closes"] = ids
+            } else {
+                supervisor.removeValue(forKey: "also_closes")
+            }
+            groups[i]["supervisor"] = supervisor
+            snapshot["groups"] = groups
+            core.say(try #require(String(bytes: try JSONSerialization.data(withJSONObject: snapshot), encoding: .utf8)))
+        }
     }
 
     // MARK: Which state
@@ -403,15 +421,56 @@ struct ControlRoomRowMenuModelTests {
         #expect(rig.sent.isEmpty)
     }
 
-    /// Yes closes the terminal the menu caught, once; the group, its tasks
-    /// and its workers are sent no act at all.
-    @Test func closingTheSupervisorClosesThatTerminalOnce() throws {
+    /// Yes closes the terminal the menu caught and the panes the core says
+    /// go with it (task 3491), each once; the group and its tasks are sent
+    /// no act at all.
+    @Test func closingTheSupervisorClosesItAndThePanesItOpened() throws {
         let rig = try Rig()
+        try rig.setAlsoCloses("web-app", to: ["0x00000000000000b1", "0x00000000000000b2"])
         rig.answers = [true]
         rig.model.choose("close_supervisor", on: try rig.row("web-app"))
-        #expect(rig.asked.count == 1, "one question; the close itself asks none")
+        #expect(rig.asked.count == 1, "one question; the closes themselves ask none")
+        #expect(rig.closed == ["0x00000000000000a1", "0x00000000000000b1", "0x00000000000000b2"])
+        #expect(rig.sent.isEmpty, "no group act: the group and its tasks stay")
+        // The one question says how many go with it.
+        #expect(rig.asked.last?.alert.informativeText.contains("2") == true)
+    }
+
+    /// No panes named -- a core before it said, or a supervisor that opened
+    /// none -- closes the supervisor alone.
+    @Test func aSupervisorWithNoPanesNamedClosesAlone() throws {
+        let rig = try Rig()
+        try rig.setAlsoCloses("web-app", to: nil)
+        rig.answers = [true]
+        rig.model.choose("close_supervisor", on: try rig.row("web-app"))
         #expect(rig.closed == ["0x00000000000000a1"])
-        #expect(rig.sent.isEmpty, "no group act: its tasks and workers stay")
+    }
+
+    /// **The core is asked again before anything is closed** (task 3491): a
+    /// pane that left the list while the question was up -- handed over,
+    /// held, shielded, or gone -- is left where it is.
+    @Test func aPaneThatLeftTheListWhileAskedIsNotClosed() throws {
+        let rig = try Rig()
+        try rig.setAlsoCloses("web-app", to: ["0x00000000000000b1", "0x00000000000000b2"])
+        rig.model.effects.ask = { [unowned rig] _, answer in
+            // b1 is somebody else's by the time the person says yes.
+            try? rig.setAlsoCloses("web-app", to: ["0x00000000000000b2"])
+            answer(true)
+        }
+        rig.model.choose("close_supervisor", on: try rig.row("web-app"))
+        #expect(rig.closed == ["0x00000000000000a1", "0x00000000000000b2"])
+    }
+
+    /// The panes are the ones the row was drawn with: one named in the
+    /// snapshot later is not closed on a question that did not name it.
+    @Test func aPaneNamedAfterTheRowWasDrawnIsNotClosed() throws {
+        let rig = try Rig()
+        try rig.setAlsoCloses("web-app", to: [])
+        let row = try rig.row("web-app")
+        try rig.setAlsoCloses("web-app", to: ["0x00000000000000b1"])
+        rig.answers = [true]
+        rig.model.choose("close_supervisor", on: row)
+        #expect(rig.closed == ["0x00000000000000a1"])
     }
 
     /// The supervisor changed while the question was up: the terminal named

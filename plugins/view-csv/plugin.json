@@ -1,0 +1,15 @@
+{
+  "key": "view-csv",
+  "name": "Table",
+  "version": "1.0.0",
+  "description": "Shows a CSV or TSV file as a table: the bytes come through the preview bridge, the encoding is detected or chosen by hand, and the rows are drawn in a window of their own with sorting and filtering that change the view and never the file. A UTF-8 file that the core allows to be edited can be edited a cell at a time; the page asks the core what a save would write, shows what changed, and only the host's own confirmation writes it. Other encodings, mixed line endings and files over the editor's limit are shown read-only with the reason. The scanner is lossless -- a save carries the draft, and a record nobody touched is the same bytes it was -- and a file with no changes is never proposed at all.",
+
+  "preview": {
+    "extensions": [".csv", ".tsv"],
+    "render": "page",
+    "page": "page/index.html",
+    "reads": "file",
+    "edits": true,
+    "priority": 60
+  }
+}

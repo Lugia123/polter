@@ -205,9 +205,24 @@ final class ProjectSession: ProjectBindingHolder, ProjectMoveFollower {
     /// Who is in each pane, as the core's latest snapshot says
     /// (`terminals[].who`), and whether the project's supervisor opened it
     /// (`ProjectLink.pane` has the rule). Read once for a whole save.
-    private func whoIsInPane() -> (Ghostty.SurfaceView) -> (agent: ProjectAgent, bySupervisor: Bool, seat: Bool) {
+    /// What a save writes of one pane: who is in it, whether the
+    /// supervisor opened it as a worker, whether the supervisor opened it at
+    /// all (task 3491), and whether it is the supervisor's seat.
+    private struct PaneSaid {
+        let agent: ProjectAgent
+        let bySupervisor: Bool
+        let openedBySupervisor: Bool
+        let seat: Bool
+    }
+
+    private func whoIsInPane() -> (Ghostty.SurfaceView) -> PaneSaid {
         guard let ghostty = liveMembers.first?.controller.ghostty else {
-            return { view in (.unknown, false, ProjectLink.seat(supervisor: view.poltergeistRole == .supervisor, terminal: nil, group: self.group, steward: nil)) }
+            return { view in
+                PaneSaid(
+                    agent: .unknown, bySupervisor: false, openedBySupervisor: false,
+                    seat: ProjectLink.seat(
+                        supervisor: view.poltergeistRole == .supervisor, terminal: nil, group: self.group, steward: nil))
+            }
         }
         let latest = ControlRoomFeed.shared(ghostty).latest
         var said: [String: ProjectLink.Who] = [:]
@@ -220,7 +235,8 @@ final class ProjectSession: ProjectBindingHolder, ProjectMoveFollower {
             case .agent: kind = .agent
             }
             said[terminal.id] = ProjectLink.Who(
-                kind: kind, role: who.role, cli: who.cli, session: who.session, workerOf: who.worker_of)
+                kind: kind, role: who.role, cli: who.cli, session: who.session,
+                workerOf: who.worker_of, openedBy: who.opened_by)
         }
         let supervisor = stated?.supervisor
         // Who the group's supervisor is now, as the core says (task 1831).
@@ -231,7 +247,9 @@ final class ProjectSession: ProjectBindingHolder, ProjectMoveFollower {
             let pane = ProjectLink.pane(terminal.flatMap { said[$0] }, supervisor: supervisor)
             let seat = ProjectLink.seat(
                 supervisor: view.poltergeistRole == .supervisor, terminal: terminal, group: group, steward: steward)
-            return (pane.agent, pane.bySupervisor, seat)
+            return PaneSaid(
+                agent: pane.agent, bySupervisor: pane.bySupervisor,
+                openedBySupervisor: pane.openedBySupervisor, seat: seat)
         }
     }
 
@@ -274,10 +292,20 @@ final class ProjectSession: ProjectBindingHolder, ProjectMoveFollower {
                 title: member.controller.titleOverride ?? "")
         }
         let taken = ProjectPages.taken(frames: frames, closing: closing, opening: opening > 0)
+        // What the save was told of each pane, and the panes the supervisor
+        // opened among them (task 3491): those names go with the file, so
+        // closing the supervisor after a restart closes their terminals.
+        let pane = whoIsInPane()
+        var opened: Set<String> = []
+        let who: (Ghostty.SurfaceView, String) -> (agent: ProjectAgent, bySupervisor: Bool, seat: Bool) = { view, name in
+            let said = pane(view)
+            if said.openedBySupervisor, !name.isEmpty { opened.insert(name) }
+            return (said.agent, said.bySupervisor, said.seat)
+        }
         pages = try store.save(
             name: name, group: group, color: color, pages: pages,
             tabs: .init(open: open, frames: taken.frames, keepingFront: taken.keepingFront),
-            who: whoIsInPane(), keeping: keeping).pages
+            who: who, openedBySupervisor: { opened }, keeping: keeping).pages
         // Also when nothing was written: what changed may be only a
         // window's title, which is what the settings window calls the
         // project's tab by.
@@ -327,7 +355,14 @@ final class ProjectSession: ProjectBindingHolder, ProjectMoveFollower {
     /// The panes the supervisor opened are the ones the file marks: after a
     /// restart the core has forgotten who opened what, and this is how it
     /// is told again (`dev-docs/poltergeist/projects.md`, section 9).
-    var stated: (open: [[String]], supervisor: String?, workers: [String])? {
+    struct Stated {
+        let open: [[String]]
+        let supervisor: String?
+        let workers: [String]
+        let opened: [String]
+    }
+
+    var stated: Stated? {
         let order = pages.pageIDs
         let live = liveMembers.sorted {
             (order.firstIndex(of: $0.page) ?? .max) < (order.firstIndex(of: $1.page) ?? .max)
@@ -344,10 +379,11 @@ final class ProjectSession: ProjectBindingHolder, ProjectMoveFollower {
                 }
             }
         }
-        return (
-            live.map { $0.controller.surfaceTree.compactMap(ControlRoomLender.terminal(of:)) },
-            pages.supervisorPane.flatMap { terminals(named: [$0]).first },
-            terminals(named: pages.workerPanes))
+        return Stated(
+            open: live.map { $0.controller.surfaceTree.compactMap(ControlRoomLender.terminal(of:)) },
+            supervisor: pages.supervisorPane.flatMap { terminals(named: [$0]).first },
+            workers: terminals(named: pages.workerPanes),
+            opened: terminals(named: pages.openedPanes))
     }
 
     // MARK: Tabs saved as a project

@@ -28,7 +28,7 @@ struct TasksTests {
         #expect(opened[0].bold)
         let d = opened[0].detail!
         #expect(same(d.log.filter { if case .gap = $0 { return true } else { return false } }.count, 2))
-        if case let .event(_, _, _, last)? = d.log.last { #expect(last) } else { Issue.record("the last line is an event") }
+        if case let .event(_, _, _, last, _, _, _)? = d.log.last { #expect(last) } else { Issue.record("the last line is an event") }
         #expect(same(d.said.count, 4))
         // c is no longer among them: it is at the strip's right (#2083).
         #expect(same(t.hints.count, 3))
@@ -190,6 +190,146 @@ struct TasksTests {
         let t = try T.decode(open())
         #expect(t.goal_lines == [t.goal])
         #expect(t.missing == [])
+    }
+
+    /// #3500: record v2's keys, read whole -- the task's own channel and
+    /// the public mentions are two lists, and the timeline carries its
+    /// reason and whether a dispatch reached.
+    @Test func recordV2IsReadWithTheChannelAndTheMentionsApart() throws {
+        let t = try T.decode(fixture("tasks-v2"))
+        #expect(t.missing == [])
+        let d = try #require(t.open.first { $0.id == 3500 }?.detail)
+        #expect(d.record_v2 && !d.isLegacy)
+        #expect(d.body_source == "task" && d.body.contains("真实任务原文"))
+        #expect(d.acceptance == "双端都能打开详情；旧任务不出现伪造的原文；频道能往前翻页。")
+        #expect(d.creator == "总管")
+        #expect(d.related.map(\.id) == [3499, 3480])
+        #expect(d.related.map(\.state) == ["open", "closed"])
+        #expect(d.dispatches.count == 2)
+        #expect(d.dispatches[0].sent && d.dispatches[0].why.isEmpty)
+        #expect(!d.dispatches[1].sent && d.dispatches[1].why == "NoAgent")
+        #expect(d.channel.map(\.seq) == [4101, 4102])
+        #expect(d.channel_visible == true && d.channel_more)
+        #expect(d.said.count == 1 && d.said[0].text.contains("#3500"))
+        #expect(!d.channel.contains { $0.text == d.said[0].text })
+        let events = d.log.compactMap { line -> (String?, Bool?)? in
+            if case let .event(_, _, _, _, reason, _, sent) = line { return (reason, sent) }
+            return nil
+        }
+        #expect(events.contains { $0.0 == "等 3499 冻结契约" })
+        #expect(events.filter { $0.1 == false }.count == 1)
+    }
+
+    /// #3500: a channel that is not yours is a third reading, not empty.
+    @Test func aChannelThatIsNotYoursIsNeitherEmptyNorAbsent() throws {
+        let hidden = replaced(try fixture("tasks-v2"), "\"channel_visible\": true", "\"channel_visible\": false")
+        let d = try #require(try T.decode(hidden).open.first { $0.id == 3500 }?.detail)
+        #expect(d.channel_visible == false)
+    }
+
+    /// #3500: a v2 core's old task says what is not recorded, and its real
+    /// channel is still there.
+    @Test func aV2LegacyTaskKeepsWhatItsRecordsHave() throws {
+        let t = try T.decode(fixture("tasks-v2-legacy"))
+        #expect(t.missing == [])
+        let d = try #require(t.closed.first?.detail)
+        #expect(d.record_v2 && d.isLegacy)
+        #expect(d.acceptance.isEmpty && d.creator.isEmpty && d.dispatches.isEmpty && d.related.isEmpty)
+        #expect(d.channel.count == 2 && d.channel_visible == true && !d.channel_more)
+    }
+
+    /// #3500: an answer from a core before record v2 has none of the keys:
+    /// that is compatibility, not absence.
+    @Test func aCoreBeforeRecordV2IsStillTheOldPage() throws {
+        let d = try #require(try T.decode(open()).open.compactMap(\.detail).first)
+        #expect(!d.record_v2)
+        #expect(d.channel_visible == nil)
+        #expect(d.acceptance.isEmpty && d.dispatches.isEmpty && d.channel.isEmpty)
+    }
+
+    /// #3500: the channel's cursor and size go in the request only while
+    /// paging; the chips are laid in rows that fit.
+    @Test func theChannelCursorAndTheChipsAreThePagesOwn() {
+        #expect(T.request(group: "g", openTask: 3500, closed: false, selected: 3500, channelBefore: 4098, channelLimit: 30)
+                == "{\"page\":\"tasks\",\"group\":\"g\",\"open_task\":3500,\"selected\":3500,\"closed\":false,\"channel_before\":4098,\"channel_limit\":30}")
+        #expect(T.request(group: "g", openTask: 3500, closed: false) == "{\"page\":\"tasks\",\"group\":\"g\",\"open_task\":3500,\"closed\":false}")
+        let rel = [T.Related(id: 1, title: "a", state: "open"),
+                   T.Related(id: 2, title: "b", state: "open"),
+                   T.Related(id: 3, title: "c", state: "closed")]
+        let each: (String) -> CGFloat = { CGFloat($0.count) * 10 }
+        let rows = T.relatedRows(rel, width: 120, measure: each)
+        #expect(rows.map { $0.map(\.id) } == [[1, 2], [3]])
+        #expect(T.relatedRows(rel, width: 1000, measure: each).map { $0.map(\.id) } == [[1, 2, 3]])
+        #expect(T.sentWord(true) != T.sentWord(false))
+        #expect(T.whyWord("NoAgent") != "NoAgent")
+        #expect(T.whyWord("SomeNewCode") == "SomeNewCode")
+    }
+
+    // ------------------------------------------------ channel pages
+    // #3500: the same cases as the Windows host's `ChannelPages` tests --
+    // a page boundary, an older page in front, new messages at the end, a
+    // stale page after a task switch, and a channel not yours to see.
+
+    static func line(_ seq: UInt64) -> T.ChannelLine {
+        T.ChannelLine(seq: seq, at: "", who: "", text: "m\(seq)")
+    }
+    static func page(_ seqs: [UInt64], more: Bool) -> [T.ChannelLine] {
+        seqs.map(line)
+    }
+    static func seqs(_ p: T.ChannelPages) -> [UInt64] { p.entries.map(\.seq) }
+
+    @Test func aChannelPageBoundaryIsKeptOnceAndAnOlderPageGoesInFront() {
+        var p = T.ChannelPages()
+        p.reset(to: 7)
+        p.merge(task: 7, visible: true, page: Self.page([5, 6, 7], more: true), pageMore: true, older: false)
+        #expect(Self.seqs(p) == [5, 6, 7] && p.more)
+        // 5 is on both pages: it is kept once, and the older page is first.
+        p.merge(task: 7, visible: true, page: Self.page([3, 4, 5], more: true), pageMore: true, older: true)
+        #expect(Self.seqs(p) == [3, 4, 5, 6, 7] && p.more)
+        // The oldest page: no more, and a later newest page does not undo it.
+        p.merge(task: 7, visible: true, page: Self.page([1, 2, 3], more: false), pageMore: false, older: true)
+        #expect(Self.seqs(p) == [1, 2, 3, 4, 5, 6, 7] && !p.more)
+        p.merge(task: 7, visible: true, page: Self.page([6, 7, 8], more: true), pageMore: true, older: false)
+        #expect(Self.seqs(p) == [1, 2, 3, 4, 5, 6, 7, 8] && !p.more)
+    }
+
+    @Test func newMessagesAreAddedAtTheEndOfTheChannel() {
+        var p = T.ChannelPages()
+        p.reset(to: 7)
+        p.merge(task: 7, visible: true, page: Self.page([1, 2, 3], more: false), pageMore: false, older: false)
+        p.merge(task: 7, visible: true, page: Self.page([2, 3, 4], more: true), pageMore: true, older: false)
+        #expect(Self.seqs(p) == [1, 2, 3, 4] && p.more)
+    }
+
+    @Test func aPageForATaskNoLongerOpenIsDropped() {
+        var p = T.ChannelPages()
+        p.reset(to: 7)
+        p.merge(task: 7, visible: true, page: Self.page([1, 2, 3], more: false), pageMore: false, older: false)
+        p.reset(to: 8)
+        #expect(p.entries.isEmpty && !p.more)
+        p.merge(task: 7, visible: true, page: Self.page([4, 5], more: true), pageMore: true, older: true)
+        #expect(p.entries.isEmpty)
+        p.merge(task: 8, visible: true, page: Self.page([9, 10], more: false), pageMore: false, older: false)
+        #expect(Self.seqs(p) == [9, 10])
+    }
+
+    @Test func aChannelThatIsNotYoursIsEmptyWithNoOlderControl() {
+        var p = T.ChannelPages()
+        p.reset(to: 7)
+        p.merge(task: 7, visible: true, page: Self.page([1, 2], more: true), pageMore: true, older: false)
+        p.merge(task: 7, visible: false, page: [], pageMore: false, older: false)
+        #expect(p.entries.isEmpty && !p.more)
+        // Access coming back starts afresh; it is not "the history ended".
+        p.merge(task: 7, visible: true, page: Self.page([0], more: true), pageMore: true, older: true)
+        #expect(Self.seqs(p) == [0] && p.more)
+    }
+
+    @Test func aPageFromACoreBeforeTheKeyChangesNothing() {
+        var p = T.ChannelPages()
+        p.reset(to: 7)
+        p.merge(task: 7, visible: true, page: Self.page([1], more: false), pageMore: false, older: false)
+        p.merge(task: 7, visible: nil, page: Self.page([2], more: true), pageMore: true, older: false)
+        #expect(Self.seqs(p) == [1] && !p.more)
     }
 }
 

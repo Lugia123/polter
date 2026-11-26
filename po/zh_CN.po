@@ -2713,6 +2713,33 @@ msgstr "经过"
 msgid "What the group said about #{1}"
 msgstr "群里提到 #{1} 的消息"
 
+msgid "Acceptance"
+msgstr "验收标准"
+
+msgid "Made by"
+msgstr "建立者"
+
+msgid "Related tasks"
+msgstr "关联任务"
+
+msgid "What was sent"
+msgstr "派单记录"
+
+msgid "This task's channel"
+msgstr "任务频道"
+
+msgid "This channel is not yours to read"
+msgstr "这个频道不是你可读的"
+
+msgid "Older messages are in the record"
+msgstr "更早的消息在记录里"
+
+msgid "Sent it to {1}"
+msgstr "已发送给 {1}"
+
+msgid "Could not send it to {1}"
+msgstr "发送给 {1} 失败"
+
 #: src/poltergeist/TaskPage.zig:178 src/poltergeist/ResourcePage.zig:263
 #: windows/control-room/src/lend.rs:442 windows/control-room/src/list.rs:161
 msgid "Supervisor"
@@ -6117,13 +6144,26 @@ msgstr "接管"
 msgid "Close the supervisor terminal of {}?"
 msgstr "关闭 {} 这个群的总管终端？"
 
-#: windows/control-room/src/confirm.rs:45
+#: windows/control-room/src/confirm.rs:44
 msgid ""
 "The supervisor that is running will end. The group's record, its tasks and "
 "its workers are kept."
 msgstr "正在运行的总管会结束。群的记录、任务和 worker 都保留。"
 
 #: windows/control-room/src/confirm.rs:46
+msgid ""
+"The supervisor that is running will end, and the terminal it opened will "
+"close with it. The group's record and its tasks are kept."
+msgstr "正在运行的总管会结束，它打开的 1 个终端也会一起关闭。群的记录和任务都保留。"
+
+#: windows/control-room/src/confirm.rs:49
+#, rust-format
+msgid ""
+"The supervisor that is running will end, and the {} terminals it opened "
+"will close with it. The group's record and its tasks are kept."
+msgstr "正在运行的总管会结束，它打开的 {} 个终端也会一起关闭。群的记录和任务都保留。"
+
+#: windows/control-room/src/confirm.rs:52
 msgid "Close Supervisor"
 msgstr "关闭总管"
 
@@ -7142,6 +7182,67 @@ msgstr "带队"
 msgid "Squad seat matrix ({} seats · adaptive)"
 msgstr "小队协同席位矩阵（{} 席位 · 动态适应）"
 
+# Task 3500: the record v2 detail's own words.
+msgid "Not saved"
+msgstr "未保存"
+
+msgid "Not filled in"
+msgstr "未填写"
+
+msgid "No dispatch yet"
+msgstr "还没有派过指令"
+
+msgid "Sent"
+msgstr "已发送"
+
+msgid "Not sent"
+msgstr "发送失败"
+
+msgid "the person is at the keyboard"
+msgstr "人在键盘前"
+
+msgid "a half-typed line is in the terminal"
+msgstr "终端里有一句没发出去的话"
+
+msgid "no agent is in the terminal"
+msgstr "终端里没有 agent"
+
+msgid "a permission box is on its screen"
+msgstr "屏幕上有一个权限确认框"
+
+msgid "it is not at its prompt"
+msgstr "它没有停在提示符"
+
+msgid "the agent is busy"
+msgstr "agent 正忙"
+
+msgid "Related tasks"
+msgstr "关联任务"
+
+msgid "Reason"
+msgstr "原因"
+
+msgid "Conclusion"
+msgstr "结论"
+
+msgid "You cannot see this task's channel"
+msgstr "你看不到这个任务的频道"
+
+msgid "No messages in this channel yet"
+msgstr "这个频道还没有消息"
+
+msgid "Creator"
+msgstr "创建者"
+
+msgid "Old task: no stored original or acceptance. The text below is what its records have; dispatch history and the close conclusion were not saved."
+msgstr "旧任务：没有保存任务原文和验收标准。下面显示的是它记录里已有的内容；派单历史和关单结论没有保存。"
+
+msgid "Older"
+msgstr "更早"
+
+msgid "Start of history"
+msgstr "已到最早"
+
 #: windows/control-room/src/tasks_scene.rs:372
 #, rust-format
 msgid "Tokens used ({})"
@@ -7567,3 +7668,11 @@ msgstr "任务 %1$d 张（开着 %2$d）· 群记录 %3$@"
 
 #~ msgid "Result limit reached"
 #~ msgstr "结果数量已达上限"
+
+#: windows/host/src/preview_page.rs
+msgid "Write these changes?"
+msgstr "写入这些改动？"
+
+#: windows/host/src/preview_page.rs
+msgid "Polter checks the file again before writing."
+msgstr "Polter 在写入前会再核对一次文件。"

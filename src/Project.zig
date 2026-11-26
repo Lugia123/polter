@@ -35,7 +35,7 @@
 //! this file makes the bytes there from values written out in its tests,
 //! and the other two only read them and compare (`test/project-format/README.md`).
 //!
-//! A file is one of three formats.
+//! A file is one of four formats.
 //!
 //! **Format 1** (no `format` key) is what was written while a project was
 //! one tab: `name`, `saved_at`, `root` (that tab's tree), `next_scrollback`.
@@ -46,11 +46,15 @@
 //! after `by_supervisor`; a format 2 file's seat is the pane whose agent is
 //! the supervisor. It is never written.
 //!
-//! **Format 3** (task 1699) is what is written, always, in this order and
+//! **Format 3** (task 1699) is format 4 below without
+//! `opened_by_supervisor`. It is never written.
+//!
+//! **Format 4** (task 3491) is what is written, always, in this order and
 //! with no space anywhere:
 //!
-//!     {"format":3,"name":S,"saved_at":I,"root":{"kind":"moved-to-windows"},
-//!      "group":S,"color":PCOLOR,"next_scrollback":I,"windows":[WINDOW,...]}
+//!     {"format":4,"name":S,"saved_at":I,"root":{"kind":"moved-to-windows"},
+//!      "group":S,"color":PCOLOR,"next_scrollback":I,
+//!      "opened_by_supervisor":["0.snap",...],"windows":[WINDOW,...]}
 //!     WINDOW  {"frame":{"origin":"top_left"|"bottom_left","x":N,"y":N,
 //!              "width":N,"height":N},"front":I,"tabs":[TAB,...]}
 //!     TAB     {"root":NODE,"title":S}
@@ -74,7 +78,8 @@
 //! so is any string of a leaf or an agent that is empty, `by_supervisor`,
 //! `title_chosen`, `supervisor_seat` and `shielded` when they are not true,
 //! a tab's `title` when it has none, `color` when
-//! there is none and `workers` when they are allowed. Any of those four
+//! there is none, `workers` when they are allowed and the list when it is
+//! empty. Any of those four
 //! written another way -- a colour this build does not name, `false` --
 //! is `Corrupt`: read as the default, the next save would write the
 //! default over what the user set. Everything else is always there, and a
@@ -85,7 +90,12 @@
 //! writes the file again without it. The colours, the shields and the
 //! seat would go the first time an older Polter saved -- which on Windows
 //! is seconds after opening. A released build turns format 3 away as
-//! `TooNew` instead.
+//! `TooNew` instead. **And why format 4**: the same defect, one number
+//! later. A released format 3 build ignores `opened_by_supervisor` and
+//! drops it on its next save, and the panes it named would then be the
+//! person's as far as a later restore could tell -- which is the one thing
+//! task 3491 must not do. A format 4 file is `TooNew` to that build
+//! instead.
 //!
 //!   - A string is its UTF-8 bytes between quotes, with `"` and `\` each
 //!     behind a backslash and every byte below 0x20 as `\u00xx` in lower
@@ -423,6 +433,27 @@ pub const Snapshot = struct {
     /// as null, the same as `windows/host/src/project.rs` (`as_u64`).
     next_scrollback: ?u64,
 
+    /// The snapshot names of the panes this project's supervisor opened,
+    /// by the one name a pane keeps for life (task 3491). It is how the
+    /// control room closes those panes with the supervisor after a restart:
+    /// terminal numbers do not survive one, and the names do.
+    ///
+    /// **Not `by_supervisor`:** that mark says a pane is a worker's, and a
+    /// pane restored as one is placed with the supervisor's workers (task
+    /// 1498). A plain terminal the supervisor split off for itself is not a
+    /// worker and is kept here instead, so it comes back in its place and
+    /// still closes with the supervisor.
+    ///
+    /// Names, in the order the panes stand in the file's tree (windows,
+    /// tabs, left before right), each once. A name this format does not
+    /// write, or the same name twice, is `Corrupt`; a name no pane has is
+    /// kept as written, since a page may be closed. Empty is left out of
+    /// the file, and a format 3 file has none -- which is "the file does
+    /// not say", not "the supervisor opened nothing": a pane whose
+    /// association an old file cannot tell is kept as it is, never guessed
+    /// (task 3491).
+    opened_by_supervisor: []const []const u8,
+
     /// The tree of the first window's first tab, or null for a project
     /// with nothing in it. What a caller that still thinks of a project as
     /// one tab has to go on.
@@ -606,7 +637,7 @@ fn replaced(c: u8) bool {
 }
 
 /// The format this build writes, and the latest it reads.
-pub const format_version: u32 = 3;
+pub const format_version: u32 = 4;
 
 /// Write the snapshot, replacing whatever project of this name was there.
 ///
@@ -676,6 +707,14 @@ pub fn emit(w: *std.Io.Writer, snapshot: Snapshot) EmitError!void {
         try w.writeByte('"');
     }
     if (snapshot.next_scrollback) |n| try w.print(",\"next_scrollback\":{d}", .{n});
+    if (snapshot.opened_by_supervisor.len > 0) {
+        try w.writeAll(",\"opened_by_supervisor\":[");
+        for (snapshot.opened_by_supervisor, 0..) |name, i| {
+            if (i > 0) try w.writeByte(',');
+            try emitString(w, name);
+        }
+        try w.writeByte(']');
+    }
     try w.writeAll(",\"windows\":[");
     for (snapshot.windows, 0..) |window, i| {
         if (i > 0) try w.writeByte(',');
@@ -868,6 +907,26 @@ pub fn parse(arena: Allocator, bytes: []const u8) ReadError!Snapshot {
         else => null,
     } else null;
 
+    // Format 4's list of the panes the supervisor opened (task 3491). A
+    // format 3 file with the key is still format 3: what it says is not
+    // this format's, and reading it as if it were would be guessing.
+    const opened: []const []const u8 = if (format < 4) &.{} else if (obj.get("opened_by_supervisor")) |v| switch (v) {
+        .array => |listed| opened: {
+            const made = try arena.alloc([]const u8, listed.items.len);
+            for (listed.items, made, 0..) |item, *m, i| {
+                const pane = switch (item) {
+                    .string => |s| s,
+                    else => return error.Corrupt,
+                };
+                if (!isScrollbackName(pane)) return error.Corrupt;
+                for (made[0..i]) |before| if (std.mem.eql(u8, before, pane)) return error.Corrupt;
+                m.* = pane;
+            }
+            break :opened made;
+        },
+        else => return error.Corrupt,
+    } else &.{};
+
     var fixups: Fixups = .{};
 
     const windows: []const Window = if (format == 1) one: {
@@ -916,6 +975,7 @@ pub fn parse(arena: Allocator, bytes: []const u8) ReadError!Snapshot {
         .color = color,
         .windows = windows,
         .next_scrollback = next_scrollback,
+        .opened_by_supervisor = opened,
     };
 }
 
@@ -1304,7 +1364,7 @@ fn oneTab(arena: Allocator, name: []const u8, saved_at: i64, root: ?*const Node,
         windows[0] = .{ .frame = null, .front = 0, .tabs = tabs };
         break :windows windows;
     } else &.{};
-    return .{ .name = name, .saved_at = saved_at, .group = null, .color = .none, .windows = windows, .next_scrollback = next_scrollback };
+    return .{ .name = name, .saved_at = saved_at, .group = null, .color = .none, .windows = windows, .next_scrollback = next_scrollback, .opened_by_supervisor = &.{} };
 }
 
 fn expectLeavesEqual(al: Leaf, bl: Leaf) !void {
@@ -1949,6 +2009,36 @@ test "task 1796: a project's colour is a pane colour but purple, and anything el
     try testing.expectEqual(Color.none, (try parse(alloc, old)).color);
 }
 
+test "task 3491: the panes a supervisor opened are kept by name, and only a name this format writes is read" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const tail = "\"windows\":[{\"front\":0,\"tabs\":[{\"root\":{\"kind\":\"leaf\",\"agent\":{\"kind\":\"none\"}}}]}]}";
+
+    const ok = try std.fmt.allocPrint(alloc, "{{\"format\":4,\"name\":\"n\",\"saved_at\":1,\"opened_by_supervisor\":[\"1.snap\",\"2.snap\"],{s}", .{tail});
+    const snap = try parse(alloc, ok);
+    try testing.expectEqual(@as(usize, 2), snap.opened_by_supervisor.len);
+    try testing.expectEqualStrings("1.snap", snap.opened_by_supervisor[0]);
+    try testing.expectEqualStrings("2.snap", snap.opened_by_supervisor[1]);
+
+    // A format 3 file has no such key whatever it says: reading it would be
+    // guessing what a format this build does not write meant.
+    const old = try std.fmt.allocPrint(alloc, "{{\"format\":3,\"name\":\"n\",\"saved_at\":1,\"opened_by_supervisor\":[\"1.snap\"],{s}", .{tail});
+    try testing.expectEqual(@as(usize, 0), (try parse(alloc, old)).opened_by_supervisor.len);
+
+    for ([_][]const u8{
+        "{\"format\":4,\"name\":\"n\",\"saved_at\":1,\"opened_by_supervisor\":\"1.snap\"," ++ tail ++ "}",
+        "{\"format\":4,\"name\":\"n\",\"saved_at\":1,\"opened_by_supervisor\":[1]," ++ tail ++ "}",
+        "{\"format\":4,\"name\":\"n\",\"saved_at\":1,\"opened_by_supervisor\":[\"not a snapshot\"]," ++ tail ++ "}",
+        "{\"format\":4,\"name\":\"n\",\"saved_at\":1,\"opened_by_supervisor\":[\"1.snap\",\"1.snap\"]," ++ tail ++ "}",
+    }) |bad| {
+        testing.expectError(error.Corrupt, parse(alloc, bad)) catch |err| {
+            std.debug.print("opened_by_supervisor read without complaint: {s}\n", .{bad});
+            return err;
+        };
+    }
+}
+
 test "a format 3 mark this build does not write is corrupt, never read as the default" {
     // Read as the default, the next save would write the default over what
     // the user had set -- the silent loss format 3 exists to prevent.
@@ -2132,6 +2222,7 @@ const Shared = struct {
             .group = null,
             .color = .none,
             .next_scrollback = 12,
+            .opened_by_supervisor = &.{},
             .windows = &.{.{ .frame = null, .front = 0, .tabs = &.{.{ .root = split(
                 .vertical,
                 0.25,
@@ -2146,6 +2237,7 @@ const Shared = struct {
             .group = null,
             .color = .none,
             .next_scrollback = null,
+            .opened_by_supervisor = &.{},
             .windows = &.{},
         } },
         // The smallest thing format 2 writes for a real project.
@@ -2155,6 +2247,7 @@ const Shared = struct {
             .group = null,
             .color = .none,
             .next_scrollback = 1,
+            .opened_by_supervisor = &.{},
             .windows = &.{.{
                 .frame = .{ .origin = .bottom_left, .x = 120, .y = 80, .width = 1280, .height = 800 },
                 .front = 0,
@@ -2169,6 +2262,7 @@ const Shared = struct {
             .group = null,
             .color = .none,
             .next_scrollback = 9007199254740993,
+            .opened_by_supervisor = &.{},
             .windows = &.{
                 .{
                     .frame = .{ .origin = .top_left, .x = -1920, .y = 0.5, .width = 1707.3333333333333, .height = 1e21 },
@@ -2237,6 +2331,7 @@ const Shared = struct {
                 .group = null,
                 .color = .none,
                 .next_scrollback = null,
+                .opened_by_supervisor = &.{},
                 .windows = &.{.{
                     .frame = .{ .origin = .bottom_left, .x = 0, .y = 0, .width = 1440, .height = 900 },
                     .front = 1,
@@ -2261,6 +2356,7 @@ const Shared = struct {
             .group = "polter 0.10 群",
             .color = .none,
             .next_scrollback = 2,
+            .opened_by_supervisor = &.{},
             .windows = &.{.{
                 .frame = null,
                 .front = 0,
@@ -2274,6 +2370,7 @@ const Shared = struct {
             .group = "web-app",
             .color = .teal,
             .next_scrollback = 1,
+            .opened_by_supervisor = &.{},
             .windows = &.{.{
                 .frame = null,
                 .front = 0,
@@ -2288,6 +2385,7 @@ const Shared = struct {
             .group = "g",
             .color = .none,
             .next_scrollback = null,
+            .opened_by_supervisor = &.{},
             .windows = &.{
                 .{ .frame = null, .front = 0, .tabs = &.{
                     .{ .root = split(.horizontal, 0.5, leaf("/a", "", worker(false)), leaf("/b", "", .none)), .title = "" },
@@ -2316,6 +2414,7 @@ const Shared = struct {
             .group = null,
             .color = .none,
             .next_scrollback = 4,
+            .opened_by_supervisor = &.{},
             .windows = &.{
                 .{ .frame = null, .front = 1, .tabs = &.{
                     .{ .root = split(.horizontal, 0.5, leaf("/a", "3.snap", .none), leaf("/b", "", .none)), .title = "" },
@@ -2334,6 +2433,7 @@ const Shared = struct {
             .group = "g",
             .color = .none,
             .next_scrollback = 6,
+            .opened_by_supervisor = &.{ "1.snap", "2.snap" },
             .windows = &.{.{
                 .frame = null,
                 .front = 0,
@@ -2364,6 +2464,7 @@ const Shared = struct {
             .group = null,
             .color = .none,
             .next_scrollback = 2,
+            .opened_by_supervisor = &.{},
             .windows = &.{.{ .frame = null, .front = 0, .tabs = &.{.{ .root = split(
                 .vertical,
                 0.5,
@@ -2383,6 +2484,7 @@ const Shared = struct {
             .group = null,
             .color = .none,
             .next_scrollback = null,
+            .opened_by_supervisor = &.{},
             .windows = &.{.{
                 .frame = .{ .origin = .bottom_left, .x = 0, .y = 0, .width = 1440, .height = 900 },
                 .front = 1,
@@ -2401,6 +2503,7 @@ const Shared = struct {
             .group = "g",
             .color = .none,
             .next_scrollback = null,
+            .opened_by_supervisor = &.{},
             .windows = &.{.{
                 .frame = null,
                 .front = 0,
@@ -2431,6 +2534,7 @@ const Shared = struct {
             .group = null,
             .color = .none,
             .next_scrollback = null,
+            .opened_by_supervisor = &.{},
             .windows = &.{.{ .frame = null, .front = 0, .tabs = &.{.{ .root = split(
                 .horizontal,
                 0.5,
@@ -2447,6 +2551,7 @@ const Shared = struct {
             .group = null,
             .color = .none,
             .next_scrollback = null,
+            .opened_by_supervisor = &.{},
             .windows = &.{.{
                 .frame = null,
                 .front = 0,
@@ -2471,6 +2576,8 @@ fn expectSnapshotsEqual(want: Snapshot, got: Snapshot) !void {
     try testing.expectEqualStrings(want.name, got.name);
     try testing.expectEqual(want.saved_at, got.saved_at);
     try testing.expectEqual(want.next_scrollback, got.next_scrollback);
+    try testing.expectEqual(want.opened_by_supervisor.len, got.opened_by_supervisor.len);
+    for (want.opened_by_supervisor, got.opened_by_supervisor) |a, b| try testing.expectEqualStrings(a, b);
     try testing.expectEqual(want.group == null, got.group == null);
     if (want.group) |g| try testing.expectEqualStrings(g, got.group.?);
     try testing.expectEqual(want.color, got.color);

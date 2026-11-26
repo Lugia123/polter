@@ -575,6 +575,13 @@ pub fn parseRequestLeaky(aa: Allocator, bytes: []const u8) ParseError!rpc.Reques
             .task_create = .{
                 .group = try requireString(aa, params, "group"),
                 .title = try requireString(aa, params, "title"),
+                // Carried as given; the rpc layer refuses an empty body
+                // with the sentence that says why (task 3499). `""` here is
+                // "not given", and a task from before the field is the only
+                // thing allowed to read as that.
+                .body = (try optionalString(aa, params, "body")) orelse "",
+                .acceptance = (try optionalString(aa, params, "acceptance")) orelse "",
+                .related = try optionalU64s(aa, params, "related"),
                 // **Optional here and required one level up**, deliberately: a
                 // missing kind and a misspelt one are the same mistake to the
                 // caller, and answering both with the one sentence that lists
@@ -596,6 +603,15 @@ pub fn parseRequestLeaky(aa: Allocator, bytes: []const u8) ParseError!rpc.Reques
                 // happened.
                 .title = (try optionalString(aa, params, "title")) orelse "",
                 .kind = (try optionalString(aa, params, "kind")) orelse "",
+                // A body may be cleared by an edit (a task that turned out
+                // to be a duplicate), so "not given" and "" are told apart
+                // by whether the key is there.
+                .body = (try optionalString(aa, params, "body")) orelse "",
+                .body_given = params != null and params.?.get("body") != null,
+                .acceptance = (try optionalString(aa, params, "acceptance")) orelse "",
+                .acceptance_given = params != null and params.?.get("acceptance") != null,
+                .related = try optionalU64s(aa, params, "related"),
+                .related_given = params != null and params.?.get("related") != null,
             },
         },
 
@@ -614,18 +630,35 @@ pub fn parseRequestLeaky(aa: Allocator, bytes: []const u8) ParseError!rpc.Reques
             },
         },
 
+        .task_dispatch => .{ .task_dispatch = .{
+            .task = try requireU64(params, "task"),
+            .text = try requireString(aa, params, "text"),
+            .seat = (try optionalString(aa, params, "seat")) orelse "",
+        } },
+
         .task_close => .{ .task_close = .{
             .task = try requireU64(params, "task"),
+            .conclusion = (try optionalString(aa, params, "conclusion")) orelse "",
             .release = (try optionalString(aa, params, "release")) orelse "",
         } },
 
         .task_cancel => .{ .task_cancel = .{
             .task = try requireU64(params, "task"),
+            .reason = (try optionalString(aa, params, "reason")) orelse "",
         } },
 
         .task_progress => .{ .task_progress = .{
             .task = try requireU64(params, "task"),
             .progress = try requireString(aa, params, "progress"),
+            .reason = (try optionalString(aa, params, "reason")) orelse "",
+        } },
+
+        .task_detail => .{ .task_detail = .{
+            .task = try requireU64(params, "task"),
+            .channel_before = try optionalU64(params, "channel_before", 0),
+            .channel_limit = try optionalU64(params, "channel_limit", 0),
+            .history_before_seq = try optionalU64(params, "history_before_seq", 0),
+            .history_limit = try optionalU64(params, "history_limit", 0),
         } },
 
         // **Every filter is carried, and dropping one here is not a
@@ -807,6 +840,27 @@ fn requireString(
     key: []const u8,
 ) ParseError![]const u8 {
     return (try optionalString(aa, params, key)) orelse error.BadParams;
+}
+
+/// A list of numbers, absent or null as none (task 3499).
+fn optionalU64s(
+    aa: Allocator,
+    params: ?std.json.ObjectMap,
+    key: []const u8,
+) ParseError![]const u64 {
+    const p = params orelse return &.{};
+    const v = p.get(key) orelse return &.{};
+    const items = switch (v) {
+        .null => return &.{},
+        .array => |arr| arr.items,
+        else => return error.BadParams,
+    };
+    const out = try aa.alloc(u64, items.len);
+    for (items, out) |item, *n| n.* = switch (item) {
+        .integer => |i| if (i < 0) return error.BadParams else @intCast(i),
+        else => return error.BadParams,
+    };
+    return out;
 }
 
 /// Whether every key in `params` is a field of this method's payload.

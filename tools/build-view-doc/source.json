@@ -1,0 +1,74 @@
+{
+  "why": "docx-preview renders a .docx into HTML; it needs a ZIP reader, and JSZip is the one it names. Both are pinned to the official npm tarball for the exact version, checked by sha256, and the vendored file is one member of that tarball -- nothing from a download is run.",
+  "files": [
+    {
+      "name": "docx-preview",
+      "package": "docx-preview",
+      "version": "0.4.1",
+      "url": "https://registry.npmjs.org/docx-preview/-/docx-preview-0.4.1.tgz",
+      "tarball_sha256": "b5c34d9fb04b3d70ba8cde8a71e2d361325993652ea917817654ed9431750432",
+      "tarball_bytes": 213924,
+      "file_in_tarball": "package/dist/docx-preview.min.js",
+      "vendored_file": "plugins/view-doc/page/vendor/docx-preview.min.js",
+      "vendored_sha256": "c4a133c65a112799e35b143c572dfff9e923a3bf39b5fd3b07a06aa0f8f530c2",
+      "vendored_bytes": 75527,
+      "license": "Apache-2.0",
+      "license_file_in_tarball": "package/LICENSE",
+      "vendored_license": "plugins/view-doc/page/vendor/LICENSE-docx-preview.txt",
+      "runtime_dependencies": [
+        "jszip >=3.0.0 (shipped below, not fetched)"
+      ]
+    },
+    {
+      "name": "JSZip",
+      "package": "jszip",
+      "version": "3.10.2",
+      "url": "https://registry.npmjs.org/jszip/-/jszip-3.10.2.tgz",
+      "tarball_sha256": "4ee15dcb3f5433b736a41d091bcad37facee4a4aa96f9e21194789da886ac226",
+      "tarball_bytes": 179348,
+      "file_in_tarball": "package/dist/jszip.min.js",
+      "vendored_file": "plugins/view-doc/page/vendor/jszip.min.js",
+      "vendored_sha256": "7f839b2d4688b845c105ebf5d2f9803075f91ea0fe72bdaac176c3a04dd3d2c1",
+      "vendored_bytes": 97781,
+      "license": "MIT OR GPL-3.0+ (this project takes MIT)",
+      "license_file_in_tarball": "package/LICENSE.markdown",
+      "vendored_license": "plugins/view-doc/page/vendor/LICENSE-jszip.txt",
+      "runtime_dependencies": [
+        "lie",
+        "pako",
+        "setimmediate",
+        "readable-stream (all bundled inside jszip.min.js; none is fetched at runtime)"
+      ]
+    }
+  ],
+  "bundled_mit_notices": {
+    "file": "plugins/view-doc/page/vendor/LICENSE-jszip-deps.txt",
+    "why": "jszip.min.js bundles four MIT libraries; MIT asks for their notices to travel with them. Extracted from each package's own tarball.",
+    "components": [
+      {
+        "name": "pako",
+        "version": "1.0.11",
+        "declared_range": "~1.0.2",
+        "tarball_sha256": "0d4028dc0352a740c30cbfd772917f2744986d42bfa0b06ec7642bffe7ad3941"
+      },
+      {
+        "name": "lie",
+        "version": "3.3.0",
+        "declared_range": "~3.3.0",
+        "tarball_sha256": "2db8461cd4a10e2fc3588c8c55da34d33465ff81cc19c72416bbcaec7ee6a36e"
+      },
+      {
+        "name": "setimmediate",
+        "version": "1.0.5",
+        "declared_range": "^1.0.5",
+        "tarball_sha256": "5cb9fc22698364ed42c02d6aa3dc50ffeafa68452ae84699672e3dfd74922c9e"
+      },
+      {
+        "name": "readable-stream",
+        "version": "2.3.8",
+        "declared_range": "~2.3.6",
+        "tarball_sha256": "1648613948f68ac9cbbe8f72a3f93a67ecdb862ffb57946a2c0bbb5a1479a532"
+      }
+    ]
+  }
+}

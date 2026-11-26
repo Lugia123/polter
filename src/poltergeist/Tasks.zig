@@ -183,6 +183,32 @@ pub const Span = struct {
     to_ms: ?i64 = null,
 };
 
+/// A seat that has been sent a task successfully (task 3499), and when.
+///
+/// **Bound to the holder, not to the name of the seat.** The guard that
+/// makes `working` mean something checks this mark against the caller's
+/// *current* place -- alias, terminal id and session -- so a seat taken by
+/// a new terminal, or the same terminal cleared into a new session, does
+/// not inherit an earlier "it was sent". A mark whose `session` is "" was
+/// recorded before the agent had said one; `noteSession` pins it when it
+/// arrives, so a later `/clear` cannot ride on it.
+///
+/// `alias` is "" for a task with no squad: its owner's seat has no name.
+pub const Dispatch = struct {
+    alias: []const u8,
+    id: Id,
+    session: []const u8,
+    at_ms: i64,
+
+    /// False once the place lost its holder. **A dead mark is kept in the
+    /// array rather than removed**: removing it would mean resizing an
+    /// allocation during a terminal's shutdown, and a `realloc` that failed
+    /// there would either leak or leave the record pointing at freed
+    /// strings. Nothing reads a dead mark -- `dispatchCovers` skips it and
+    /// the record does not write it -- and `markDispatched` reuses it.
+    live: bool = true,
+};
+
 pub const Task = struct {
     id: TaskId,
 
@@ -191,6 +217,61 @@ pub const Task = struct {
 
     /// One line. Owned by the panel.
     title: []const u8,
+
+    /// The task's own words: what it is, in full (task 3499). Required for
+    /// a task made now, and **"" for a task from before the field existed**
+    /// -- which is how a reader tells "there is no stored body" from "the
+    /// body is empty", without inventing one. Owned by the panel.
+    ///
+    /// The line above is still the name a list draws; this is what the
+    /// detail shows. Two fields rather than one derived from the other,
+    /// because a title cut out of a body is a second description that can
+    /// disagree with the first.
+    body: []const u8 = "",
+
+    /// What would make the work acceptable, as the supervisor wrote it
+    /// (task 3499). Required for a task made now; "" for an old one.
+    /// Owned by the panel.
+    acceptance: []const u8 = "",
+
+    /// The terminal that made it (task 3499). `nobody` for a task from
+    /// before the field existed -- the record never kept who wrote a line,
+    /// and this does not pretend it did.
+    creator: Id = nobody,
+
+    /// Other tasks this one refers to (task 3499), by number, in the same
+    /// group. Optional, bounded, and **not a dependency**: nothing here
+    /// drives a state or an order. Owned by the panel.
+    related: []TaskId = &.{},
+
+    /// The seats that have had a **successful** dispatch, and when
+    /// (task 3499). This is what `setProgress(.working)` checks for a task
+    /// that has a body: work cannot be reported as started on a task
+    /// nobody was actually sent. The full attempts -- failures included --
+    /// are the record's `dispatched` lines; this is only the mark the
+    /// guard needs. Owned by the panel.
+    dispatched: []Dispatch = &.{},
+
+    /// The session of a task **with no squad**, as `<cli> <session id>`:
+    /// what a dispatch mark is bound to when there is no `Member` to hold
+    /// it (task 3499). "" until the agent says one. Owned by the panel.
+    ///
+    /// The guard cannot run without this. A solo task has no seat table,
+    /// so without a recorded session a mark made before the agent spoke
+    /// would match whatever session came next -- which is exactly the
+    /// "inherited a send" case the guard exists to refuse.
+    owner_session: []const u8 = "",
+
+    /// The conclusion this task was closed on (task 3499), or "" while it
+    /// is open and for a task from before the question. **On the task and
+    /// not only on the closing line**: compaction replaces the old days
+    /// with one `compacted` line per task, and a conclusion that lived only
+    /// in the deleted history would not have been persisted at all.
+    conclusion: []const u8 = "",
+
+    /// Why a cancelled task was called off (task 3499). Same terms as
+    /// `conclusion`, and for the same reason.
+    cancel_reason: []const u8 = "",
 
     /// The terminal responsible, or `nobody`.
     ///
@@ -250,6 +331,27 @@ pub const Config = struct {
     /// A squad is a handful, not a crowd.
     max_members: usize = 8,
     max_alias_bytes: usize = 24,
+
+    /// The floor the body of a **new** task must meet (task 3499): how many
+    /// Unicode scalar values, after trimming. **Scalar values, not bytes**,
+    /// so a Chinese sentence is measured the way a reader counts it, and
+    /// not as three times its length.
+    ///
+    /// ⚠️ The number is a floor against a one-word body, not a measure of
+    /// quality; the skill is where "background, goal, scope, delivery,
+    /// limits -- not padding" is said, because no count can tell those
+    /// apart.
+    min_body_chars: usize = 60,
+
+    /// A ceiling so one task cannot fill the record. The chat's own message
+    /// limit (`Chat.Config.max_text_bytes`), for the same reason.
+    max_body_bytes: usize = 8 * 1024,
+
+    /// The acceptance criterion is a sentence or two, not the whole brief.
+    max_acceptance_bytes: usize = 4 * 1024,
+
+    /// A reference list, not a dependency graph.
+    max_related: usize = 16,
 };
 
 pub const Error = error{
@@ -276,6 +378,41 @@ pub const Error = error{
     BadAlias,
     NoSuchMember,
 
+    // -- task records v2 (task 3499) --
+
+    /// The body is not valid UTF-8, or longer than `max_body_bytes`.
+    BadBody,
+
+    /// Fewer than `min_body_chars` Unicode scalar values after trimming.
+    BodyTooShort,
+
+    /// The body, trimmed, is the title, trimmed. Two fields that say the
+    /// same thing are one field with extra steps, and the detail would
+    /// draw the title twice.
+    BodyEqualsTitle,
+
+    /// Nothing but whitespace where an acceptance criterion should be.
+    EmptyAcceptance,
+    AcceptanceTooLong,
+
+    /// A reference that is not a task in this group, is this task, is
+    /// repeated, or is one of more than `max_related`.
+    BadRelated,
+
+    /// A close with no conclusion. **Required even for an old task**: the
+    /// conclusion is what this close was decided on, and writing nothing
+    /// would pretend it was not asked.
+    EmptyConclusion,
+
+    /// A cancellation with no reason. Required for the same kind of reason
+    /// a conclusion is: a task that vanishes has to say why.
+    EmptyReason,
+
+    /// `working` on a task that carries a body, from a seat no successful
+    /// dispatch ever reached. The silent state change this exists for is
+    /// work reported as started that nobody was actually told to do.
+    NotDispatched,
+
     /// The place has another terminal in it, or this terminal already
     /// holds another place in the task.
     MemberTaken,
@@ -301,6 +438,7 @@ pub fn deinit(self: *Tasks) void {
     for (self.list.items) |t| {
         self.alloc.free(t.group);
         self.alloc.free(t.title);
+        self.freeRecord(t);
         self.freeSquad(t);
     }
     self.list.deinit(self.alloc);
@@ -308,11 +446,21 @@ pub fn deinit(self: *Tasks) void {
 }
 
 /// Make a task in a group. Nobody is on it until it is assigned.
+///
+/// **`body` and `acceptance` are what a task made now is** (task 3499):
+/// a panel that only stored a title could not answer what the work was,
+/// and the supervisor's own message that carried it scrolls away. A task
+/// from before the fields existed comes back through `restore` with "" and
+/// does not go through here.
 pub fn create(
     self: *Tasks,
     group: []const u8,
     title: []const u8,
+    body: []const u8,
+    acceptance: []const u8,
     kind: Kind,
+    creator: Id,
+    related: []const TaskId,
 ) Error!TaskId {
     // **Refused rather than silently filed.** `unset` means "made before
     // there was a question"; letting a caller ask for it would put new
@@ -322,9 +470,106 @@ pub fn create(
 
     const id = self.next_id;
     try self.put(id, group, title);
-    self.list.items[self.list.items.len - 1].kind = kind;
+    // A failure from any check below leaves no half-made row: the row is
+    // the thing every later check needs (the stored title, the number),
+    // and a refusal must not leave it on the panel.
+    errdefer {
+        const gone = self.list.items[self.list.items.len - 1];
+        self.list.items.len -= 1;
+        self.alloc.free(gone.group);
+        self.alloc.free(gone.title);
+    }
+
+    const t = &self.list.items[self.list.items.len - 1];
+    const kept_body = try self.checkBody(t.title, body);
+    errdefer self.alloc.free(kept_body);
+    const kept_acceptance = try self.checkAcceptance(acceptance);
+    errdefer self.alloc.free(kept_acceptance);
+    const kept_related = try self.checkRelated(id, group, related);
+    errdefer self.alloc.free(kept_related);
+
+    t.body = kept_body;
+    t.acceptance = kept_acceptance;
+    t.related = kept_related;
+    t.creator = creator;
+    t.kind = kind;
     self.next_id = id + 1;
     return id;
+}
+
+/// The body a task may be made with: trimmed, valid UTF-8, at least
+/// `min_body_chars` Unicode scalar values, no longer than `max_body_bytes`,
+/// and not the title said again.
+fn checkBody(self: *Tasks, title: []const u8, body: []const u8) Error![]u8 {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed.len > self.config.max_body_bytes) return error.BadBody;
+
+    // Validated before it is counted: `utf8CountCodepoints` answers an
+    // invalid byte with an error, and a body cut through a character is
+    // exactly the shape the record's JSON writer turns into an array of
+    // numbers.
+    const chars = std.unicode.utf8CountCodepoints(trimmed) catch return error.BadBody;
+
+    // Against the **stored** title, which is one line and may have been
+    // cut: comparing with the caller's raw string would pass a body that
+    // the panel then draws identical to the title. Asked before the floor
+    // because "the title said again" is the more specific mistake.
+    if (std.mem.eql(u8, trimmed, title)) return error.BodyEqualsTitle;
+    if (chars < self.config.min_body_chars) return error.BodyTooShort;
+    return self.alloc.dupe(u8, trimmed);
+}
+
+fn checkAcceptance(self: *Tasks, acceptance: []const u8) Error![]u8 {
+    const trimmed = std.mem.trim(u8, acceptance, " \t\r\n");
+    if (trimmed.len == 0) return error.EmptyAcceptance;
+    if (trimmed.len > self.config.max_acceptance_bytes) return error.AcceptanceTooLong;
+    return self.alloc.dupe(u8, trimmed);
+}
+
+/// The references a task may carry: tasks of this group that exist, none
+/// of them this one, no repeats, and no more than `max_related`.
+fn checkRelated(
+    self: *const Tasks,
+    id: TaskId,
+    group: []const u8,
+    related: []const TaskId,
+) Error![]TaskId {
+    if (related.len == 0) return &.{};
+    if (related.len > self.config.max_related) return error.BadRelated;
+
+    const kept = try self.alloc.alloc(TaskId, related.len);
+    errdefer self.alloc.free(kept);
+    for (related, 0..) |other, i| {
+        if (other == id) return error.BadRelated;
+        for (related[0..i]) |seen| if (seen == other) return error.BadRelated;
+        const t = self.get(other) orelse return error.BadRelated;
+        if (!std.mem.eql(u8, t.group, group)) return error.BadRelated;
+        kept[i] = other;
+    }
+    return kept;
+}
+
+/// Change a task's body (task 3499). Same rule as creation: a record that
+/// can only be written at the start is one that stops being true.
+pub fn setBody(self: *Tasks, id: TaskId, body: []const u8) Error!void {
+    const t = try self.find(id);
+    const kept = try self.checkBody(t.title, body);
+    self.alloc.free(t.body);
+    t.body = kept;
+}
+
+pub fn setAcceptance(self: *Tasks, id: TaskId, acceptance: []const u8) Error!void {
+    const t = try self.find(id);
+    const kept = try self.checkAcceptance(acceptance);
+    self.alloc.free(t.acceptance);
+    t.acceptance = kept;
+}
+
+pub fn setRelated(self: *Tasks, id: TaskId, related: []const TaskId) Error!void {
+    const t = try self.find(id);
+    const kept = try self.checkRelated(id, t.group, related);
+    self.alloc.free(t.related);
+    t.related = kept;
 }
 
 /// Change a task's title.
@@ -376,7 +621,244 @@ pub fn restore(self: *Tasks, task: Task) Error!void {
     t.state = task.state;
     t.progress = task.progress;
     t.kind = task.kind;
+    t.creator = task.creator;
+
+    // The v2 record fields are copied here rather than left to the caller:
+    // a replay that restored the title and dropped the body would come
+    // back looking like a legacy task, which is the one thing the empty
+    // body is supposed to mean.
+    //
+    // Built in locals and assigned last, so a failure part way leaves the
+    // row's fields as they were rather than pointing at memory an errdefer
+    // has already given back.
+    const body = try self.alloc.dupe(u8, task.body);
+    errdefer self.alloc.free(body);
+    const acceptance = try self.alloc.dupe(u8, task.acceptance);
+    errdefer self.alloc.free(acceptance);
+    const related = try self.alloc.dupe(TaskId, task.related);
+    errdefer self.alloc.free(related);
+    const owner_session = try self.alloc.dupe(u8, task.owner_session);
+    errdefer self.alloc.free(owner_session);
+    const conclusion = try self.alloc.dupe(u8, task.conclusion);
+    errdefer self.alloc.free(conclusion);
+    const cancel_reason = try self.alloc.dupe(u8, task.cancel_reason);
+    errdefer self.alloc.free(cancel_reason);
+    const dispatched = try self.copyDispatched(task.dispatched);
+
+    t.body = body;
+    t.acceptance = acceptance;
+    t.related = related;
+    t.owner_session = owner_session;
+    t.conclusion = conclusion;
+    t.cancel_reason = cancel_reason;
+    t.dispatched = dispatched;
+
     if (task.id >= self.next_id) self.next_id = task.id + 1;
+}
+
+fn copyDispatched(self: *Tasks, marks: []const Dispatch) Allocator.Error![]Dispatch {
+    if (marks.len == 0) return &.{};
+    const out = try self.alloc.alloc(Dispatch, marks.len);
+    var made: usize = 0;
+    errdefer {
+        for (out[0..made]) |d| {
+            self.alloc.free(d.alias);
+            self.alloc.free(d.session);
+        }
+        self.alloc.free(out);
+    }
+    for (marks, 0..) |d, i| {
+        const alias = try self.alloc.dupe(u8, d.alias);
+        errdefer self.alloc.free(alias);
+        const session = try self.alloc.dupe(u8, d.session);
+        out[i] = .{ .alias = alias, .id = d.id, .session = session, .at_ms = d.at_ms, .live = d.live };
+        made += 1;
+    }
+    return out;
+}
+
+/// The record fields a line may carry, applied to a task already on the
+/// panel (task 3499). `null` is "the line says nothing about this", which
+/// is every field on every line written before the field existed; `""`,
+/// `nobody` and `[]` are real answers and are applied.
+///
+/// **No validation.** This is replay: the record is what happened, and a
+/// line that would not pass `create` today -- an old task with no body, a
+/// body shorter than the floor -- is still what the panel must show.
+pub const Record = struct {
+    body: ?[]const u8 = null,
+    acceptance: ?[]const u8 = null,
+    creator: ?Id = null,
+    related: ?[]const TaskId = null,
+    owner_session: ?[]const u8 = null,
+    conclusion: ?[]const u8 = null,
+    cancel_reason: ?[]const u8 = null,
+    dispatched: ?[]const Dispatch = null,
+};
+
+pub fn applyRecord(self: *Tasks, id: TaskId, record: Record) Error!void {
+    const t = try self.find(id);
+
+    if (record.body) |body| {
+        const kept = try self.alloc.dupe(u8, body);
+        self.alloc.free(t.body);
+        t.body = kept;
+    }
+    if (record.acceptance) |acceptance| {
+        const kept = try self.alloc.dupe(u8, acceptance);
+        self.alloc.free(t.acceptance);
+        t.acceptance = kept;
+    }
+    if (record.creator) |creator| t.creator = creator;
+    if (record.related) |related| {
+        const kept = try self.alloc.dupe(TaskId, related);
+        self.alloc.free(t.related);
+        t.related = kept;
+    }
+    if (record.owner_session) |session| {
+        const kept = try self.alloc.dupe(u8, session);
+        self.alloc.free(t.owner_session);
+        t.owner_session = kept;
+    }
+    if (record.conclusion) |conclusion| {
+        const kept = try self.alloc.dupe(u8, conclusion);
+        self.alloc.free(t.conclusion);
+        t.conclusion = kept;
+    }
+    if (record.cancel_reason) |reason| {
+        const kept = try self.alloc.dupe(u8, reason);
+        self.alloc.free(t.cancel_reason);
+        t.cancel_reason = kept;
+    }
+    if (record.dispatched) |marks| {
+        const kept = try self.copyDispatched(marks);
+        for (t.dispatched) |d| {
+            self.alloc.free(d.alias);
+            self.alloc.free(d.session);
+        }
+        self.alloc.free(t.dispatched);
+        t.dispatched = kept;
+    }
+}
+
+/// Record that `alias` was actually sent the task, to `by` in `session`
+/// (task 3499). **Only a successful send gets here** -- a refused one is
+/// a `dispatched` line in the record and nothing else.
+///
+/// One mark per seat: the guard needs the latest target, and the record is
+/// where the attempts are kept. A mark for the same alias is replaced, so
+/// a re-dispatch to a new terminal cannot leave the old one looking valid.
+pub fn markDispatched(
+    self: *Tasks,
+    id: TaskId,
+    alias: []const u8,
+    by: Id,
+    session: []const u8,
+    at_ms: i64,
+) Error!void {
+    const t = try self.find(id);
+    const kept_alias = try self.alloc.dupe(u8, alias);
+    errdefer self.alloc.free(kept_alias);
+    const kept_session = try self.alloc.dupe(u8, session);
+    // Only a failure from here on is `realloc` growing the array; a
+    // reused slot stores both and returns without an error.
+    errdefer self.alloc.free(kept_session);
+
+    // One live mark per seat; a dead one is reused so churn does not grow
+    // the array.
+    var dead: ?*Dispatch = null;
+    for (t.dispatched) |*d| {
+        if (d.live) {
+            if (!std.mem.eql(u8, d.alias, alias)) continue;
+            self.alloc.free(d.alias);
+            self.alloc.free(d.session);
+            d.* = .{ .alias = kept_alias, .id = by, .session = kept_session, .at_ms = at_ms };
+            return;
+        }
+        if (dead == null) dead = d;
+    }
+    if (dead) |d| {
+        self.alloc.free(d.alias);
+        self.alloc.free(d.session);
+        d.* = .{ .alias = kept_alias, .id = by, .session = kept_session, .at_ms = at_ms };
+        return;
+    }
+
+    const grown = try self.alloc.realloc(t.dispatched, t.dispatched.len + 1);
+    t.dispatched = grown;
+    grown[grown.len - 1] = .{ .alias = kept_alias, .id = by, .session = kept_session, .at_ms = at_ms };
+}
+
+/// Whether a successful dispatch covers `by` **now** (task 3499).
+///
+/// The mark is bound to the holder, not to the seat's name: the same alias
+/// filled by another terminal, or by the same terminal cleared into a new
+/// session, does not inherit an earlier send. `session` is what the host
+/// knows the caller's agent to be right now; the seat's recorded session
+/// wins when it has one.
+pub fn dispatchCovers(t: Task, by: Id, session: []const u8) bool {
+    var alias: []const u8 = "";
+    var cur: []const u8 = session;
+    if (t.members.len == 0) {
+        if (t.owner != by) return false;
+        if (t.owner_session.len > 0) cur = t.owner_session;
+    } else {
+        var found = false;
+        for (t.members) |m| {
+            if (m.slot != .filled or m.id != by) continue;
+            alias = m.alias;
+            if (m.session.len > 0) cur = m.session;
+            found = true;
+            break;
+        }
+        if (!found) return false;
+    }
+
+    for (t.dispatched) |d| {
+        if (!d.live) continue;
+        if (!std.mem.eql(u8, d.alias, alias)) continue;
+        // **The session is the binding when both sides have one.** That
+        // is what lets the same agent come back after a restart (a new
+        // terminal id, the same `--resume` session) and *not* let a
+        // replacement terminal or a `/clear` inherit the send.
+        if (d.session.len > 0 and cur.len > 0) {
+            if (std.mem.eql(u8, d.session, cur)) return true;
+            continue;
+        }
+        // One side never knew a session: the terminal id is all there is.
+        // `noteSession` pins the "" side as soon as the session arrives,
+        // so this is a door only while the session is genuinely unknown.
+        if (d.id == by) return true;
+    }
+    return false;
+}
+
+/// Drop the mark for a place that has lost its holder (task 3499). The
+/// guard would refuse it anyway -- its terminal id is not the new one --
+/// but keeping a mark for an empty seat is a row in the record that says
+/// somebody was sent work nobody is holding.
+fn dropDispatch(_: *Tasks, t: *Task, alias: []const u8) void {
+    // **No allocation, so there is no failure path.** The mark is made
+    // dead in place; `dispatchCovers` skips it and `render` does not write
+    // it. The strings stay owned by the task and are freed with it.
+    for (t.dispatched) |*d| {
+        if (d.live and std.mem.eql(u8, d.alias, alias)) d.live = false;
+    }
+}
+
+/// Pin a `""`-session dispatch mark to the session its terminal has now
+/// (task 3499), so a later `/clear` cannot ride on a send made before the
+/// session was known. Called from `noteSession`, which is the one place a
+/// place's session is filled in.
+fn pinDispatchSession(self: *Tasks, t: *Task, alias: []const u8, by: Id, session: []const u8) void {
+    if (session.len == 0) return;
+    for (t.dispatched) |*d| {
+        if (d.id != by or !std.mem.eql(u8, d.alias, alias)) continue;
+        if (d.session.len != 0) continue;
+        const kept = self.alloc.dupe(u8, session) catch return;
+        self.alloc.free(d.session);
+        d.session = kept;
+    }
 }
 
 /// A title, trimmed to the one line the panel can draw, owned by the panel.
@@ -434,8 +916,18 @@ pub fn assign(self: *Tasks, id: TaskId, owner: Id) Error!void {
 }
 
 /// The supervisor has checked the work and is done with it.
-pub fn close(self: *Tasks, id: TaskId) Error!void {
+///
+/// **The conclusion is required, including for a task from before there
+/// were conclusions** (task 3499): the question the supervisor answered
+/// this time is the one thing the record cannot derive, and an old task
+/// is closed on today's check like any other. Nothing here fabricates a
+/// `created` or a `dispatched` line for it.
+pub fn close(self: *Tasks, id: TaskId, conclusion: []const u8) Error!void {
     const t = try self.find(id);
+    if (std.mem.trim(u8, conclusion, " \t\r\n").len == 0) return error.EmptyConclusion;
+    const kept = try self.alloc.dupe(u8, conclusion);
+    self.alloc.free(t.conclusion);
+    t.conclusion = kept;
     t.state = .closed;
 }
 
@@ -445,8 +937,15 @@ pub fn close(self: *Tasks, id: TaskId) Error!void {
 /// host tells the worker and only then calls this, and a cancellation the
 /// worker was not told about is the silent state change this whole
 /// repository has shipped three times already.
-pub fn cancel(self: *Tasks, id: TaskId) Error!void {
+///
+/// A reason is required (task 3499); it is the supervisor's word for why,
+/// and the record's `cancelled` line carries it.
+pub fn cancel(self: *Tasks, id: TaskId, reason: []const u8) Error!void {
     const t = try self.find(id);
+    if (std.mem.trim(u8, reason, " \t\r\n").len == 0) return error.EmptyReason;
+    const kept = try self.alloc.dupe(u8, reason);
+    self.alloc.free(t.cancel_reason);
+    t.cancel_reason = kept;
     t.state = .cancelled;
 }
 
@@ -456,11 +955,24 @@ pub fn cancel(self: *Tasks, id: TaskId) Error!void {
 /// progress report on a cancelled task is the worker saying it did not get
 /// the message, and answering `ok` would be the second half of the same
 /// mistake.
+///
+/// **`working` on a task that carries a body needs a real dispatch**
+/// (task 3499). The panel's whole point is that it says what was handed
+/// out; a task reported as started that nobody was sent is the panel
+/// making something up. The mark is checked against the caller's current
+/// place, not the seat's name, so a replacement terminal or a new session
+/// does not inherit an earlier send. A task from before the body existed
+/// is exempt: there is nothing to have dispatched.
+///
+/// `session` is the caller's agent session as the host knows it now, or
+/// "" when it has none; the seat's own recorded session wins over it.
 pub fn setProgress(
     self: *Tasks,
     id: TaskId,
     by: Id,
     progress: Progress,
+    reason: []const u8,
+    session: []const u8,
 ) Error!void {
     const t = try self.find(id);
     if (t.owner != by) {
@@ -473,7 +985,27 @@ pub fn setProgress(
         return error.NotYours;
     }
     if (t.state != .open) return error.NotOpen;
+    if (progress == .blocked and std.mem.trim(u8, reason, " \t\r\n").len == 0)
+        return error.EmptyReason;
+    if (progress == .working and t.body.len > 0 and !dispatchCovers(t.*, by, session))
+        return error.NotDispatched;
     t.progress = progress;
+}
+
+/// Put a progress word back from the record (replay only). **No guard:
+/// the record is what happened**, including a `working` line written
+/// before this build had a dispatch rule at all.
+pub fn setProgressRecord(self: *Tasks, id: TaskId, progress: Progress) Error!void {
+    const t = try self.find(id);
+    t.progress = progress;
+}
+
+/// Put a state back from the record (replay only). The conclusion and the
+/// cancellation reason are the record's `closed`/`cancelled` lines, not a
+/// field here; this only restores which one it was.
+pub fn setStateRecord(self: *Tasks, id: TaskId, state: State) Error!void {
+    const t = try self.find(id);
+    t.state = state;
 }
 
 /// Forget a terminal's ownership everywhere, because it closed.
@@ -494,11 +1026,15 @@ pub fn setProgress(
 /// a restart replaying the places as filled, and no test can see that call.
 pub fn forgetWithoutRecord(self: *Tasks, id: Id, at_ms: i64) void {
     for (self.list.items) |*t| {
-        if (t.owner == id) t.owner = nobody;
+        if (t.owner == id) {
+            t.owner = nobody;
+            self.dropDispatch(t, "");
+        }
         for (t.members) |*m| {
             if (m.slot == .filled and m.id == id) {
                 m.slot = .vacated;
                 m.id = nobody;
+                self.dropDispatch(t, m.alias);
             }
         }
         closeStale(t, at_ms);
@@ -529,6 +1065,22 @@ pub fn forgetGone(
 }
 
 // -- the squad --------------------------------------------------------------
+
+/// The record fields `Task` gained in v2. Freed beside the squad, because
+/// both are owned by the panel and neither is a small fixed array.
+fn freeRecord(self: *Tasks, t: Task) void {
+    self.alloc.free(t.body);
+    self.alloc.free(t.acceptance);
+    self.alloc.free(t.related);
+    self.alloc.free(t.owner_session);
+    self.alloc.free(t.conclusion);
+    self.alloc.free(t.cancel_reason);
+    for (t.dispatched) |d| {
+        self.alloc.free(d.alias);
+        self.alloc.free(d.session);
+    }
+    self.alloc.free(t.dispatched);
+}
 
 fn freeSquad(self: *Tasks, t: Task) void {
     self.alloc.free(t.squad);
@@ -610,6 +1162,7 @@ pub fn join(
     m.session = sess;
     m.id = by;
     m.slot = .filled;
+    self.pinDispatchSession(t, m.alias, by, session);
     if (lead) t.owner = by;
     try self.reconcile(t, at_ms);
 }
@@ -624,6 +1177,7 @@ pub fn leave(self: *Tasks, id: TaskId, alias: []const u8, at_ms: i64) Error!void
     if (t.owner == m.id) t.owner = nobody;
     m.slot = .vacated;
     m.id = nobody;
+    self.dropDispatch(t, alias);
     closeStale(t, at_ms);
 }
 
@@ -695,6 +1249,19 @@ pub fn noteSession(
             const sess = try self.alloc.dupe(u8, session);
             self.alloc.free(m.session);
             m.session = sess;
+            // A dispatch made before the agent spoke is pinned to the
+            // session it turned out to have, so a later `/clear` cannot
+            // ride on it (task 3499).
+            self.pinDispatchSession(t, m.alias, m.id, session);
+            hit = true;
+        }
+        // A task with no squad: the owner is its only place, and its
+        // session is what a `working` here is checked against.
+        if (t.members.len == 0 and t.owner == who and !std.mem.eql(u8, t.owner_session, session)) {
+            const sess = try self.alloc.dupe(u8, session);
+            self.alloc.free(t.owner_session);
+            t.owner_session = sess;
+            self.pinDispatchSession(t, "", who, session);
             hit = true;
         }
         if (!hit) continue;
@@ -815,6 +1382,7 @@ pub fn reown(
                 try gone.append(alloc, .{ .task = t.id, .alias = m.alias, .id = from });
                 m.slot = .vacated;
                 m.id = nobody;
+                self.dropDispatch(t, m.alias);
                 if (t.owner == from) lost_lead = true;
             }
         }
@@ -848,6 +1416,7 @@ pub fn forgetGroup(self: *Tasks, group: []const u8) void {
             const t = self.list.orderedRemove(i);
             self.alloc.free(t.group);
             self.alloc.free(t.title);
+            self.freeRecord(t);
             self.freeSquad(t);
             continue;
         }
@@ -1099,11 +1668,46 @@ fn testTasks() Tasks {
     return .init(testing.allocator, .{});
 }
 
+/// A body that clears the 60-scalar-value floor, for the tests that are
+/// about something else. **The v2 rules have their own tests below**, which
+/// call `create`/`setProgress` directly rather than through these helpers.
+const filler_body = "A body written for a test, long enough to clear the sixty character floor with room to spare.";
+
+fn mk(t: *Tasks, group: []const u8, title: []const u8, kind: Kind) Error!TaskId {
+    return t.create(group, title, filler_body, "the tests pass", kind, 0x1111, &.{});
+}
+
+fn closeTest(t: *Tasks, id: TaskId) Error!void {
+    return t.close(id, "checked in the test");
+}
+
+fn cancelTest(t: *Tasks, id: TaskId) Error!void {
+    return t.cancel(id, "called off in the test");
+}
+
+/// The old three-argument shape, for tests about ownership and state.
+/// `working` is marked as dispatched for the caller first, so these tests
+/// still reach the rule they are about; the dispatch guard is checked by
+/// its own tests with a body-bearing task.
+fn setProgressTest(t: *Tasks, id: TaskId, by: Id, progress: Progress) Error!void {
+    if (progress == .working) {
+        if (t.get(id)) |task| {
+            var alias: []const u8 = "";
+            for (task.members) |m| {
+                if (m.slot == .filled and m.id == by) alias = m.alias;
+            }
+            t.markDispatched(id, alias, by, "", 0) catch {};
+        }
+    }
+    const reason = if (progress == .blocked) "stuck in the test" else "";
+    return t.setProgress(id, by, progress, reason, "");
+}
+
 test "a task starts open, unassigned and queued" {
     var t = testTasks();
     defer t.deinit();
 
-    const id = try t.create("build", "get the core building again", .bug);
+    const id = try mk(&t, "build", "get the core building again", .bug);
     const got = t.get(id).?;
     try testing.expectEqual(State.open, got.state);
     try testing.expectEqual(Progress.queued, got.progress);
@@ -1115,9 +1719,9 @@ test "numbers are never reused" {
     var t = testTasks();
     defer t.deinit();
 
-    const first = try t.create("build", "one", .research);
-    try t.close(first);
-    const second = try t.create("build", "two", .other);
+    const first = try mk(&t, "build", "one", .research);
+    try closeTest(&t, first);
+    const second = try mk(&t, "build", "two", .other);
     try testing.expect(second != first);
 }
 
@@ -1125,13 +1729,13 @@ test "a title is one line and bounded" {
     var t = testTasks();
     defer t.deinit();
 
-    try testing.expectError(error.BadTitle, t.create("build", "   \n  ", .feature));
+    try testing.expectError(error.BadTitle, mk(&t, "build", "   \n  ", .feature));
 
-    const id = try t.create("build", "the headline\nand a paragraph nobody asked for", .bug);
+    const id = try mk(&t, "build", "the headline\nand a paragraph nobody asked for", .bug);
     try testing.expectEqualStrings("the headline", t.get(id).?.title);
 
     var long: [400]u8 = @splat('x');
-    const wide = try t.create("build", &long, .other);
+    const wide = try mk(&t, "build", &long, .other);
     try testing.expect(t.get(wide).?.title.len <= 160);
 }
 
@@ -1139,7 +1743,7 @@ test "a title is not cut through the middle of a character" {
     var t: Tasks = .init(testing.allocator, .{ .max_title_bytes = 4 });
     defer t.deinit();
 
-    const id = try t.create("build", "日日", .research);
+    const id = try mk(&t, "build", "日日", .research);
     // Three bytes each: one whole character fits, and the second must not
     // be handed over in pieces.
     try testing.expectEqualStrings("日", t.get(id).?.title);
@@ -1149,13 +1753,13 @@ test "a worker may move its own task and nobody else's" {
     var t = testTasks();
     defer t.deinit();
 
-    const id = try t.create("build", "one", .other);
+    const id = try mk(&t, "build", "one", .other);
     try t.assign(id, worker_a);
 
-    try t.setProgress(id, worker_a, .working);
+    try setProgressTest(&t, id, worker_a, .working);
     try testing.expectEqual(Progress.working, t.get(id).?.progress);
 
-    try testing.expectError(error.NotYours, t.setProgress(id, worker_b, .done));
+    try testing.expectError(error.NotYours, setProgressTest(&t, id, worker_b, .done));
     try testing.expectEqual(Progress.working, t.get(id).?.progress);
 }
 
@@ -1163,34 +1767,34 @@ test "progress on a task that is over is refused" {
     var t = testTasks();
     defer t.deinit();
 
-    const id = try t.create("build", "one", .feature);
+    const id = try mk(&t, "build", "one", .feature);
     try t.assign(id, worker_a);
-    try t.cancel(id);
+    try cancelTest(&t, id);
 
     // The worker still thinks it is working, which is precisely the state
     // an `ok` here would confirm for it.
-    try testing.expectError(error.NotOpen, t.setProgress(id, worker_a, .working));
+    try testing.expectError(error.NotOpen, setProgressTest(&t, id, worker_a, .working));
 }
 
 test "a worker sees its own open tasks and nothing else" {
     var t = testTasks();
     defer t.deinit();
 
-    const mine = try t.create("build", "mine", .bug);
+    const mine = try mk(&t, "build", "mine", .bug);
     try t.assign(mine, worker_a);
 
-    const theirs = try t.create("build", "theirs", .research);
+    const theirs = try mk(&t, "build", "theirs", .research);
     try t.assign(theirs, worker_b);
 
-    const shut = try t.create("build", "shut", .other);
+    const shut = try mk(&t, "build", "shut", .other);
     try t.assign(shut, worker_a);
-    try t.close(shut);
+    try closeTest(&t, shut);
 
-    const called_off = try t.create("build", "called off", .feature);
+    const called_off = try mk(&t, "build", "called off", .feature);
     try t.assign(called_off, worker_a);
-    try t.cancel(called_off);
+    try cancelTest(&t, called_off);
 
-    _ = try t.create("build", "unclaimed", .bug);
+    _ = try mk(&t, "build", "unclaimed", .bug);
 
     const seen = try t.forWorker(testing.allocator, "build", worker_a);
     defer testing.allocator.free(seen);
@@ -1204,11 +1808,11 @@ test "the panel keeps what a worker is spared" {
     var t = testTasks();
     defer t.deinit();
 
-    const shut = try t.create("build", "shut", .research);
+    const shut = try mk(&t, "build", "shut", .research);
     try t.assign(shut, worker_a);
-    try t.close(shut);
+    try closeTest(&t, shut);
 
-    const theirs = try t.create("build", "theirs", .other);
+    const theirs = try mk(&t, "build", "theirs", .other);
     try t.assign(theirs, worker_b);
 
     const seen = try t.inGroup(testing.allocator, "build");
@@ -1224,7 +1828,7 @@ test "an unassigned task is nobody's, not everybody's" {
     var t = testTasks();
     defer t.deinit();
 
-    _ = try t.create("build", "unclaimed", .feature);
+    _ = try mk(&t, "build", "unclaimed", .feature);
 
     const seen = try t.forWorker(testing.allocator, "build", nobody);
     defer testing.allocator.free(seen);
@@ -1235,9 +1839,9 @@ test "tasks belong to a group, so another group's are not shown" {
     var t = testTasks();
     defer t.deinit();
 
-    const here = try t.create("build", "here", .bug);
+    const here = try mk(&t, "build", "here", .bug);
     try t.assign(here, worker_a);
-    const there = try t.create("ops", "there", .research);
+    const there = try mk(&t, "ops", "there", .research);
     try t.assign(there, worker_a);
 
     const seen = try t.forWorker(testing.allocator, "build", worker_a);
@@ -1250,7 +1854,7 @@ test "a terminal closing leaves the work behind, without an owner" {
     var t = testTasks();
     defer t.deinit();
 
-    const id = try t.create("build", "one", .other);
+    const id = try mk(&t, "build", "one", .other);
     try t.assign(id, worker_a);
     t.forgetWithoutRecord(worker_a, 0);
 
@@ -1262,15 +1866,15 @@ test "1978: a terminal back as the same session takes its open tasks, and not it
     var t = testTasks();
     defer t.deinit();
 
-    const open = try t.create("build", "one", .other);
-    const stuck = try t.create("build", "two", .other);
-    const done = try t.create("build", "three", .other);
-    const theirs = try t.create("build", "four", .other);
+    const open = try mk(&t, "build", "one", .other);
+    const stuck = try mk(&t, "build", "two", .other);
+    const done = try mk(&t, "build", "three", .other);
+    const theirs = try mk(&t, "build", "four", .other);
     try t.assign(open, worker_a);
     try t.assign(stuck, worker_a);
-    try t.setProgress(stuck, worker_a, .blocked);
+    try setProgressTest(&t, stuck, worker_a, .blocked);
     try t.assign(done, worker_a);
-    try t.close(done);
+    try closeTest(&t, done);
     try t.assign(theirs, worker_b);
 
     var moved: std.ArrayListUnmanaged(TaskId) = .empty;
@@ -1286,15 +1890,15 @@ test "1978: a terminal back as the same session takes its open tasks, and not it
     try testing.expectEqual(worker_a, t.get(done).?.owner);
     try testing.expectEqual(worker_b, t.get(theirs).?.owner);
     // And the new terminal is now the one whose word moves it.
-    try t.setProgress(open, 0x9999, .working);
+    try setProgressTest(&t, open, 0x9999, .working);
 }
 
 test "a group going takes its tasks with it" {
     var t = testTasks();
     defer t.deinit();
 
-    _ = try t.create("build", "one", .feature);
-    _ = try t.create("ops", "two", .bug);
+    _ = try mk(&t, "build", "one", .feature);
+    _ = try mk(&t, "ops", "two", .bug);
     t.forgetGroup("build");
 
     const left = try t.inGroup(testing.allocator, "build");
@@ -1310,11 +1914,11 @@ test "#1265: renaming a group re-files its tasks and keeps every number" {
     var t = testTasks();
     defer t.deinit();
 
-    const one = try t.create("old", "one", .feature);
+    const one = try mk(&t, "old", "one", .feature);
     try t.assign(one, worker_a);
-    const two = try t.create("old", "two", .bug);
-    try t.close(two);
-    const other = try t.create("ops", "elsewhere", .bug);
+    const two = try mk(&t, "old", "two", .bug);
+    try closeTest(&t, two);
+    const other = try mk(&t, "ops", "elsewhere", .bug);
 
     try t.renameGroup("old", "new");
 
@@ -1332,7 +1936,7 @@ test "#1265: renaming a group re-files its tasks and keeps every number" {
 
     // Another group's task did not move, and numbering carries on.
     try testing.expectEqualStrings("ops", t.get(other).?.group);
-    try testing.expectEqual(other + 1, try t.create("new", "three", .bug));
+    try testing.expectEqual(other + 1, try mk(&t, "new", "three", .bug));
 }
 
 test "a restored task keeps its number and pushes the counter past it" {
@@ -1352,16 +1956,16 @@ test "a restored task keeps its number and pushes the counter past it" {
     try testing.expectEqual(worker_a, got.owner);
     try testing.expectEqual(Progress.working, got.progress);
 
-    try testing.expectEqual(@as(TaskId, 41), try t.create("build", "fresh", .research));
+    try testing.expectEqual(@as(TaskId, 41), try mk(&t, "build", "fresh", .research));
 }
 
 test "the panel refuses to grow without limit" {
     var t: Tasks = .init(testing.allocator, .{ .max_tasks = 2 });
     defer t.deinit();
 
-    _ = try t.create("build", "one", .other);
-    _ = try t.create("build", "two", .feature);
-    try testing.expectError(error.TooManyTasks, t.create("build", "three", .bug));
+    _ = try mk(&t, "build", "one", .other);
+    _ = try mk(&t, "build", "two", .feature);
+    try testing.expectError(error.TooManyTasks, mk(&t, "build", "three", .bug));
 }
 
 test "closing a task does not free its row, so the default must not be a ceiling" {
@@ -1380,13 +1984,13 @@ test "closing a task does not free its row, so the default must not be a ceiling
 
     var i: usize = 0;
     while (i < 600) : (i += 1) {
-        const id = try t.create("build", "a line", .other);
-        try t.close(id);
+        const id = try mk(&t, "build", "a line", .other);
+        try closeTest(&t, id);
     }
     try testing.expectEqual(@as(usize, 600), t.list.items.len);
 
     // And one more after all of those, which is the case that failed.
-    _ = try t.create("build", "the six hundred and first", .other);
+    _ = try mk(&t, "build", "the six hundred and first", .other);
 }
 
 test "a page hands back a window and says whether there is more" {
@@ -1394,7 +1998,7 @@ test "a page hands back a window and says whether there is more" {
     defer t.deinit();
 
     var i: usize = 0;
-    while (i < 25) : (i += 1) _ = try t.create("build", "a line", .other);
+    while (i < 25) : (i += 1) _ = try mk(&t, "build", "a line", .other);
 
     // Newest first, because that is what a caller almost always wants and a
     // default nobody has to learn is worth more than an extra tool.
@@ -1422,12 +2026,12 @@ test "a page filtered by state, by owner, and by substring" {
     var t = testTasks();
     defer t.deinit();
 
-    const a = try t.create("build", "the parser is slow", .bug);
-    const b = try t.create("build", "the parser is wrong", .bug);
-    const c = try t.create("build", "something else", .feature);
+    const a = try mk(&t, "build", "the parser is slow", .bug);
+    const b = try mk(&t, "build", "the parser is wrong", .bug);
+    const c = try mk(&t, "build", "something else", .feature);
     try t.assign(a, worker_a);
     try t.assign(b, worker_b);
-    try t.close(c);
+    try closeTest(&t, c);
 
     const open_only = try t.page(testing.allocator, "build", .{ .state = .open });
     defer testing.allocator.free(open_only.tasks);
@@ -1455,29 +2059,29 @@ test "done-and-unclosed is counted over the group, never through a page" {
     var t = testTasks();
     defer t.deinit();
 
-    const finished = try t.create("build", "finished and waiting", .bug);
+    const finished = try mk(&t, "build", "finished and waiting", .bug);
     try t.assign(finished, worker_a);
-    try t.setProgress(finished, worker_a, .done);
+    try setProgressTest(&t, finished, worker_a, .done);
 
     // A closed one is closed: its worker is done, and so is the task.
-    const closed = try t.create("build", "finished and checked off", .bug);
+    const closed = try mk(&t, "build", "finished and checked off", .bug);
     try t.assign(closed, worker_a);
-    try t.setProgress(closed, worker_a, .done);
-    try t.close(closed);
+    try setProgressTest(&t, closed, worker_a, .done);
+    try closeTest(&t, closed);
 
     // A cancelled one is not waiting on anybody either.
-    const cancelled = try t.create("build", "called off", .feature);
+    const cancelled = try mk(&t, "build", "called off", .feature);
     try t.assign(cancelled, worker_a);
-    try t.setProgress(cancelled, worker_a, .done);
-    try t.cancel(cancelled);
+    try setProgressTest(&t, cancelled, worker_a, .done);
+    try cancelTest(&t, cancelled);
 
     // Still working: not waiting on the supervisor yet.
-    _ = try t.create("build", "still going", .other);
+    _ = try mk(&t, "build", "still going", .other);
 
     // Another group's finished work is not this group's to report.
-    const elsewhere = try t.create("test", "theirs", .bug);
+    const elsewhere = try mk(&t, "test", "theirs", .bug);
     try t.assign(elsewhere, worker_b);
-    try t.setProgress(elsewhere, worker_b, .done);
+    try setProgressTest(&t, elsewhere, worker_b, .done);
 
     try testing.expectEqual(@as(usize, 1), t.countDoneUnclosed("build"));
     try testing.expectEqual(@as(usize, 1), t.countDoneUnclosed("test"));
@@ -1492,13 +2096,13 @@ test "a worker's page is still only its own open work" {
     var t = testTasks();
     defer t.deinit();
 
-    const mine_open = try t.create("build", "mine, open", .other);
-    const mine_closed = try t.create("build", "mine, closed", .other);
-    const theirs = try t.create("build", "not mine", .other);
+    const mine_open = try mk(&t, "build", "mine, open", .other);
+    const mine_closed = try mk(&t, "build", "mine, closed", .other);
+    const theirs = try mk(&t, "build", "not mine", .other);
     try t.assign(mine_open, worker_a);
     try t.assign(mine_closed, worker_a);
     try t.assign(theirs, worker_b);
-    try t.close(mine_closed);
+    try closeTest(&t, mine_closed);
 
     const p = try t.pageForWorker(testing.allocator, "build", worker_a, .{ .state = .closed });
     defer testing.allocator.free(p.tasks);
@@ -1514,10 +2118,10 @@ test "a task that is not there is not a task" {
     var t = testTasks();
     defer t.deinit();
 
-    try testing.expectError(error.NoSuchTask, t.close(7));
-    try testing.expectError(error.NoSuchTask, t.cancel(7));
+    try testing.expectError(error.NoSuchTask, closeTest(&t, 7));
+    try testing.expectError(error.NoSuchTask, cancelTest(&t, 7));
     try testing.expectError(error.NoSuchTask, t.assign(7, worker_a));
-    try testing.expectError(error.NoSuchTask, t.setProgress(7, worker_a, .done));
+    try testing.expectError(error.NoSuchTask, setProgressTest(&t, 7, worker_a, .done));
     try testing.expect(t.get(7) == null);
 }
 
@@ -1543,7 +2147,7 @@ test "the panel stores what the chapter says it stores and no more" {
     // it is** -- because a supervisor sorting a night's panel was doing it
     // by reading titles, and a convention written into titles is not
     // something anything can filter on.
-    const allowed = [_][]const u8{ "id", "group", "title", "owner", "state", "progress", "kind", "members", "squad", "worktree", "spans" };
+    const allowed = [_][]const u8{ "id", "group", "title", "body", "acceptance", "creator", "related", "dispatched", "owner_session", "conclusion", "cancel_reason", "owner", "state", "progress", "kind", "members", "squad", "worktree", "spans" };
     try testing.expectEqual(allowed.len, names.len);
     for (names) |n| {
         var ok = false;
@@ -1565,7 +2169,7 @@ test "squad: 一张任务可以挂三个成员，owner 是牵头人" {
     var t = testTasks();
     defer t.deinit();
 
-    const id = try t.create("build", "ship it", .other);
+    const id = try mk(&t, "build", "ship it", .other);
     try t.join(id, "开发", "dev", worker_a, "claude-code aaaa1111", 100, true);
     try t.join(id, "测试", "test", worker_b, "claude-code bbbb2222", 110, false);
     try t.join(id, "审核", "review", worker_c, "claude-code cccc3333", 120, false);
@@ -1585,7 +2189,7 @@ test "squad: 位的三态 empty/filled/vacated 互相分得开" {
     var t = testTasks();
     defer t.deinit();
 
-    const id = try t.create("build", "ship it", .other);
+    const id = try mk(&t, "build", "ship it", .other);
     try t.addSlot(id, "测试", "test");
     try testing.expectEqual(Slot.empty, t.get(id).?.members[0].slot);
 
@@ -1604,28 +2208,28 @@ test "squad: 小队任务的 progress 只由牵头人写；非牵头人成员 �
     var t = testTasks();
     defer t.deinit();
 
-    const id = try t.create("build", "ship it", .other);
+    const id = try mk(&t, "build", "ship it", .other);
     try t.join(id, "开发", "dev", worker_a, "", 100, true);
     try t.join(id, "测试", "test", worker_b, "", 110, false);
 
-    try t.setProgress(id, worker_a, .working);
+    try setProgressTest(&t, id, worker_a, .working);
     try testing.expectEqual(Progress.working, t.get(id).?.progress);
-    try testing.expectError(error.NotLead, t.setProgress(id, worker_b, .done));
-    try testing.expectError(error.NotYours, t.setProgress(id, worker_c, .done));
+    try testing.expectError(error.NotLead, setProgressTest(&t, id, worker_b, .done));
+    try testing.expectError(error.NotYours, setProgressTest(&t, id, worker_c, .done));
     try testing.expectEqual(Progress.working, t.get(id).?.progress);
 
     // A task with no squad is unchanged: its owner writes, others do not.
-    const solo = try t.create("build", "alone", .other);
+    const solo = try mk(&t, "build", "alone", .other);
     try t.assign(solo, worker_a);
-    try t.setProgress(solo, worker_a, .done);
-    try testing.expectError(error.NotYours, t.setProgress(solo, worker_b, .done));
+    try setProgressTest(&t, solo, worker_a, .done);
+    try testing.expectError(error.NotYours, setProgressTest(&t, solo, worker_b, .done));
 }
 
 test "squad: 终端关掉后位 vacated，任务不关，牵头人退回 nobody" {
     var t = testTasks();
     defer t.deinit();
 
-    const id = try t.create("build", "ship it", .other);
+    const id = try mk(&t, "build", "ship it", .other);
     try t.join(id, "开发", "dev", worker_a, "claude-code aaaa1111", 100, true);
     try t.join(id, "测试", "test", worker_b, "claude-code bbbb2222", 110, false);
 
@@ -1640,13 +2244,13 @@ test "squad: 终端关掉后位 vacated，任务不关，牵头人退回 nobody"
     try testing.expectEqual(@as(?i64, null), task.spans[1].to_ms);
 
     // Nobody leads, so nobody can report -- on purpose.
-    try testing.expectError(error.NotLead, t.setProgress(id, worker_b, .done));
+    try testing.expectError(error.NotLead, setProgressTest(&t, id, worker_b, .done));
 }
 
 test "squad: forget 把传入的时间写进 span 的 to_ms，不是零" {
     var t = testTasks();
     defer t.deinit();
-    const id = try t.create("build", "ship it", .other);
+    const id = try mk(&t, "build", "ship it", .other);
     try t.join(id, "开发", "dev", worker_a, "", 100, true);
     t.forgetWithoutRecord(worker_a, 4242);
     const task = t.get(id).?;
@@ -1658,7 +2262,7 @@ test "squad: 无成员的旧任务读出来等价于一个无别名成员，且�
     var t = testTasks();
     defer t.deinit();
 
-    const id = try t.create("build", "old", .other);
+    const id = try mk(&t, "build", "old", .other);
     try t.assign(id, worker_a);
 
     const ms = try membersOf(testing.allocator, t.get(id).?);
@@ -1672,7 +2276,7 @@ test "squad: 无成员的旧任务读出来等价于一个无别名成员，且�
     try testing.expectEqual(@as(usize, 0), t.get(id).?.members.len);
     try testing.expectEqual(@as(usize, 0), t.get(id).?.spans.len);
 
-    const none = try t.create("build", "nobody", .other);
+    const none = try mk(&t, "build", "nobody", .other);
     const ms2 = try membersOf(testing.allocator, t.get(none).?);
     defer testing.allocator.free(ms2);
     try testing.expectEqual(Slot.empty, ms2[0].slot);
@@ -1682,7 +2286,7 @@ test "squad: spans 给出 (alias, id, session, from_ms, to_ms)，open 区间 to_
     var t = testTasks();
     defer t.deinit();
 
-    const id = try t.create("build", "ship it", .other);
+    const id = try mk(&t, "build", "ship it", .other);
     try t.join(id, "测试", "test", worker_b, "claude-code bbbb2222", 100, false);
     try t.leave(id, "测试", 300);
     try t.join(id, "测试", "test", worker_c, "claude-code cccc3333", 400, false);
@@ -1702,7 +2306,7 @@ test "squad: spans 给出 (alias, id, session, from_ms, to_ms)，open 区间 to_
 test "squad: 2470 noteSession 回填 join 时为空的 session，成员和 span 都有值" {
     var t = testTasks();
     defer t.deinit();
-    const id = try t.create("build", "ship it", .other);
+    const id = try mk(&t, "build", "ship it", .other);
     try t.join(id, "开发", "dev", worker_b, "", 100, false);
     try testing.expectEqualStrings("", t.get(id).?.members[0].session);
 
@@ -1727,7 +2331,7 @@ test "squad: 2470 noteSession 回填 join 时为空的 session，成员和 span 
 test "squad: 2470 同一终端换 session：旧 span 在 at_ms 关掉，另开一段新的" {
     var t = testTasks();
     defer t.deinit();
-    const id = try t.create("build", "ship it", .other);
+    const id = try mk(&t, "build", "ship it", .other);
     try t.join(id, "开发", "dev", worker_b, "claude-code aaaa1111", 100, false);
 
     var changed: std.ArrayListUnmanaged(TaskId) = .empty;
@@ -1746,7 +2350,7 @@ test "squad: 2470 同一终端换 session：旧 span 在 at_ms 关掉，另开�
 test "squad: 2470 不是成员的终端调 noteSession，什么都不改" {
     var t = testTasks();
     defer t.deinit();
-    const id = try t.create("build", "ship it", .other);
+    const id = try mk(&t, "build", "ship it", .other);
     try t.join(id, "开发", "dev", worker_b, "", 100, false);
 
     var changed: std.ArrayListUnmanaged(TaskId) = .empty;
@@ -1762,7 +2366,7 @@ test "squad: 2470 不是成员的终端调 noteSession，什么都不改" {
 test "squad: 2470 join 时终端已知 session（先 join 空串再立刻回填），成员和 span 都有值" {
     var t = testTasks();
     defer t.deinit();
-    const id = try t.create("build", "ship it", .other);
+    const id = try mk(&t, "build", "ship it", .other);
     // What `App.taskJoin` does for an agent that is already running.
     try t.join(id, "开发", "dev", worker_b, "", 100, false);
     var changed: std.ArrayListUnmanaged(TaskId) = .empty;
@@ -1774,6 +2378,155 @@ test "squad: 2470 join 时终端已知 session（先 join 空串再立刻回填�
     try testing.expectEqualStrings("claude-code aaaa1111", task.spans[0].session);
 }
 
+// -- task records v2 (task 3499) -------------------------------------------
+
+/// `n` copies of a three-byte Chinese character: `n` Unicode scalar
+/// values, `3n` bytes. **Scalar values, not bytes** is the whole point of
+/// the floor, and a test that counted bytes would pass a body of twenty
+/// characters.
+fn cjkBody(buf: []u8, n: usize) []const u8 {
+    var i: usize = 0;
+    while (i < n) : (i += 1) @memcpy(buf[i * 3 ..][0..3], "任");
+    return buf[0 .. n * 3];
+}
+
+test "3499: the body floor counts Unicode scalar values, and the body is not the title" {
+    var t = testTasks();
+    defer t.deinit();
+
+    var buf60: [180]u8 = undefined;
+    var buf59: [177]u8 = undefined;
+    // 60 Chinese characters = 180 bytes = 60 scalar values: through.
+    const id = try t.create("build", "任务", cjkBody(&buf60, 60), "验收", .feature, worker_a, &.{});
+    try testing.expectEqualStrings(cjkBody(&buf60, 60), t.get(id).?.body);
+    // 59: refused, though it is 177 bytes.
+    try testing.expectError(
+        error.BodyTooShort,
+        t.create("build", "任务二", cjkBody(&buf59, 59), "验收", .feature, worker_a, &.{}),
+    );
+
+    var ascii59: [59]u8 = @splat('a');
+    try testing.expectError(error.BodyTooShort, t.create("build", "x", &ascii59, "验收", .feature, worker_a, &.{}));
+
+    try testing.expectError(
+        error.BodyEqualsTitle,
+        t.create("build", "identical", "identical", "验收", .feature, worker_a, &.{}),
+    );
+    try testing.expectError(
+        error.EmptyAcceptance,
+        t.create("build", "x", cjkBody(&buf60, 60), "  \n ", .feature, worker_a, &.{}),
+    );
+    // Invalid UTF-8 is not a lossy string: it is refused.
+    const bad = [_]u8{ 0xff, 0xfe, 0xfd };
+    try testing.expectError(
+        error.BadBody,
+        t.create("build", "x", &bad, "验收", .feature, worker_a, &.{}),
+    );
+}
+
+test "3499: related is same-group, existing, not itself, no repeats, and bounded" {
+    var t = testTasks();
+    defer t.deinit();
+    var buf: [180]u8 = undefined;
+    const body = cjkBody(&buf, 60);
+
+    const a = try t.create("build", "a", body, "验收", .feature, worker_a, &.{});
+    const b = try t.create("build", "b", body, "验收", .bug, worker_a, &.{});
+    const other = try t.create("ops", "elsewhere", body, "验收", .research, worker_a, &.{});
+
+    const c = try t.create("build", "c", body, "验收", .other, worker_a, &.{ a, b });
+    try testing.expectEqualSlices(TaskId, &.{ a, b }, t.get(c).?.related);
+
+    try testing.expectError(error.BadRelated, t.create("build", "d", body, "验收", .other, worker_a, &.{999}));
+    try testing.expectError(error.BadRelated, t.create("build", "d", body, "验收", .other, worker_a, &.{other}));
+    try testing.expectError(error.BadRelated, t.create("build", "d", body, "验收", .other, worker_a, &.{ a, a }));
+    // A task cannot refer to itself: the number is not known until it is
+    // made, so the only way to say it is a reference that does not exist
+    // yet -- and that is `BadRelated` for the other reason.
+    try testing.expectError(error.BadRelated, t.setRelated(c, &.{c}));
+}
+
+test "3499: working on a task with a body needs a dispatch to this holder and session" {
+    var t = testTasks();
+    defer t.deinit();
+    var buf: [180]u8 = undefined;
+
+    const id = try t.create("build", "ship it", cjkBody(&buf, 60), "验收", .feature, 0x1111, &.{});
+    try t.assign(id, worker_a);
+
+    // Nobody was sent it: refused.
+    try testing.expectError(error.NotDispatched, t.setProgress(id, worker_a, .working, "", "claude-code s1"));
+    try testing.expectEqual(Progress.queued, t.get(id).?.progress);
+
+    // A dispatch to this terminal and session: allowed.
+    try t.markDispatched(id, "", worker_a, "claude-code s1", 10);
+    try t.setProgress(id, worker_a, .working, "", "claude-code s1");
+    try testing.expectEqual(Progress.working, t.get(id).?.progress);
+
+    // The same terminal, a new session (/clear): the old send is not
+    // inherited.
+    try testing.expectError(error.NotDispatched, t.setProgress(id, worker_a, .working, "", "claude-code s2"));
+    // A different agent in the same seat: neither. (The seat of a task
+    // with no squad is its owner, so moving the task is what replacing the
+    // holder means. A different terminal with the *same* session is the
+    // same resumed agent, and that case is allowed on purpose.)
+    try t.assign(id, worker_b);
+    try testing.expectError(error.NotDispatched, t.setProgress(id, worker_b, .working, "", "claude-code s9"));
+}
+
+test "3499: a replacement terminal in a squad seat does not inherit the send" {
+    var t = testTasks();
+    defer t.deinit();
+    var buf: [180]u8 = undefined;
+
+    const id = try t.create("build", "ship it", cjkBody(&buf, 60), "验收", .feature, 0x1111, &.{});
+    try t.addSlot(id, "开发", "dev");
+    try t.join(id, "开发", "dev", worker_a, "claude-code s1", 10, true);
+    try t.markDispatched(id, "开发", worker_a, "claude-code s1", 20);
+    try t.setProgress(id, worker_a, .working, "", "claude-code s1");
+
+    // The seat is given up and taken by another terminal.
+    try t.leave(id, "开发", 30);
+    try t.join(id, "开发", "dev", worker_b, "claude-code s2", 40, true);
+    try testing.expectError(error.NotDispatched, t.setProgress(id, worker_b, .working, "", "claude-code s2"));
+}
+
+test "3499: an old task still moves, closes and cancels, but needs today's words" {
+    var t = testTasks();
+    defer t.deinit();
+
+    // A task from before the body existed: `""` is what that means, and
+    // nothing may ask for it through `create`.
+    try t.restore(.{ .id = 3499, .group = "build", .title = "from before", .owner = worker_a, .state = .open, .progress = .queued });
+    // The dispatch guard does not apply: there is no body to have sent.
+    try t.setProgress(3499, worker_a, .working, "", "");
+    try testing.expectEqual(Progress.working, t.get(3499).?.progress);
+
+    // A close still needs a conclusion, even for it.
+    try testing.expectError(error.EmptyConclusion, t.close(3499, "  "));
+    try t.close(3499, "checked it by hand");
+    try testing.expectEqual(State.closed, t.get(3499).?.state);
+
+    try t.restore(.{ .id = 3500, .group = "build", .title = "called off", .state = .open, .progress = .queued });
+    try testing.expectError(error.EmptyReason, t.cancel(3500, ""));
+    try t.cancel(3500, "no longer wanted");
+    try testing.expectEqual(State.cancelled, t.get(3500).?.state);
+}
+
+test "3499: blocked needs a reason and every other progress does not" {
+    var t = testTasks();
+    defer t.deinit();
+    var buf: [180]u8 = undefined;
+    const id = try t.create("build", "ship it", cjkBody(&buf, 60), "验收", .feature, 0x1111, &.{});
+    try t.assign(id, worker_a);
+    try t.markDispatched(id, "", worker_a, "", 1);
+
+    try testing.expectError(error.EmptyReason, t.setProgress(id, worker_a, .blocked, "  ", ""));
+    try t.setProgress(id, worker_a, .blocked, "waiting on a review", "");
+    try testing.expectEqual(Progress.blocked, t.get(id).?.progress);
+    try t.setProgress(id, worker_a, .queued, "", "");
+}
+
 test "worktree: 任务的树状态由 kind 给默认；已建的树不会被改回 planned" {
     try testing.expectEqual(WorktreeState.planned, WorktreeState.forKind(.feature));
     try testing.expectEqual(WorktreeState.planned, WorktreeState.forKind(.bug));
@@ -1782,7 +2535,7 @@ test "worktree: 任务的树状态由 kind 给默认；已建的树不会被改�
 
     var tasks: Tasks = .init(testing.allocator, .{});
     defer tasks.deinit();
-    const id = try tasks.create("build", "t", .bug);
+    const id = try mk(&tasks, "build", "t", .bug);
     // Not said yet: the state a task has before anyone is asked.
     try testing.expectEqual(WorktreeState.unset, tasks.get(id).?.worktree);
     try tasks.setWorktree(id, .planned);

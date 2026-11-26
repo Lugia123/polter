@@ -27,10 +27,17 @@ enum ControlRoomTasks {
     enum LogLine: Decodable, Equatable {
         /// `at` and `who` nil on a line that has none -- the one that says
         /// what came before was merged has no who (API.md §2.0).
-        case event(at: String?, who: String?, text: String, last: Bool)
+        ///
+        /// `reason`, `conclusion` and `sent` are the record v2 additions
+        /// (`task-records-v2-contract.md` §4.4), all optional: a progress
+        /// line's reason, a close's conclusion, and whether a dispatch
+        /// line reached its terminal. Nil on an old answer, and on a line
+        /// that has none.
+        case event(at: String?, who: String?, text: String, last: Bool,
+                   reason: String?, conclusion: String?, sent: Bool?)
         case gap(text: String)
 
-        private enum Keys: String, CodingKey { case entry, at, who, text, last }
+        private enum Keys: String, CodingKey { case entry, at, who, text, last, reason, conclusion, sent }
         private enum Entry: String, Decodable { case event, gap }
 
         init(from decoder: Decoder) throws {
@@ -38,11 +45,105 @@ enum ControlRoomTasks {
             switch try c.decode(Entry.self, forKey: .entry) {
             case .event:
                 self = .event(at: try c.decodeIfPresent(String.self, forKey: .at), who: try c.decodeIfPresent(String.self, forKey: .who),
-                              text: try c.decode(String.self, forKey: .text), last: try c.decode(Bool.self, forKey: .last))
+                              text: try c.decode(String.self, forKey: .text), last: try c.decode(Bool.self, forKey: .last),
+                              reason: try c.decodeIfPresent(String.self, forKey: .reason),
+                              conclusion: try c.decodeIfPresent(String.self, forKey: .conclusion),
+                              sent: try c.decodeIfPresent(Bool.self, forKey: .sent))
             case .gap:
                 self = .gap(text: try c.decode(String.self, forKey: .text))
             }
         }
+    }
+
+    /// A task related to this one (`related`, §4.3): a number, its title
+    /// and the state word the core sends. Pressed, it opens that task.
+    struct Related: Decodable, Equatable, Identifiable {
+        var id: UInt64
+        var title: String
+        var state: String
+    }
+
+    /// One dispatch (`dispatches`, §4.3): who sent what to which seat, and
+    /// whether it reached the terminal. `why` is "" on success, otherwise
+    /// the refusal's own word.
+    struct Dispatch: Decodable, Equatable {
+        var at: String
+        var who: String
+        var seat: String
+        var text: String
+        var sent: Bool
+        var why: String
+    }
+
+    /// One message of the task's own channel (§4.3). The public channel's
+    /// mentions are `Said` beside this, and the two are never mixed.
+    struct ChannelLine: Decodable, Equatable {
+        var seq: UInt64
+        var at: String
+        var who: String
+        var text: String
+    }
+
+    /// The open task's channel, every page read so far (#3500). The
+    /// Windows host's `tasks::ChannelPages`: **the order is the core's;
+    /// nothing sorts here.** A page is oldest first, an older page goes in
+    /// front of everything already read, and a newest page fills in at the
+    /// end. Duplicates at a page boundary are dropped by `seq`.
+    ///
+    /// **A page for another task is dropped**: an answer may arrive after
+    /// the person opened a different task.
+    struct ChannelPages: Equatable {
+        /// The task these pages belong to; nil before anything was read.
+        var task: UInt64?
+        private(set) var entries: [ChannelLine] = []
+        /// Whether the page draws its "older" control.
+        private(set) var more = false
+        private var noMore = false
+        private var olderLoaded = false
+
+        /// The task open now: a different one starts with no pages.
+        mutating func reset(to task: UInt64?) {
+            if self.task == task { return }
+            self.task = task
+            entries = []
+            more = false
+            noMore = false
+            olderLoaded = false
+        }
+
+        /// Keep `page`, read for `task`. `older` says it was asked for with
+        /// `channel_before`; a page for another task, or one from a core
+        /// before this key existed, changes nothing.
+        mutating func merge(task: UInt64?, visible: Bool?, page: [ChannelLine], pageMore: Bool, older: Bool) {
+            guard task == self.task else { return }
+            guard let visible else { return }
+            guard visible else {
+                // Not yours to see: no messages and no "older". Not "the
+                // history ended" -- it was never readable.
+                entries = []
+                more = false
+                noMore = false
+                olderLoaded = false
+                return
+            }
+            if older {
+                olderLoaded = true
+                if !pageMore { noMore = true }
+                // Oldest first, in front: the page first, then what is
+                // already here that it did not repeat.
+                let had = Set(page.map(\.seq))
+                entries = page + entries.filter { !had.contains($0.seq) }
+            } else {
+                // A newest page fills in at the end; a boundary message
+                // already here is not repeated.
+                let had = Set(entries.map(\.seq))
+                entries += page.filter { !had.contains($0.seq) }
+            }
+            more = olderLoaded ? !noMore : pageMore
+        }
+
+        /// The oldest message read: the next older page's cursor.
+        var oldest: UInt64? { entries.first?.seq }
     }
 
     struct Said: Decodable, Equatable {
@@ -112,8 +213,33 @@ enum ControlRoomTasks {
     }
 
     struct Detail: Decodable, Equatable {
+        /// Whether the answer carries the record v2 keys at all. **Not a
+        /// contract key**: this is the host reading the answer. A core
+        /// before record v2 sends none of them and the page keeps its old
+        /// shape; a v2 core says `body_source:"legacy"` for an old task
+        /// and that task does get the new sections, each saying what its
+        /// record does not have (§4.3, §4.5).
+        var record_v2 = false
         var body_title: String
         var body: String
+        /// `"task"` -- the stored original -- or `"legacy"` -- the
+        /// compatible display the core builds for an old task. The core
+        /// says which; the host never compares body with title.
+        var body_source = ""
+        var acceptance_title = ""
+        var acceptance = ""
+        /// The creator's display name; "" for an old task.
+        var creator = ""
+        var related: [Related] = []
+        var dispatch_title = ""
+        var dispatches: [Dispatch] = []
+        var channel_title = ""
+        var channel: [ChannelLine] = []
+        /// `false` is the core saying "not yours to see", which is not an
+        /// empty channel. **Nil is an answer from before this key** -- the
+        /// section is not drawn, not called invisible.
+        var channel_visible: Bool?
+        var channel_more = false
         var log_title: String
         var log: [LogLine]
         var said_title: String
@@ -121,6 +247,12 @@ enum ControlRoomTasks {
         var squad: SquadDetail?
         var worktree: WorktreeDetail?
         var tokens: TokensDetail?
+
+        /// An old task as a record v2 core describes it.
+        var isLegacy: Bool { body_source == "legacy" }
+        /// The page before record v2: none of the new keys were in the
+        /// answer, so nothing new is drawn.
+        var hasRecordV2: Bool { record_v2 }
     }
 
     struct Task: Decodable, Equatable, Identifiable {
@@ -289,12 +421,38 @@ enum ControlRoomTasks {
     }
 
     private static func readDetail(_ r: Reader, _ v: Reader.Object, _ path: String) -> Detail {
+        // §4.5: a v2 answer writes every new key. `body_source` is the one
+        // that says so; absent is a core before record v2, whose page is
+        // drawn exactly as it was -- nothing called "not saved" by a core
+        // that never said it would save it.
+        let recordV2 = v["body_source"] is String
+        /// A key that may be absent because it is optional (§4.4): nil
+        /// without saying so; present and not words is said.
+        func optText(_ x: Reader.Object, _ p: String, _ key: String) -> String? {
+            guard let value = x[key] else { return nil }
+            if value is NSNull { return nil }
+            if let s = value as? String { return s }
+            r.miss(Reader.join(p, key))
+            return nil
+        }
+        func optBool(_ x: Reader.Object, _ p: String, _ key: String) -> Bool? {
+            guard let value = x[key] else { return nil }
+            if value is NSNull { return nil }
+            if let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() { return n.boolValue }
+            r.miss(Reader.join(p, key))
+            return nil
+        }
         let lp = Reader.join(path, "log")
         let log = r.list(v, path, "log").enumerated().compactMap { i, l -> LogLine? in
             let l = (l as? Reader.Object) ?? [:], p = Reader.at(lp, i)
             switch l["entry"] as? String {
             case "event":
-                return .event(at: r.nullableText(l, p, "at"), who: r.nullableText(l, p, "who"), text: r.text(l, p, "text"), last: r.bool(l, p, "last") ?? false)
+                return .event(at: r.nullableText(l, p, "at"), who: r.nullableText(l, p, "who"), text: r.text(l, p, "text"), last: r.bool(l, p, "last") ?? false,
+                              // §4.4: optional on every line -- absent is
+                              // a line with none, not a key the answer lost.
+                              reason: optText(l, p, "reason"),
+                              conclusion: optText(l, p, "conclusion"),
+                              sent: optBool(l, p, "sent"))
             case "gap":
                 // The core writes every key on every line (API.md §2.0):
                 // a gap's `at` and `who` null, its `last` false. Read, so
@@ -358,7 +516,51 @@ enum ControlRoomTasks {
             return TokensDetail(total: total, breakdown: breakdown)
         }()
 
-        return Detail(body_title: r.text(v, path, "body_title"), body: r.text(v, path, "body"), log_title: r.text(v, path, "log_title"),
+        // Record v2 (§4.3). Read only when the answer says it is one;
+        // an older answer keeps the shape it had.
+        let bodySource: String = {
+            guard recordV2 else { return "legacy" }
+            switch r.text(v, path, "body_source") {
+            case "task": return "task"
+            case "legacy": return "legacy"
+            default:
+                r.miss(Reader.join(path, "body_source"))
+                return "legacy"
+            }
+        }()
+        let relatedPath = Reader.join(path, "related")
+        let related: [Related] = recordV2 ? r.list(v, path, "related").enumerated().compactMap { i, x in
+            let x = (x as? Reader.Object) ?? [:], p = Reader.at(relatedPath, i)
+            guard let id = r.int(x, p, "id") else { return nil }
+            return Related(id: id, title: r.text(x, p, "title"), state: r.text(x, p, "state"))
+        } : []
+        let dp = Reader.join(path, "dispatches")
+        let dispatches: [Dispatch] = recordV2 ? r.list(v, path, "dispatches").enumerated().map { i, x in
+            let x = (x as? Reader.Object) ?? [:], p = Reader.at(dp, i)
+            return Dispatch(at: r.text(x, p, "at"), who: r.text(x, p, "who"), seat: r.text(x, p, "seat"),
+                            text: r.text(x, p, "text"), sent: r.bool(x, p, "sent") ?? false, why: r.text(x, p, "why"))
+        } : []
+        let cp = Reader.join(path, "channel")
+        let channel: [ChannelLine] = recordV2 ? r.list(v, path, "channel").enumerated().compactMap { i, x in
+            let x = (x as? Reader.Object) ?? [:], p = Reader.at(cp, i)
+            guard let seq = r.int(x, p, "seq") else { return nil }
+            return ChannelLine(seq: seq, at: r.text(x, p, "at"), who: r.text(x, p, "who"), text: r.text(x, p, "text"))
+        } : []
+
+        return Detail(record_v2: recordV2,
+                      body_title: r.text(v, path, "body_title"), body: r.text(v, path, "body"),
+                      body_source: bodySource,
+                      acceptance_title: recordV2 ? r.text(v, path, "acceptance_title") : "",
+                      acceptance: recordV2 ? r.text(v, path, "acceptance") : "",
+                      creator: recordV2 ? r.text(v, path, "creator") : "",
+                      related: related,
+                      dispatch_title: recordV2 ? r.text(v, path, "dispatch_title") : "",
+                      dispatches: dispatches,
+                      channel_title: recordV2 ? r.text(v, path, "channel_title") : "",
+                      channel: channel,
+                      channel_visible: recordV2 ? r.bool(v, path, "channel_visible") : nil,
+                      channel_more: recordV2 ? (r.bool(v, path, "channel_more") ?? false) : false,
+                      log_title: r.text(v, path, "log_title"),
                       log: log, said_title: r.text(v, path, "said_title"), said: said, squad: squad, worktree: worktree, tokens: tokens)
     }
 
@@ -368,11 +570,14 @@ enum ControlRoomTasks {
     /// (#2083: **the core filters**, asked again at every change), and
     /// `selected` the one the arrow keys are on -- what Enter's hint speaks
     /// of: "fold" for the open one, "open" for another.
-    static func request(group: String, openTask: UInt64?, closed: Bool, filter: String? = nil, selected: UInt64? = nil) -> String {
+    static func request(group: String, openTask: UInt64?, closed: Bool, filter: String? = nil, selected: UInt64? = nil,
+                        channelBefore: UInt64? = nil, channelLimit: UInt64? = nil) -> String {
         let quoted = ControlRoomPageRequest.quoted(group)
         let open = (openTask.map { ",\"open_task\":\($0)" } ?? "") + (selected.map { ",\"selected\":\($0)" } ?? "")
         let typed = filter.map { ",\"filter\":\(ControlRoomPageRequest.quoted($0))" } ?? ""
-        return "{\"page\":\"tasks\",\"group\":\(quoted)\(open),\"closed\":\(closed)\(typed)}"
+        // §4.1: the channel page's cursor and size, only while paging.
+        let page = (channelBefore.map { ",\"channel_before\":\($0)" } ?? "") + (channelLimit.map { ",\"channel_limit\":\($0)" } ?? "")
+        return "{\"page\":\"tasks\",\"group\":\(quoted)\(open),\"closed\":\(closed)\(typed)\(page)}"
     }
 
     /// Whether a key-down is the task page's Return: Return or keypad Enter
@@ -409,6 +614,77 @@ enum ControlRoomTasks {
     /// (`briefRows` in chat.zig, #2043), and the Windows host's
     /// `tasks_scene::GOAL_ROWS`.
     static let goalRowLimit = 2
+
+    /// Whether the detail is one column at this width (#3500): the
+    /// Windows host's `k::DETAIL_NARROW_WIDTH`.
+    static func narrowDetail(width: CGFloat) -> Bool {
+        width < CGFloat(ControlRoomLook.TaskPage.detailNarrowWidth)
+    }
+
+    /// A related task's chip width: its words and the key box's padding.
+    /// The Windows host's `related_section`.
+    static func chipWidth(_ r: Related, measure: (String) -> CGFloat) -> CGFloat {
+        measure("#\(r.id) \(r.title)") + 2 * CGFloat(ControlRoomLook.TaskPage.keyPadX)
+    }
+
+    /// The chips in rows `width` wide, in the core's order: a chip that
+    /// does not fit goes to the next row; one wider than the page has a row
+    /// of its own (its words are cut by the text's own line limit).
+    static func relatedRows(_ related: [Related], width: CGFloat, measure: (String) -> CGFloat) -> [[Related]] {
+        var rows: [[Related]] = []
+        var row: [Related] = []
+        var used: CGFloat = 0
+        let gap = CGFloat(ControlRoomLook.TaskPage.keyGap)
+        for rel in related {
+            let w = min(chipWidth(rel, measure: measure), width)
+            if !row.isEmpty && used + gap + w > width {
+                rows.append(row)
+                row = []
+                used = 0
+            }
+            if !row.isEmpty { used += gap }
+            row.append(rel)
+            used += w
+        }
+        if !row.isEmpty { rows.append(row) }
+        return rows
+    }
+
+    /// Whether a dispatch reached its terminal. **The words are the
+    /// host's**: `sent` is the core's fact, the sentence is not.
+    static func sentWord(_ sent: Bool) -> String {
+        sent ? String(localized: "Sent", comment: "任务详情·下发指令：已送进终端")
+             : String(localized: "Not sent", comment: "任务详情·下发指令：没有送进终端")
+    }
+
+    /// Why a dispatch did not reach: a code this build knows gets a
+    /// sentence, anything else is drawn as the code itself -- a guess
+    /// would call a refusal a delivery. The Windows host's `why_word`.
+    static func whyWord(_ why: String) -> String {
+        switch why {
+        case "": return ""
+        case "UserPresent": return String(localized: "the person is at the keyboard", comment: "任务详情·派单失败原因：人在键盘前")
+        case "DraftInLine": return String(localized: "a half-typed line is in the terminal", comment: "任务详情·派单失败原因：终端里有没发出去的话")
+        case "NoAgent": return String(localized: "no agent is in the terminal", comment: "任务详情·派单失败原因：终端里没有 agent")
+        case "ApprovalOnScreen": return String(localized: "a permission box is on its screen", comment: "任务详情·派单失败原因：屏幕上有权限框")
+        case "NotAtPrompt": return String(localized: "it is not at its prompt", comment: "任务详情·派单失败原因：不在提示符")
+        case "AgentBusy": return String(localized: "the agent is busy", comment: "任务详情·派单失败原因：agent 正忙")
+        default: return why
+        }
+    }
+
+    /// What a section says when its record has nothing: **two states that
+    /// look alike are two sentences** -- an old task's record never had
+    /// it, a v2 task's record has it and it is empty.
+    static func notRecorded(legacy: Bool) -> String {
+        legacy ? String(localized: "Not saved", comment: "任务详情：旧任务的记录里没有这一项")
+               : String(localized: "Not filled in", comment: "任务详情：新任务的这一项是空的")
+    }
+
+    static func noDispatchYet(legacy: Bool) -> String {
+        legacy ? String(localized: "Not saved", comment: "任务详情：旧任务的记录里没有派单历史")
+               : String(localized: "No dispatch yet", comment: "任务详情：新任务还没有派过指令")
+    }
 
     /// The goal's rows `width` wide: each of the core's lines wrapped on its
     /// own (#2060: run together they read "…工具条- api: …"), the empty ones

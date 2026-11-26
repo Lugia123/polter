@@ -106,6 +106,9 @@ pub const floor_tools = [_][]const u8{
     "group_post",
     "task_progress",
     "task_list",
+    // The task's own words, not only its title (task 3499). A worker whose
+    // context was compacted away needs this to read what it was given.
+    "task_detail",
 };
 
 pub const Persona = struct {

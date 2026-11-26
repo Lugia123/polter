@@ -277,3 +277,154 @@ struct WorkbenchTabs3175Tests {
         #expect(store.workbench(first).files.isEmpty)
     }
 }
+
+/// 3492: the file tab's own menu -- Close Others / to the Right / All,
+/// pin and unpin, and the unsaved text that survives a bulk close.
+struct WorkbenchTabMenu3492Tests {
+    typealias Tabs = PreviewSlot.Workbench
+
+    private func file(_ name: String, pinned: Bool = false, dirty: Bool = false) -> Tabs.File {
+        .init(workdirId: "root", path: "/root/" + name, rel: name, pinned: pinned, dirty: dirty)
+    }
+
+    private func makeTabs(_ names: [String]) -> Tabs {
+        var tabs = Tabs()
+        for name in names { tabs.open(file(name)) }
+        return tabs
+    }
+
+    @Test func closeOthersKeepsTheTargetAndPinnedTabs3492() {
+        var tabs = makeTabs(["a", "b", "c", "d"])
+        tabs.setPinned("/root/c", true)
+        #expect(tabs.files.map(\.rel) == ["c", "a", "b", "d"], "a pinned tab stands before the unpinned ones")
+        tabs.open(file("b"))
+        tabs.closeOthers(than: "/root/b")
+        #expect(tabs.files.map(\.rel) == ["c", "b"])
+        #expect(tabs.selected == "/root/b")
+    }
+
+    @Test func closeToTheRightClosesOnlyWhatIsAfterIt3492() {
+        var tabs = makeTabs(["a", "b", "c", "d"])
+        tabs.open(file("b"))
+        tabs.closeToRight(of: "/root/b")
+        #expect(tabs.files.map(\.rel) == ["a", "b"])
+        #expect(tabs.selected == "/root/b")
+
+        // A selected tab that was on the closed side moves left.
+        tabs.open(file("d"))
+        tabs.closeToRight(of: "/root/b")
+        #expect(tabs.files.map(\.rel) == ["a", "b"])
+        #expect(tabs.selected == "/root/b")
+    }
+
+    @Test func closeAllClosesPinnedAndLeavesUnsavedTabs3492() {
+        var tabs = makeTabs(["a", "b", "c"])
+        tabs.setPinned("/root/c", true)
+        tabs.setDirty("/root/b", true)
+        tabs.open(file("b"))
+        tabs.closeAll()
+        #expect(tabs.files.map(\.rel) == ["b"], "Close All closes pinned tabs but an unsaved tab is kept")
+        #expect(tabs.selected == "/root/b")
+        tabs.closeAll(force: true)
+        #expect(tabs.files.isEmpty)
+        #expect(tabs.selected == nil)
+    }
+
+    @Test func aDirtyTabClosesOnlyWhenThePersonSaysSo3492() {
+        var tabs = makeTabs(["a"])
+        tabs.setDirty("/root/a", true)
+        // **Out of the `#expect`**: `close` is mutating, and the macro's
+        // expansion makes the value it calls through immutable ("cannot use
+        // mutating member on immutable value: '$0' is immutable").
+        let refused = tabs.close("/root/a")
+        #expect(refused == false, "an unsaved tab is not closed by the plain Close")
+        #expect(tabs.files.map(\.rel) == ["a"])
+        let forced = tabs.close("/root/a", force: true)
+        #expect(forced)
+        #expect(tabs.files.isEmpty)
+    }
+
+    @Test func pinningPutsATabAfterThePinnedOnes3492() {
+        var tabs = makeTabs(["a", "b", "c"])
+        tabs.setPinned("/root/c", true)
+        tabs.setPinned("/root/b", true)
+        #expect(tabs.files.map(\.rel) == ["c", "b", "a"])
+        tabs.setPinned("/root/c", false)
+        #expect(tabs.files.map(\.rel) == ["b", "c", "a"], "unpinning puts the tab after the last pinned one")
+        // A tab opened as pinned lands at the end of the pinned run.
+        tabs.open(file("p", pinned: true))
+        #expect(tabs.files.map(\.rel) == ["b", "p", "c", "a"])
+    }
+
+    @Test func reopeningATabKeepsItsPinnedAndUnsavedState3492() {
+        var tabs = makeTabs(["a", "b"])
+        tabs.setPinned("/root/a", true)
+        tabs.setDirty("/root/b", true)
+        // What a click in the tree does: a path, and no opinion about the
+        // two flags.
+        tabs.open(file("a"))
+        tabs.open(file("b"))
+        #expect(tabs.files.map(\.rel) == ["a", "b"])
+        #expect(tabs.files[0].pinned)
+        #expect(tabs.files[1].dirty)
+    }
+
+    @Test func bulkCloseKeepsTheSelectionOnItsOldPlace3492() {
+        var tabs = makeTabs(["a", "b", "c", "d"])
+        tabs.open(file("b"))
+        tabs.closeToRight(of: "/root/a")
+        #expect(tabs.files.map(\.rel) == ["a"])
+        #expect(tabs.selected == "/root/a", "the selected tab was closed, so the tab at its old place takes over")
+    }
+}
+
+/// 3492's draft half, added when the mac workbench was unfrozen: **leaving
+/// a tab does not clear its unsaved text**, and only an explicit discard
+/// lets it go. The host's one live page is what makes this a question at
+/// all.
+struct WorkbenchDraft3492Tests {
+    typealias Tabs = PreviewSlot.Workbench
+    typealias Draft = PreviewSlot.Workbench.Draft
+
+    private func file(_ name: String) -> Tabs.File {
+        .init(workdirId: "root", path: "/root/" + name, rel: name)
+    }
+
+    private func makeTabs(_ names: [String]) -> Tabs {
+        var tabs = Tabs()
+        for name in names { tabs.open(file(name)) }
+        return tabs
+    }
+
+    @Test func switchingDoesNotResetTheDraft3492() {
+        var tabs = makeTabs(["a", "b"])
+        // The dirty tab is the one **left**: a tab becomes dirty only while
+        // it is selected (there is one live page).
+        tabs.open(file("a"))
+        tabs.setDirty("/root/a", true)
+        tabs.open(file("b"))
+        #expect(tabs.selected == "/root/b")
+        #expect(tabs.unsaved("/root/a"), "leaving a tab does not clear its dirty flag")
+        #expect(tabs.anyUnsaved)
+    }
+
+    @Test func theQuestionDefaultsToCancel3492() {
+        #expect(Draft.default == .cancel, "Return must not discard text")
+    }
+
+    @Test func onlyDiscardLetsTheTabGo3492() {
+        var tabs = makeTabs(["a"])
+        tabs.setDirty("/root/a", true)
+        // **Out of the `#expect`**: `answered` is mutating, and the macro's
+        // expansion makes the value it calls through immutable.
+        let cancelled = tabs.answered("/root/a", .cancel)
+        #expect(!cancelled)
+        #expect(tabs.unsaved("/root/a"))
+        let saved = tabs.answered("/root/a", .save)
+        #expect(!saved, "the model cannot save; the caller comes back")
+        #expect(tabs.unsaved("/root/a"))
+        let discarded = tabs.answered("/root/a", .discard)
+        #expect(discarded)
+        #expect(!tabs.unsaved("/root/a"))
+    }
+}

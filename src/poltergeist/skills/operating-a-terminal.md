@@ -243,16 +243,31 @@ one or two sentences. For long output, link a file or split at complete
 Markdown block/table-row boundaries. Check `cut` in the reply and continue
 only the missing remainder. Plain text remains valid.
 
-## Work you have been given: `task_list`, `task_progress`
+## Work you have been given: `task_list`, `task_detail`, `task_progress`
 
 A supervisor may put work on a panel. `task_list(group)` hands you **your own
 tasks, still open, and nothing else** — not your peers', and not what has
 already been closed. One line each, with a number.
 
-`task_progress(task, progress)` moves one of yours along: `queued`,
-`working`, `blocked`, `done`. `blocked` is the one worth setting the moment
-it is true, because it is what a supervisor looks for. `done` says you
-believe it is finished; closing it is the supervisor's word after checking.
+`task_detail(task)` is one task in full: **the body the supervisor wrote**
+(what the work is, not just its title), the acceptance criterion, who made
+it, the tasks it refers to, every instruction that was actually dispatched
+with its text and result, the timeline, and the messages of the task's own
+channel — paged, and kept apart from the public chat that merely names it.
+If your context was compacted away, this is where the work you were given is.
+
+`task_progress(task, progress, reason?)` moves one of yours along: `queued`,
+`working`, `blocked`, `done`. **`reason` is required for `blocked`** — what
+it is waiting on is the whole of what a supervisor acts on. `blocked` is the
+one worth setting the moment it is true. `done` says you believe it is
+finished; closing it is the supervisor's word after checking.
+
+**`working` on a task with a body needs a real dispatch to your seat.** The
+panel will not say work has started that nobody was actually sent: if you
+were handed this task some other way and `task_progress(working)` answers
+`NotDispatched`, ask the supervisor to `task_dispatch` it to you. A new
+session (`/clear`) or a replacement terminal does not inherit an earlier
+send — the dispatch has to reach this one.
 
 Report in the group as well, naming the task number, so the supervisor does
 not have to read prose to work out which piece you mean.

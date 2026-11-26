@@ -26,6 +26,11 @@ pub struct Row {
     pub unseen: bool,
     /// The group's supervisor, as the core names that terminal.
     pub steward: Option<String>,
+    /// The terminals that close with the supervisor (task 3491), as the
+    /// core worked them out: the panes it opened and still answers for.
+    /// Empty from a core before it said, and then only the supervisor
+    /// closes.
+    pub also_closes: Vec<String>,
     /// What an act on this row sends home (`act`).
     pub terminal: Option<String>,
     pub since_ms: u64,
@@ -57,6 +62,16 @@ pub struct Row {
     pub project: Option<crate::snapshot::ProjectTie>,
     /// What became of the control room's last ask (task 1671).
     pub ask: Option<crate::snapshot::AskState>,
+}
+
+/// The panes still to close after the person said yes (task 3491): those
+/// the question named **and** the core still says close with the supervisor
+/// now. A pane that left the fresh list -- handed over, held, shielded,
+/// closed -- is left where it is. The ones the question named keep their
+/// order; the core's fresh list is the whole of the decision.
+pub fn still_closing(captured: &[String], current: &[String]) -> Vec<String> {
+    let now: std::collections::BTreeSet<&str> = current.iter().map(String::as_str).collect();
+    captured.iter().filter(|id| now.contains(id.as_str())).cloned().collect()
 }
 
 /// What the frame's title says of the terminal in it: that terminal's own
@@ -241,6 +256,7 @@ impl List {
                 others: g.more,
                 unseen: g.unseen,
                 steward: g.steward.clone(),
+                also_closes: g.supervisor.as_ref().map(|s| s.also_closes.clone()).unwrap_or_default(),
                 terminal: g.terminal.clone(),
                 since_ms: g.since_ms,
                 event_ms: g.event_ms,
@@ -298,6 +314,7 @@ impl List {
                 // What the right-hand side shows for this row is the
                 // terminal itself: it is its own "supervisor" there.
                 steward: Some(one.id.clone()),
+                also_closes: Vec::new(),
                 terminal: one.terminal.clone(),
                 since_ms: one.since_ms,
                 event_ms: one.event_ms,

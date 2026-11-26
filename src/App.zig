@@ -2007,8 +2007,9 @@ fn finishResourceStop(self: *App, id: poltergeistpkg.Bus.Id, k: ResourceKill, ou
         const mine = self.tasks.forWorker(self.alloc, group, id) catch continue;
         defer self.alloc.free(mine);
         for (mine) |t| {
-            self.tasks.setProgress(t.id, id, .blocked) catch continue;
-            self.logTask(.progressed, t.id);
+            const why = "Polter stopped this terminal to protect the machine";
+            self.tasks.setProgress(t.id, id, .blocked, why, "") catch continue;
+            self.logProgress(t.id, why);
         }
     }
 }
@@ -3571,7 +3572,55 @@ fn controlActStateProjects(ctx: *anyopaque, statement: poltergeistpkg.Projects.S
         const steward = if (p.group) |g| self.projectStewardOf(g, p.name) else null;
         const boss = workersBoss(p.supervisor, steward) orelse continue;
         self.rehomeStatedWorkers(p.name, p.workers, boss);
+        // And the plain panes it opened, which are not workers and are not
+        // placed anywhere: recorded so that closing it closes them too
+        // (task 3491). A pane this run already says who opened is left as
+        // it is.
+        self.restoreStatedOpened(p.name, p.opened, boss);
     }
+}
+
+/// The panes `project`'s file says its supervisor opened, but that are not
+/// its workers (`opened`, task 3491), are `boss`'s as far as closing is
+/// concerned: `markAgentOpened` records who opened each (`statedOpened`).
+fn restoreStatedOpened(self: *App, project: []const u8, opened: []const poltergeistpkg.Bus.Id, boss: poltergeistpkg.Bus.Id) void {
+    for (opened) |id| switch (statedOpened(self.poltergeist.openedBy(id), self.poltergeist.workerOf(id))) {
+        .keep => {},
+        .record => {
+            self.markAgentOpened(id, boss);
+            log.info("projects: terminal {x} in a pane {s}'s supervisor opened is {x}'s again", .{ id, project, boss });
+        },
+    };
+}
+
+/// What a pane the project file says the supervisor opened makes of
+/// terminal `id`, with `boss` the supervisor now (task 3491).
+///
+/// - Recorded when nothing in this run says who opened it: it came back
+///   with the project.
+/// - Left alone when this run knows who opened it -- the same supervisor,
+///   another agent, or another supervisor's worker. The file is a memory of
+///   a past run; what this run says wins, and a pane it does not say is the
+///   supervisor's is never guessed to be.
+const StatedOpened = enum { keep, record };
+
+fn statedOpened(opened_by: ?poltergeistpkg.Bus.Id, worker_of: ?poltergeistpkg.Bus.Id) StatedOpened {
+    if (opened_by != null) return .keep;
+    if (worker_of != null) return .keep;
+    return .record;
+}
+
+test "3491: a pane the file says the supervisor opened is recorded only when this run says nothing about who opened it" {
+    const testing = std.testing;
+    // Came back with the project: nothing known.
+    try testing.expectEqual(StatedOpened.record, statedOpened(null, null));
+    // This run knows: an agent opened it, this supervisor or another.
+    try testing.expectEqual(StatedOpened.keep, statedOpened(0xa1, null));
+    try testing.expectEqual(StatedOpened.keep, statedOpened(0xa2, null));
+    // Already a worker, of this supervisor or another: the worker mark is
+    // the stronger one, and rehoming handles it.
+    try testing.expectEqual(StatedOpened.keep, statedOpened(null, 0xa1));
+    try testing.expectEqual(StatedOpened.keep, statedOpened(null, 0xa2));
 }
 
 /// Whose the workers a project's file marks are (task 1875): the group's
@@ -3626,6 +3675,7 @@ fn takeUpStatedWorkers(self: *App, group: []const u8, id: poltergeistpkg.Bus.Id)
     const steward = self.projectStewardOf(group, p.name) orelse return;
     if (steward != id) return;
     self.rehomeStatedWorkers(p.name, p.workers, id);
+    self.restoreStatedOpened(p.name, p.opened, id);
 }
 
 test "1875: a project's workers are its group's supervisor's before the seat has followed it" {
@@ -4287,6 +4337,11 @@ const PageRequest = struct {
     closed: bool = false,
     /// The task page's filter box (task 2083): absent with none.
     filter: ?[]const u8 = null,
+    /// The task channel's page (task 3499): messages older than this log
+    /// `seq`, 0 for the newest, and how many. The detail's
+    /// `channel_more` says whether there is more.
+    channel_before: u64 = 0,
+    channel_limit: u64 = 0,
 };
 
 fn renderPage(self: *App, arena: Allocator, req: []const u8) Allocator.Error![]const u8 {
@@ -4490,12 +4545,35 @@ fn renderTasks(self: *App, arena: Allocator, r: PageRequest) Allocator.Error![]c
             .none, .unset => "",
         };
 
+        // The tasks this one refers to, as tiny rows (task 3499).
+        var related: []const Page.Related = &.{};
+        if (t.related.len > 0) {
+            const rows = try arena.alloc(Page.Related, t.related.len);
+            var n: usize = 0;
+            for (t.related) |rid| {
+                const rt = self.tasks.get(rid) orelse continue;
+                rows[n] = .{ .id = rt.id, .title = rt.title, .state = rt.state, .progress = rt.progress };
+                n += 1;
+            }
+            related = rows[0..n];
+        }
+
         out.* = .{
             .id = t.id,
             .title = t.title,
             .state = t.state,
             .progress = t.progress,
             .owner = try self.memberName(arena, r.group, t.owner),
+            // **The stored words, or "" for a task that predates them**
+            // (task 3499). `body_source` is the state bit that keeps "no
+            // body was ever stored" from being drawn as an empty one.
+            .body = t.body,
+            .body_source = if (t.body.len > 0) "task" else "legacy",
+            .acceptance = t.acceptance,
+            .creator = try self.memberName(arena, r.group, t.creator),
+            .conclusion = t.conclusion,
+            .cancel_reason = t.cancel_reason,
+            .related = related,
             .squad = t.squad,
             // ⚠️ **`orelse t.squad`, and it is not decoration.** The field is
             // `[]const u8` and its own doc says it "falls back to the key when
@@ -4530,18 +4608,32 @@ fn renderTasks(self: *App, arena: Allocator, r: PageRequest) Allocator.Error![]c
                 .progress = std.meta.stringToEnum(poltergeistpkg.Tasks.Progress, e.progress) orelse .queued,
                 .owner = try self.memberName(arena, r.group, e.owner),
                 .via = e.via,
+                .reason = e.reason,
+                .conclusion = e.conclusion,
+                .creator = try self.memberName(arena, r.group, e.creator),
+                .dispatch = if (e.dispatch) |d| .{
+                    .seat = d.seat,
+                    .text = d.text,
+                    .sent = d.sent,
+                    .why = d.why,
+                } else null,
             });
         }
     }
 
-    // What the group said of the open one, the last week of it.
+    // What the group said of the open one, the last week of it -- **the
+    // public channel only** (task 3499). The task's own channel is a
+    // separate section; mixing the two would show a squad's talk in the
+    // public mention list and vice versa.
     var said: std.ArrayListUnmanaged(Page.Said) = .empty;
+    var channel: []const Page.ChannelLine = &.{};
+    var channel_more = false;
     if (r.open_task) |id| if (self.chat_log) |*l| {
         var tag: [24]u8 = undefined;
         const match = std.fmt.bufPrint(&tag, "#{d}", .{id}) catch "";
         // `.everything`: this is the task page in the control room, which
         // is the person's view of their own groups.
-        const page = try l.history(arena, r.group, 0, 200, .{ .since_ms = wall - Page.said_ms, .match = match }, .everything);
+        const page = try l.history(arena, r.group, 0, 200, .{ .since_ms = wall - Page.said_ms, .match = match, .channel = 0 }, .everything);
         // Newest first from the record; the page reads oldest first.
         var i = page.entries.len;
         while (i > 0) : (i -= 1) {
@@ -4549,6 +4641,22 @@ fn renderTasks(self: *App, arena: Allocator, r: PageRequest) Allocator.Error![]c
             if (!Page.mentions(e.text, id)) continue;
             try said.append(arena, .{ .at_ms = e.at_ms, .who = e.author, .text = e.text });
         }
+
+        // **The real task channel** (task 3499): `channel == task id`,
+        // including what is only on disk. Paged by the log `seq` the
+        // caller last saw; `channel_more` says whether anything older is
+        // still behind it.
+        const limit: usize = if (r.channel_limit == 0) 50 else @intCast(@min(r.channel_limit, 200));
+        const chan = try l.history(arena, r.group, r.channel_before, limit, .{ .channel = id }, .everything);
+        const lines = try arena.alloc(Page.ChannelLine, chan.entries.len);
+        for (chan.entries, lines) |e, *out| out.* = .{
+            .seq = e.seq,
+            .at_ms = e.at_ms,
+            .who = e.author,
+            .text = e.text,
+        };
+        channel = lines;
+        channel_more = !chan.exhausted;
     };
 
     return Page.render(arena, .{
@@ -4559,6 +4667,9 @@ fn renderTasks(self: *App, arena: Allocator, r: PageRequest) Allocator.Error![]c
         .open_task = r.open_task,
         .selected = r.selected,
         .said = said.items,
+        .channel = channel,
+        .channel_visible = true,
+        .channel_more = channel_more,
         .closed = r.closed,
         .filter = r.filter,
         .now_ms = wall,
@@ -11290,6 +11401,8 @@ fn poltergeistHost(self: *App) poltergeistpkg.rpc.Host {
             .taskOwner = taskOwner,
             .taskCancel = taskCancel,
             .taskProgress = taskProgress,
+            .taskDispatch = taskDispatch,
+            .taskDetail = taskDetail,
             .alarm = alarmOp,
             .taskList = taskList,
             .taskHistory = taskHistory,
@@ -15496,19 +15609,50 @@ fn logTask(self: *App, op: poltergeistpkg.TaskLog.Op, id: u64) void {
     l.append(self.taskWallMs(), op, task);
 }
 
+/// Write down a progress move, with the reason when one was given
+/// (task 3499). **The reason is the line's, not a field on the task**: a
+/// task carries where it is now, and the record carries how it got there.
+fn logProgress(self: *App, id: u64, reason: []const u8) void {
+    const l = if (self.task_log) |*v| v else return;
+    const task = self.tasks.get(id) orelse return;
+    l.appendProgress(self.taskWallMs(), task, reason);
+}
+
+fn logClosed(self: *App, id: u64, conclusion: []const u8) void {
+    const l = if (self.task_log) |*v| v else return;
+    const task = self.tasks.get(id) orelse return;
+    l.appendClosed(self.taskWallMs(), task, conclusion);
+}
+
+fn logCancelled(self: *App, id: u64, reason: []const u8) void {
+    const l = if (self.task_log) |*v| v else return;
+    const task = self.tasks.get(id) orelse return;
+    l.appendCancelled(self.taskWallMs(), task, reason);
+}
+
+fn logDispatched(self: *App, id: u64, note: poltergeistpkg.TaskLog.DispatchNote) void {
+    const l = if (self.task_log) |*v| v else return;
+    const task = self.tasks.get(id) orelse return;
+    l.appendDispatch(self.taskWallMs(), task, note);
+}
+
 fn taskCreateSquad(
     ctx: *anyopaque,
     group: []const u8,
     title: []const u8,
+    body: []const u8,
+    acceptance: []const u8,
     kind: poltergeistpkg.Tasks.Kind,
+    creator: poltergeistpkg.Bus.Id,
+    related: []const u64,
     squad_key: []const u8,
     seats: []const poltergeistpkg.rpc.PlannedSeat,
 ) anyerror!u64 {
     const self: *App = @ptrCast(@alignCast(ctx));
     if (!self.chat.exists(group)) return error.NoSuchGroup;
 
-    const id = try self.tasks.create(group, title, kind);
-    errdefer self.tasks.cancel(id) catch {};
+    const id = try self.tasks.create(group, title, body, acceptance, kind, creator, related);
+    errdefer self.tasks.cancel(id, "the squad task could not be finished") catch {};
     try self.tasks.setSquad(id, squad_key);
     for (seats) |seat| try self.tasks.addSlot(id, seat.alias, seat.role);
     // After the seats, so the `created` line carries them (every line
@@ -15617,7 +15761,11 @@ fn taskCreate(
     ctx: *anyopaque,
     group: []const u8,
     title: []const u8,
+    body: []const u8,
+    acceptance: []const u8,
     kind: poltergeistpkg.Tasks.Kind,
+    creator: poltergeistpkg.Bus.Id,
+    related: []const u64,
 ) anyerror!u64 {
     const self: *App = @ptrCast(@alignCast(ctx));
 
@@ -15625,7 +15773,7 @@ fn taskCreate(
     // members and no panel to draw it on.
     if (!self.chat.exists(group)) return error.NoSuchGroup;
 
-    const id = try self.tasks.create(group, title, kind);
+    const id = try self.tasks.create(group, title, body, acceptance, kind, creator, related);
     self.logTask(.created, id);
     return id;
 }
@@ -15642,10 +15790,16 @@ fn taskEdit(
     task: u64,
     title: ?[]const u8,
     kind: ?poltergeistpkg.Tasks.Kind,
+    body: ?[]const u8,
+    acceptance: ?[]const u8,
+    related: ?[]const u64,
 ) anyerror!void {
     const self: *App = @ptrCast(@alignCast(ctx));
     if (title) |t| try self.tasks.setTitle(task, t);
     if (kind) |k| try self.tasks.setKind(task, k);
+    if (body) |b| try self.tasks.setBody(task, b);
+    if (acceptance) |a| try self.tasks.setAcceptance(task, a);
+    if (related) |r| try self.tasks.setRelated(task, r);
     self.logTask(.edited, task);
 }
 
@@ -15655,10 +15809,10 @@ fn taskAssign(ctx: *anyopaque, task: u64, id: poltergeistpkg.Bus.Id) anyerror!vo
     self.logTask(.assigned, task);
 }
 
-fn taskClose(ctx: *anyopaque, task: u64) anyerror!void {
+fn taskClose(ctx: *anyopaque, task: u64, conclusion: []const u8) anyerror!void {
     const self: *App = @ptrCast(@alignCast(ctx));
-    try self.tasks.close(task);
-    self.logTask(.closed, task);
+    try self.tasks.close(task, conclusion);
+    self.logClosed(task, conclusion);
 }
 
 /// Who has a task and what it is called.
@@ -15675,10 +15829,10 @@ fn taskOwner(ctx: *anyopaque, task: u64) anyerror!poltergeistpkg.rpc.TaskOwner {
 }
 
 /// Mark a task cancelled. The worker has already been told; see above.
-fn taskCancel(ctx: *anyopaque, task: u64) anyerror!void {
+fn taskCancel(ctx: *anyopaque, task: u64, reason: []const u8) anyerror!void {
     const self: *App = @ptrCast(@alignCast(ctx));
-    try self.tasks.cancel(task);
-    self.logTask(.cancelled, task);
+    try self.tasks.cancel(task, reason);
+    self.logCancelled(task, reason);
 }
 
 fn taskProgress(
@@ -15686,6 +15840,7 @@ fn taskProgress(
     task: u64,
     by: poltergeistpkg.Bus.Id,
     progress: []const u8,
+    reason: []const u8,
 ) anyerror!void {
     const self: *App = @ptrCast(@alignCast(ctx));
 
@@ -15694,8 +15849,288 @@ fn taskProgress(
         progress,
     ) orelse return error.BadProgress;
 
-    try self.tasks.setProgress(task, by, value);
-    self.logTask(.progressed, task);
+    // **The caller's session as the bus knows it now** (task 3499): the
+    // dispatch guard is bound to the holder, so a working report from a
+    // new session on the same terminal does not inherit an earlier send.
+    var sess_buf: [96]u8 = undefined;
+    const session = self.sessionText(by, &sess_buf);
+    try self.tasks.setProgress(task, by, value, reason, session);
+    self.logProgress(task, reason);
+}
+
+/// `<cli> <session id>`, as `TaskLog.viaText` writes it, for the terminal
+/// `id`; "" when its agent has not said a session.
+fn sessionText(self: *App, id: poltergeistpkg.Bus.Id, buf: []u8) []const u8 {
+    const agent = self.poltergeist.agentOf(id);
+    const cli = agent.cli.get() orelse return "";
+    const sid = agent.session_id.get() orelse return "";
+    return poltergeistpkg.TaskLog.viaText(buf, cli, sid);
+}
+
+/// Send a task's instruction to one seat and write down the attempt
+/// (task 3499).
+///
+/// **The record is written for both outcomes, and the mark only for a
+/// send that landed.** A failure that left no line would read as a send
+/// that never happened, and the retry after it would look like the first.
+fn taskDispatch(
+    ctx: *anyopaque,
+    alloc: Allocator,
+    task: u64,
+    seat: []const u8,
+    text: []const u8,
+    by: poltergeistpkg.Bus.Id,
+) anyerror!poltergeistpkg.rpc.DispatchDone {
+    _ = by;
+    const self: *App = @ptrCast(@alignCast(ctx));
+    const t = self.tasks.get(task) orelse return error.NoSuchTask;
+    if (t.state != .open) return error.NotOpen;
+
+    // Which terminal the seat is, and what its agent calls itself now.
+    var target: poltergeistpkg.Bus.Id = 0;
+    if (t.members.len > 0) {
+        if (seat.len == 0) return error.NoSuchMember;
+        for (t.members) |m| {
+            if (m.slot == .filled and std.mem.eql(u8, m.alias, seat)) target = m.id;
+        }
+        if (target == 0) return error.NoSuchMember;
+    } else {
+        if (seat.len > 0) return error.NoSuchMember;
+        target = t.owner;
+        if (target == 0) return error.OwnerGone;
+    }
+
+    var sess_buf: [96]u8 = undefined;
+    const session = self.sessionText(target, &sess_buf);
+
+    // Typed the same way `terminal_send` does; the failure is kept, not
+    // thrown away.
+    var why: []const u8 = "";
+    var sent = true;
+    poltergeistSendAs(ctx, target, text, true, .agent) catch |err| {
+        sent = false;
+        why = switch (err) {
+            error.NoSuchTerminal => "NoSuchTerminal",
+            error.UserPresent => "UserPresent",
+            error.DraftInLine => "DraftInLine",
+            error.Composing => "Composing",
+            error.ChildExited => "ChildExited",
+            error.StartupQuestionOnScreen => "StartupQuestionOnScreen",
+            error.ApprovalOnScreen => "ApprovalOnScreen",
+            else => @errorName(err),
+        };
+    };
+
+    // **The mark first, then the line**: every line carries the whole
+    // task, so the `dispatched` line for a send that landed is also the
+    // line that makes the mark survive a restart.
+    if (sent) try self.tasks.markDispatched(task, seat, target, session, self.taskWallMs());
+    self.logDispatched(task, .{
+        .seat = seat,
+        .terminal = target,
+        .session = session,
+        .text = text,
+        .sent = sent,
+        .why = why,
+    });
+    self.controlRoomTouch();
+
+    return .{
+        .seat = try alloc.dupe(u8, seat),
+        .sent = sent,
+        .why = try alloc.dupe(u8, why),
+    };
+}
+
+/// One task in full, for `task_detail` (task 3499): the frozen
+/// `TaskPage` detail document, with the task's own channel paged and
+/// **scoped to the caller**.
+///
+/// **Closed and cancelled tasks answer too.** The conclusion a close was
+/// decided on lives on the `closed` line, and a detail that only answered
+/// for open work would make it unreadable -- which is the one thing the
+/// record exists to prevent.
+fn taskDetail(
+    ctx: *anyopaque,
+    alloc: Allocator,
+    task: u64,
+    id: poltergeistpkg.Bus.Id,
+    channel_before: u64,
+    channel_limit: usize,
+    history_before_seq: u64,
+    history_limit: usize,
+) anyerror![]const u8 {
+    const self: *App = @ptrCast(@alignCast(ctx));
+    const Page = poltergeistpkg.TaskPage;
+    const t = self.tasks.get(task) orelse return error.NoSuchTask;
+    const group = t.group;
+    const wall = self.poltergeistWallMs();
+
+    // Membership is `floorOf`'s: it answers `NotAMember` for a terminal
+    // that is not in the group, and says how far back it may look.
+    const floor = try self.chat.floorOf(group, id);
+    const scope = self.scopeIn(alloc, id, group);
+
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // -- the task, with the fields the record gained in v2 --
+    var members: []const Page.TaskMember = &.{};
+    if (t.members.len > 0) {
+        const mems = try a.alloc(Page.TaskMember, t.members.len);
+        for (t.members, mems) |m, *m_out| {
+            m_out.* = .{
+                .alias = m.alias,
+                .role = m.role,
+                .lead = (t.owner != poltergeistpkg.Tasks.nobody and m.id == t.owner),
+                .slot = switch (m.slot) {
+                    .filled => "filled",
+                    .vacated => "vacated",
+                    .empty => "empty",
+                },
+                .terminal = if (m.id != poltergeistpkg.Tasks.nobody)
+                    try std.fmt.allocPrint(a, "0x{x}", .{m.id})
+                else
+                    "—",
+                .cli = m.session,
+            };
+        }
+        members = mems;
+    }
+
+    var related: []const Page.Related = &.{};
+    if (t.related.len > 0) {
+        const rows = try a.alloc(Page.Related, t.related.len);
+        var n: usize = 0;
+        for (t.related) |rid| {
+            const rt = self.tasks.get(rid) orelse continue;
+            rows[n] = .{ .id = rt.id, .title = rt.title, .state = rt.state, .progress = rt.progress };
+            n += 1;
+        }
+        related = rows[0..n];
+    }
+
+    const wt_state: []const u8 = switch (t.worktree) {
+        .made => "made",
+        .planned => "planned",
+        .none, .unset => "",
+    };
+    const one = try a.alloc(Page.Task, 1);
+    one[0] = .{
+        .id = t.id,
+        .title = t.title,
+        .state = t.state,
+        .progress = t.progress,
+        .owner = try self.memberName(a, group, t.owner),
+        .body = t.body,
+        .body_source = if (t.body.len > 0) "task" else "legacy",
+        .acceptance = t.acceptance,
+        .creator = try self.memberName(a, group, t.creator),
+        .conclusion = t.conclusion,
+        .cancel_reason = t.cancel_reason,
+        .related = related,
+        .squad = t.squad,
+        .squad_name = self.squadNameOf(t.squad) orelse t.squad,
+        .worktree = wt_state,
+        .worktree_path = self.taskTreePath(t.id) orelse "",
+        .members = members,
+        .tokens = null,
+    };
+
+    // -- the record, oldest first, for this task only --
+    var events: std.ArrayListUnmanaged(Page.Event) = .empty;
+    if (floor.seq == 0) if (self.task_log) |*l| {
+        const page = try l.history(a, group, history_before_seq, history_limit);
+        for (page.events) |e| {
+            if (e.task != t.id) continue;
+            const op = std.meta.stringToEnum(poltergeistpkg.TaskLog.Op, e.op) orelse continue;
+            try events.append(a, .{
+                .at_ms = e.at_ms,
+                .op = op,
+                .task = e.task,
+                .progress = std.meta.stringToEnum(poltergeistpkg.Tasks.Progress, e.progress) orelse .queued,
+                .owner = try self.memberName(a, group, e.owner),
+                .via = e.via,
+                .reason = e.reason,
+                .conclusion = e.conclusion,
+                .creator = try self.memberName(a, group, e.creator),
+                .dispatch = if (e.dispatch) |d| .{
+                    .seat = d.seat,
+                    .text = d.text,
+                    .sent = d.sent,
+                    .why = d.why,
+                } else null,
+            });
+        }
+    };
+
+    // -- the public chat that names it, and its own channel, apart --
+    var said: std.ArrayListUnmanaged(Page.Said) = .empty;
+    var channel: []const Page.ChannelLine = &.{};
+    var channel_more = false;
+    if (self.chat_log) |*l| {
+        var tag: [24]u8 = undefined;
+        const match = std.fmt.bufPrint(&tag, "#{d}", .{t.id}) catch "";
+        const page = try l.history(a, group, 0, 200, .{ .since_ms = wall - Page.said_ms, .match = match, .channel = 0 }, scope);
+        var i = page.entries.len;
+        while (i > 0) : (i -= 1) {
+            const e = page.entries[i - 1];
+            if (!Page.mentions(e.text, t.id)) continue;
+            try said.append(a, .{ .at_ms = e.at_ms, .who = e.author, .text = e.text });
+        }
+
+        const visible = scope.sees(t.id, @intCast(@max(wall, 0))) or scope.sees(t.id, 0);
+        if (visible) {
+            const page_c = try l.history(a, group, channel_before, channel_limit, .{ .channel = t.id }, scope);
+            const lines = try a.alloc(Page.ChannelLine, page_c.entries.len);
+            for (page_c.entries, lines) |e, *out| out.* = .{
+                .seq = e.seq,
+                .at_ms = e.at_ms,
+                .who = e.author,
+                .text = e.text,
+            };
+            channel = lines;
+            channel_more = !page_c.exhausted;
+        } else {
+            channel_more = false;
+        }
+    }
+
+    const json = try Page.renderDetail(a, .{
+        .group = group,
+        .goal = self.chat.briefOf(group) catch "",
+        .tasks = one,
+        .events = events.items,
+        .open_task = t.id,
+        .selected = null,
+        .said = said.items,
+        .channel = channel,
+        .channel_visible = scope.sees(t.id, @intCast(@max(wall, 0))) or scope.sees(t.id, 0),
+        .channel_more = channel_more,
+        .closed = t.state != .open,
+        .now_ms = wall,
+        .offset_ms = poltergeistpkg.daylog.localOffsetMs(wall),
+        .tr = resourceTr,
+    });
+    return alloc.dupe(u8, json);
+}
+
+/// **The one place App builds a `Chat.Scope`** (task 3499), on the rule
+/// `rpc.Host.scopeFor` states: the person and the group's supervisor read
+/// every channel; anybody else reads the public one and the channels of
+/// the tasks it held a place in. A failed lookup is the public channel
+/// alone, so the worst a broken lookup does is show less.
+fn scopeIn(self: *App, alloc: Allocator, caller: poltergeistpkg.Bus.Id, group: []const u8) poltergeistpkg.Chat.Scope {
+    if (caller == poltergeistpkg.Chat.user_id) return .everything;
+    const owner = self.chat.createdBy(group) catch poltergeistpkg.Chat.user_id;
+    if (self.poltergeist.isSupervisor(caller) and (owner == poltergeistpkg.Chat.user_id or owner == caller))
+        return .everything;
+
+    const seats = channelSeats(self, alloc, group, caller) catch return .public;
+    const out = alloc.alloc(poltergeistpkg.Chat.Scope.Seat, seats.len) catch return .public;
+    for (seats, out) |seat, *o| o.* = .{ .task = seat.task, .until_ms = seat.until_ms };
+    return .{ .only = out };
 }
 
 // ------------------------------------------------- alarms and quiet (2148)
@@ -16898,6 +17333,13 @@ fn backfillMemberSession(self: *App, id: poltergeistpkg.Bus.Id, cli: []const u8,
     const l = if (self.task_log) |*v| v else return;
     for (changed.items) |task| {
         const t = self.tasks.get(task) orelse continue;
+        // A task with no squad has one place and no `members` array
+        // (task 3499); its session is pinned by a line of the same shape,
+        // with an empty alias, so the dispatch guard survives a restart.
+        if (t.members.len == 0) {
+            if (t.owner == id) l.appendMember(at, .session, t, .{ .alias = "", .id = id, .session = via });
+            continue;
+        }
         for (t.members) |m| {
             if (m.slot == .filled and m.id == id) l.appendMember(at, .session, t, .{ .alias = m.alias, .id = id, .session = via });
         }

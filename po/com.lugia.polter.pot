@@ -6007,13 +6007,26 @@ msgstr ""
 msgid "Close the supervisor terminal of {}?"
 msgstr ""
 
-#: windows/control-room/src/confirm.rs:45
+#: windows/control-room/src/confirm.rs:44
 msgid ""
 "The supervisor that is running will end. The group's record, its tasks and "
 "its workers are kept."
 msgstr ""
 
 #: windows/control-room/src/confirm.rs:46
+msgid ""
+"The supervisor that is running will end, and the terminal it opened will "
+"close with it. The group's record and its tasks are kept."
+msgstr ""
+
+#: windows/control-room/src/confirm.rs:49
+#, rust-format
+msgid ""
+"The supervisor that is running will end, and the {} terminals it opened "
+"will close with it. The group's record and its tasks are kept."
+msgstr ""
+
+#: windows/control-room/src/confirm.rs:52
 msgid "Close Supervisor"
 msgstr ""
 
@@ -7109,4 +7122,92 @@ msgstr ""
 msgid ""
 "The tab \"{}\" is already a page of the project \"{}\". Take it out of that "
 "project first."
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Not saved"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Not filled in"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "No dispatch yet"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Sent"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Not sent"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "the person is at the keyboard"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "a half-typed line is in the terminal"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "no agent is in the terminal"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "a permission box is on its screen"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "it is not at its prompt"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "the agent is busy"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Related tasks"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Reason"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Conclusion"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "You cannot see this task's channel"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "No messages in this channel yet"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Creator"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Old task: no stored original or acceptance. The text below is what its records have; dispatch history and the close conclusion were not saved."
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Older"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Start of history"
+msgstr ""
+
+#: windows/host/src/preview_page.rs:328
+msgid "Write these changes?"
+msgstr ""
+
+#: windows/host/src/preview_page.rs:335
+msgid "Polter checks the file again before writing."
 msgstr ""

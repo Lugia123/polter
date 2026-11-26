@@ -71,6 +71,9 @@
 "%@ — not one of the choices" = "%@ —— 不在可选项里";
 "Not set" = "未设置";
 "Cancel" = "取消";
+"Write these changes?" = "写入这些改动？";
+"%@ — %d added, %d removed, %d changed. Polter checks the file again before writing." = "%@ — 新增 %d 行，删除 %d 行，修改 %d 行。Polter 在写入前会再核对一次文件。";
+"Write" = "写入";
 "Save" = "保存";
 "Could not save: %@" = "保存失败：%@";
 
@@ -1142,6 +1145,14 @@
 "Close Other Tabs" = "关闭其他标签页";
 "Move Tab to New Window" = "将标签页移到新窗口";
 
+/* The working-directories workbench's file tabs: the tab's menu and the
+   unsaved-changes question (task 3492). */
+"Close All" = "关闭全部";
+"Copy Path" = "复制路径";
+"This file has unsaved changes." = "这个文件有未保存的修改。";
+"If you close it or switch away, the changes will be lost." = "关闭或切换后这些修改会丢失。";
+"Saving from this preview is not built yet, so nothing was discarded." = "这个预览还不能保存，所以没有丢弃任何内容。";
+
 /* «Copy Terminal ID» on the terminal, pane title, stack tab and window tab menus (task 1643). */
 "Copy Terminal ID" = "复制终端 ID";
 "Copy All" = "复制全部";
@@ -1181,6 +1192,9 @@
 "Close Supervisor…" = "关闭总管…";
 "Close the supervisor terminal of %@?" = "关闭 %@ 这个群的总管终端？";
 "The supervisor that is running will end. The group's record, its tasks and its workers are kept." = "正在运行的总管会结束。群的记录、任务和 worker 都保留。";
+"The supervisor that is running will end. The group's record and its tasks are kept." = "正在运行的总管会结束。群的记录和任务都保留。";
+"The supervisor that is running will end, and the terminal it opened will close with it. The group's record and its tasks are kept." = "正在运行的总管会结束，它打开的 1 个终端也会一起关闭。群的记录和任务都保留。";
+"The supervisor that is running will end, and the %lld terminals it opened will close with it. The group's record and its tasks are kept." = "正在运行的总管会结束，它打开的 %lld 个终端也会一起关闭。群的记录和任务都保留。";
 "Close Supervisor" = "关闭总管";
 "The group's supervisor is not the terminal this was meant for any more; nothing was closed." = "这个群的总管已经不是菜单打开时那个终端了，什么都没关。";
 "Let the Control Room Take Over…" = "让总控台接管…";
@@ -1483,6 +1497,28 @@
 "Ready" = "就绪";
 "Planned, not made yet" = "计划中，尚未建立";
 
+/* 总控台任务详情：记录 v2 的区块（task 3500） */
+"Creator" = "创建者";
+"Related tasks" = "关联任务";
+"Sent" = "已发送";
+"Not sent" = "发送失败";
+"Not saved" = "未保存";
+"Not filled in" = "未填写";
+"No dispatch yet" = "还没有派过指令";
+"the person is at the keyboard" = "人在键盘前";
+"a half-typed line is in the terminal" = "终端里有一句没发出去的话";
+"no agent is in the terminal" = "终端里没有 agent";
+"a permission box is on its screen" = "屏幕上有一个权限确认框";
+"it is not at its prompt" = "它没有停在提示符";
+"the agent is busy" = "agent 正忙";
+"Reason" = "原因";
+"Conclusion" = "结论";
+"You cannot see this task's channel" = "你看不到这个任务的频道";
+"No messages in this channel yet" = "这个频道还没有消息";
+"Older" = "更早";
+"Start of history" = "已到最早";
+"Old task: no stored original or acceptance. The text below is what its records have; dispatch history and the close conclusion were not saved." = "旧任务：没有保存任务原文和验收标准。下面显示的是它记录里已有的内容；派单历史和关单结论没有保存。";
+
 "This CLI can't start here: %@. What's saved stays until you pick another." = "这个 CLI 在这台机器上起不来：%@。你另选一个之前，已保存的配置照留。";
 "Still reading what's installed. This seat's CLI is kept as it is." = "还在读本机装了哪些 CLI。这个位子的 CLI 暂时原样保留。";
 "Changed for this seat only. Putting the seat back to its role takes this with it." = "只有这个位子改过。把位子还原到角色设定会连同它一起去掉。";
@@ -1499,7 +1535,6 @@
 "Collapse all" = "全部收起";
 "Workbench" = "工作台";
 "Pick a file to see its code and its changes" = "选择文件以查看代码与改动";
-"The bars at the left mark lines changed after you opened this file" = "左边的竖条：这个文件在你打开以后被改过的行";
 "%@ directories" = "%@ 个";
 "%@ being changed" = "在改 %@ 个";
 "%@ more" = "还有 %@ 个";

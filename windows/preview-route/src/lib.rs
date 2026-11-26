@@ -256,6 +256,11 @@ pub fn content_type(path: &str) -> &'static str {
 /// or `Fetch`: a page cannot write a file, and `propose` is not a write --
 /// it hands the text to the host, which draws the change and sends
 /// `files_commit` only once the person has chosen.
+///
+/// **`ConfirmSave` is not a write either.** It names a proposal the core
+/// already made through this ticket; the host asks the person and only then
+/// calls `files_commit`. A page cannot hand it text, a path or a version
+/// (task 3493).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Call {
     /// Name, size, mtime, kind, encoding, end-of-line, `editable` and why not.
@@ -275,10 +280,14 @@ pub enum Call {
     Propose,
     /// Whether there are unsaved changes.
     Dirty,
+    /// Ask the host to ask the person about a proposal the core made for
+    /// this ticket, then write it. **Not a write the page can make itself**:
+    /// the argument is a proposal id the bridge recorded, never text.
+    ConfirmSave,
 }
 
 impl Call {
-    pub const ALL: [Call; 8] = [
+    pub const ALL: [Call; 9] = [
         Call::Info,
         Call::Read,
         Call::ReadRel,
@@ -287,6 +296,7 @@ impl Call {
         Call::Look,
         Call::Propose,
         Call::Dirty,
+        Call::ConfirmSave,
     ];
 
     pub fn name(self) -> &'static str {
@@ -299,11 +309,126 @@ impl Call {
             Call::Look => "look",
             Call::Propose => "propose",
             Call::Dirty => "dirty",
+            Call::ConfirmSave => "confirmSave",
         }
     }
 
     pub fn parse(method: &str) -> Option<Call> {
         Call::ALL.into_iter().find(|c| c.name() == method)
+    }
+}
+
+/// Whether a preview may ask the person to write, and what a commit answer
+/// means (task 3493). The twin of `macos/Sources/Features/Preview/PreviewSave.swift`.
+///
+/// **This is the host's half of "the WebView does not write".** A page can
+/// hand over text [`Call::Propose`] and can ask for a proposal it was given
+/// to be written [`Call::ConfirmSave`]; it cannot say "write these bytes".
+/// The two decisions in between are here, apart from WebView2 and the core,
+/// so the cases that must never write are tested on any machine: a proposal
+/// with a conflict, a proposal made against a disk that has moved, a person
+/// who cancels, and a core that answers `changed` because the disk moved
+/// again between the question and the write.
+///
+/// **`changed` is not a retry.** The core hands back a *new* proposal built
+/// against the disk as it now is; nothing was written. This says
+/// [`SaveAfter::Retry`] -- look again -- and the caller must not send the new
+/// proposal to `files_commit` on the same click.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaveFacts {
+    pub conflicts: usize,
+    pub disk_changed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveBefore {
+    /// The two blockers are absent; ask the person, then commit.
+    Ask,
+    /// Do not ask and do not call `files_commit`.
+    Refuse(SaveReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveReason {
+    Conflicts,
+    DiskChanged,
+}
+
+impl SaveReason {
+    /// The word the page reads. **The page's own name for the reason**, not
+    /// a sentence: it has the translated sentence, and this is the branch.
+    pub fn word(self) -> &'static str {
+        match self {
+            SaveReason::Conflicts => "conflicts",
+            SaveReason::DiskChanged => "disk_changed",
+        }
+    }
+}
+
+/// Whether the person may be asked at all.
+///
+/// **A conflict is refused before the question**: there is no choice in this
+/// slice that would make it safe to write one, and a dialog that offered
+/// Write would be a button whose answer the core would refuse. A disk that
+/// moved since the file was opened is refused for the same reason: the page
+/// cannot show the merge per segment yet, so the person would be agreeing to
+/// text they have not seen.
+pub fn save_before(facts: SaveFacts) -> SaveBefore {
+    if facts.conflicts > 0 {
+        return SaveBefore::Refuse(SaveReason::Conflicts);
+    }
+    if facts.disk_changed {
+        return SaveBefore::Refuse(SaveReason::DiskChanged);
+    }
+    SaveBefore::Ask
+}
+
+/// **Whether a page may ask to edit at all** (task 3493). Two facts are
+/// required and neither is the page's: the core bound the ticket to an
+/// editing plugin (`can_edit`), and the plugin key on the ticket is the key
+/// of the page this host loaded. A read-only plugin's page holding a ticket
+/// fails the first; a page that somehow loaded another plugin's directory
+/// fails the second. The native confirmation is the next layer, not this
+/// one.
+pub fn may_edit(can_edit: bool, ticket_plugin: Option<&str>, page_plugin: Option<&str>) -> bool {
+    if !can_edit {
+        return false;
+    }
+    match (ticket_plugin, page_plugin) {
+        (Some(ticket), Some(page)) => ticket == page,
+        _ => false,
+    }
+}
+
+/// What the person chose in the host's own dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavePerson {
+    Write,
+    Cancel,
+}
+
+/// What a commit attempt ended as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveAfter {
+    /// The core wrote the file.
+    Written,
+    /// The disk moved; nothing was written and a new proposal came back.
+    Retry,
+    /// Cancelled, refused, or failed: nothing was written.
+    Failed,
+}
+
+/// **A cancel is `Failed` and never `Written`, whatever an answer says.**
+/// The core is not called on a cancel, so there is no answer; taking one on
+/// a cancel would be the bug this signature exists to make impossible.
+pub fn save_after(person: SavePerson, status: Option<&str>) -> SaveAfter {
+    match person {
+        SavePerson::Cancel => SaveAfter::Failed,
+        SavePerson::Write => match status {
+            Some("written") => SaveAfter::Written,
+            Some("changed") => SaveAfter::Retry,
+            _ => SaveAfter::Failed,
+        },
     }
 }
 
@@ -390,7 +515,7 @@ mod tests {
     }
 
     /// **The bridge's surface, said as an absence.** A method that is not
-    /// one of the eight is `None`, and these six are the ones a page must
+    /// one of the nine is `None`, and these six are the ones a page must
     /// not be able to reach even by guessing the name.
     #[test]
     fn a_page_cannot_write_and_the_names_that_say_so_are_not_calls() {
@@ -400,11 +525,67 @@ mod tests {
         for allowed in Call::ALL {
             assert_eq!(Call::parse(allowed.name()), Some(allowed));
         }
-        // The eight names themselves, spelled out: a name changed in `name()`
+        // The nine names themselves, spelled out: a name changed in `name()`
         // to something a page does not know is a call nobody can make, and
-        // this is the only place that would go red for it.
+        // this is the only place that would go red for it. `confirmSave` is
+        // not a write -- it asks the host to ask the person about a proposal
+        // the core already made (task 3493).
         let names: Vec<&str> = Call::ALL.iter().map(|c| c.name()).collect();
-        assert_eq!(names, ["info", "read", "readRel", "openPath", "watch", "look", "propose", "dirty"]);
+        assert_eq!(names, ["info", "read", "readRel", "openPath", "watch", "look", "propose", "dirty", "confirmSave"]);
+    }
+
+    /// The two cases that must never reach a write, and the one that may
+    /// (task 3493). The core's own tests prove the write path; this proves
+    /// the host's door around it.
+    #[test]
+    fn a_conflict_or_a_moved_disk_is_refused_before_the_question() {
+        let clean = SaveFacts { conflicts: 0, disk_changed: false };
+        assert_eq!(save_before(clean), SaveBefore::Ask);
+        assert_eq!(
+            save_before(SaveFacts { conflicts: 1, disk_changed: false }),
+            SaveBefore::Refuse(SaveReason::Conflicts)
+        );
+        assert_eq!(
+            save_before(SaveFacts { conflicts: 0, disk_changed: true }),
+            SaveBefore::Refuse(SaveReason::DiskChanged)
+        );
+        // A conflict is named first: it is the reason that would still be
+        // there if the disk had not moved, and the one the person can act on.
+        assert_eq!(
+            save_before(SaveFacts { conflicts: 2, disk_changed: true }),
+            SaveBefore::Refuse(SaveReason::Conflicts)
+        );
+    }
+
+    #[test]
+    fn editing_needs_the_cores_capability_and_the_page_that_was_bound() {
+        assert!(may_edit(true, Some("edit-text"), Some("edit-text")));
+        // A read-only plugin's page: the ticket has no capability.
+        assert!(!may_edit(false, Some("view-markdown"), Some("view-markdown")));
+        // The ticket says some editor, but this is another plugin's page.
+        assert!(!may_edit(true, Some("edit-text"), Some("view-markdown")));
+        // No page (the file itself) or no binding is not an editor.
+        assert!(!may_edit(true, Some("edit-text"), None));
+        assert!(!may_edit(true, None, Some("edit-text")));
+        assert!(!may_edit(true, None, None));
+    }
+
+    #[test]
+    fn a_cancel_never_becomes_a_write() {
+        assert_eq!(save_after(SavePerson::Cancel, Some("written")), SaveAfter::Failed);
+        assert_eq!(save_after(SavePerson::Cancel, Some("changed")), SaveAfter::Failed);
+        assert_eq!(save_after(SavePerson::Cancel, None), SaveAfter::Failed);
+    }
+
+    #[test]
+    fn only_the_cores_written_is_a_write() {
+        assert_eq!(save_after(SavePerson::Write, Some("written")), SaveAfter::Written);
+        // **Nothing was written**, and the caller must look again.
+        assert_eq!(save_after(SavePerson::Write, Some("changed")), SaveAfter::Retry);
+        assert_eq!(save_after(SavePerson::Write, Some("failed")), SaveAfter::Failed);
+        assert_eq!(save_after(SavePerson::Write, Some("bad_choices")), SaveAfter::Failed);
+        assert_eq!(save_after(SavePerson::Write, None), SaveAfter::Failed);
+        assert_eq!(save_after(SavePerson::Write, Some("some future status")), SaveAfter::Failed);
     }
 
     #[test]

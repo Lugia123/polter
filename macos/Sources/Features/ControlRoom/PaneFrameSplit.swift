@@ -255,6 +255,10 @@ struct PreviewBody: View {
 
     var token: String
     var presentation: PreviewTicket.Presentation
+    /// The page's answer about unsaved changes, for a shell that has a tab
+    /// to keep it on (the working-directories workbench, task 3492). A shell
+    /// with nowhere to put it leaves this out and hears nothing.
+    var onDirty: ((Bool) -> Void)? = nil
 
     @Environment(\.colorScheme) private var scheme
 
@@ -285,7 +289,7 @@ struct PreviewBody: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(theme.windowBase.color)
         case .file, .pluginPage:
-            PreviewWebView(token: token, presentation: presentation)
+            PreviewWebView(token: token, presentation: presentation, onDirty: onDirty)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -302,6 +306,7 @@ struct PreviewBody: View {
 struct PreviewWebView: View {
     let token: String
     var presentation: PreviewTicket.Presentation = .file
+    var onDirty: ((Bool) -> Void)? = nil
 
     private var identity: String {
         switch presentation {
@@ -313,7 +318,7 @@ struct PreviewWebView: View {
     }
 
     var body: some View {
-        PreviewDocumentView(token: token, presentation: presentation)
+        PreviewDocumentView(token: token, presentation: presentation, onDirty: onDirty)
             .id(identity)
     }
 }
@@ -323,9 +328,10 @@ struct PreviewWebView: View {
 private struct PreviewDocumentView: NSViewRepresentable {
     let token: String
     var presentation: PreviewTicket.Presentation = .file
+    var onDirty: ((Bool) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(token: token, presentation: presentation)
+        Coordinator(token: token, presentation: presentation, onDirty: onDirty)
     }
 
     func makeNSView(context: Context) -> WKWebView {
@@ -343,7 +349,8 @@ private struct PreviewDocumentView: NSViewRepresentable {
         let token: String
         let bridge: PreviewBridge
 
-        init(token: String, presentation: PreviewTicket.Presentation) {
+        init(token: String, presentation: PreviewTicket.Presentation,
+             onDirty: ((Bool) -> Void)? = nil) {
             self.token = token
             // `.unavailable` and `.browser` have no page to load: the panel
             // draws its own words and never makes this view. If one is made
@@ -352,6 +359,10 @@ private struct PreviewDocumentView: NSViewRepresentable {
             self.bridge = PreviewBridge(
                 token: token,
                 pluginPage: { if case .pluginPage(let at) = presentation { return at } else { return nil } }())
+            // Set once, at the shell's creation: the page that will say
+            // `dirty` is this document's own, and the callback a redraw
+            // hands down is the same one (a new ticket makes a new view).
+            self.bridge.onDirty = onDirty
         }
     }
 }

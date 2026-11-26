@@ -60,6 +60,9 @@ pub const Refusal = enum {
     not_editable,
     /// `base_version` is not the version the ticket was opened on.
     stale_base,
+    /// The ticket was not opened as an editor: no matched plugin declared
+    /// `edits`, so this preview may look and not write (task 3493).
+    read_only,
 };
 
 const Entry = struct {
@@ -72,6 +75,25 @@ const Entry = struct {
     anchor: []const u8,
     /// Set for a text file that may be edited.
     base: ?Write.Disk,
+    /// Why it may not be edited, in the words `open` already answers with.
+    /// **Kept on the entry rather than worked out again by `resolve`**: the
+    /// two moments can disagree (a file that could not be read at open and
+    /// reads now), and a resolve that invented a second reason would be a
+    /// second answer about the same file. Null means `base` is set.
+    not_editable: ?[]const u8,
+    /// **The editing capability, and not the file's own text editability.**
+    /// Only `openPreview` binds this, and only from a matched plugin whose
+    /// manifest declared `edits: true` (task 3493). A ticket made by `open`
+    /// alone -- an agent's, a host's non-preview read, a read-only plugin's
+    /// page -- has `edits: false` and cannot `propose`/`commit` no matter
+    /// what the page asks. This is the first door; the host's native
+    /// confirmation is the second.
+    edits: bool,
+    /// The plugin key the capability was bound to, when `edits` is true.
+    /// `resolve` answers it so the host can compare it with the page it
+    /// actually loaded: a ticket says "edit-text may write", not "any page
+    /// holding this ticket may".
+    edit_plugin: ?[]const u8,
     proposals: std.ArrayListUnmanaged(Held) = .empty,
 };
 
@@ -177,6 +199,9 @@ pub fn open(
         .scope = scope,
         .anchor = undefined,
         .base = null,
+        .not_editable = null,
+        .edits = false,
+        .edit_plugin = null,
     };
     errdefer {
         e.arena.deinit();
@@ -202,6 +227,7 @@ pub fn open(
             }
         } else not_editable = "it could not be read";
     } else not_editable = "it is a directory";
+    e.not_editable = not_editable;
 
     try self.entries.append(self.gpa, e);
     errdefer _ = self.entries.pop();
@@ -212,12 +238,42 @@ pub fn open(
     const w = &out.writer;
     w.print("{{\"token\":\"{s}\",\"info\":{{", .{&e.token}) catch return error.OutOfMemory;
     try writeInfo(w, real, info);
-    w.print(",\"editable\":{},\"not_editable\":", .{e.base != null}) catch return error.OutOfMemory;
-    if (not_editable) |n| w.print("{f}", .{std.json.fmt(n, .{})}) catch return error.OutOfMemory else w.writeAll("null") catch return error.OutOfMemory;
-    w.writeAll(",\"version\":") catch return error.OutOfMemory;
-    if (e.base) |b| w.print("{f}", .{std.json.fmt(try versionText(arena, b.version), .{})}) catch return error.OutOfMemory else w.writeAll("null") catch return error.OutOfMemory;
+    try writeEditInfo(w, arena, e);
     w.writeAll("}}") catch return error.OutOfMemory;
     return out.written();
+}
+
+/// The three fields that say whether the ticket may write the file, and what
+/// version an editor must propose against. **One writer for the two answers
+/// that carry them**: `open` puts it inside `info`, `resolve` puts it beside
+/// `path` for the ticket's own file -- the page's `info()` call is the second
+/// one, and before it carried these it could not name the version to save
+/// against and every save came back `stale_base`.
+fn writeEditInfo(w: *Io.Writer, arena: Allocator, e: *const Entry) Allocator.Error!void {
+    w.print(",\"editable\":{},\"not_editable\":", .{e.base != null}) catch return error.OutOfMemory;
+    if (e.not_editable) |n|
+        w.print("{f}", .{std.json.fmt(n, .{})}) catch return error.OutOfMemory
+    else
+        w.writeAll("null") catch return error.OutOfMemory;
+    w.writeAll(",\"version\":") catch return error.OutOfMemory;
+    if (e.base) |b|
+        w.print("{f}", .{std.json.fmt(try versionText(arena, b.version), .{})}) catch return error.OutOfMemory
+    else
+        w.writeAll("null") catch return error.OutOfMemory;
+}
+
+/// The **capability**, beside the text's editability: may this preview ask to
+/// write, and which plugin was bound to it. **Only `resolve` writes these**,
+/// and only for the ticket's own file: the `open` answer is made before
+/// `openPreview` binds the matched plugin, so putting a "no" in it would be a
+/// wrong answer for the ticket the host then holds. A page's `info()` is
+/// `resolve("")`, which is where it reads the real one.
+fn writeCapability(w: *Io.Writer, e: *const Entry) Allocator.Error!void {
+    w.print(",\"can_edit\":{},\"edit_plugin\":", .{e.edits}) catch return error.OutOfMemory;
+    if (e.edit_plugin) |k|
+        w.print("{f}", .{std.json.fmt(k, .{})}) catch return error.OutOfMemory
+    else
+        w.writeAll("null") catch return error.OutOfMemory;
 }
 
 /// The fields that say what a file *is* -- its name, kind, size, mtime and,
@@ -310,6 +366,15 @@ pub fn resolve(self: *Tickets, arena: Allocator, token: []const u8, rel: []const
             // holds the real path).
             w.print("{{\"path\":{f},", .{std.json.fmt(r.path, .{})}) catch return error.OutOfMemory;
             try writeInfo(w, r, info);
+            // **The ticket's own file, and only it.** `editable` and the
+            // version are the ticket's, not the resolved path's: a sibling
+            // read through `readRel` has no proposal to be made against, and
+            // answering a version for it would invite one. A page's `info()`
+            // is `resolve("")`, which is the anchor by definition.
+            if (std.mem.eql(u8, r.path, e.anchor)) {
+                try writeEditInfo(w, arena, e);
+                try writeCapability(w, e);
+            }
             w.writeAll("}") catch return error.OutOfMemory;
             return out.written();
         },
@@ -388,6 +453,20 @@ pub fn close(self: *Tickets, arena: Allocator, token: []const u8) Allocator.Erro
     return arena.dupe(u8, "{\"closed\":true}");
 }
 
+/// Bind the editing plugin that won this file (task 3493). **Only
+/// `openPreview` calls this**, from the matched manifest's own `edits`; a
+/// ticket made by `open` alone has no editor.
+///
+/// **The key is kept only when the capability is granted.** A matched plugin
+/// that did not declare `edits` is not an editor, and answering its key as
+/// one would tell a host to trust a page that may not write. A key that is
+/// not requested is not remembered; the ticket is still read-only.
+pub fn bindEdit(self: *Tickets, token: []const u8, plugin: []const u8, edits: bool) Allocator.Error!void {
+    const e = self.find(token) orelse return;
+    e.edits = edits;
+    e.edit_plugin = if (edits) try e.arena.allocator().dupe(u8, plugin) else null;
+}
+
 // ----------------------------------------------------------------- propose
 
 pub fn propose(
@@ -399,6 +478,7 @@ pub fn propose(
 ) Allocator.Error![]const u8 {
     const e = self.find(token) orelse return noTicket(arena);
     const base = e.base orelse return refused(arena, .not_editable, "this file cannot be edited");
+    if (!e.edits) return refused(arena, .read_only, "this preview is not an editor");
     if (!try sameVersion(arena, base.version, base_version))
         return refused(arena, .stale_base, "the file was opened on another version than this one");
 
@@ -485,6 +565,7 @@ pub fn commit(
     };
     const at = found orelse return noTicket(arena);
     const e = at.e;
+    if (!e.edits) return refused(arena, .read_only, "this preview is not an editor");
     const held = &e.proposals.items[at.i];
     const target: Write.Target = .{ .workdir = e.workdir, .too_wide = e.too_wide };
 
@@ -529,10 +610,21 @@ fn rebase(self: *Tickets, e: *Entry) void {
     const target: Write.Target = .{ .workdir = e.workdir, .too_wide = e.too_wide };
     const old = e.base orelse return;
     const ea = e.arena.allocator();
-    e.base = switch (Write.begin(ea, self.io, target, old.path) catch null orelse return) {
-        .ok => |d| d,
-        .failed => null,
+    const began = Write.begin(ea, self.io, target, old.path) catch {
+        e.base = null;
+        e.not_editable = "it could not be read";
+        return;
     };
+    switch (began) {
+        .ok => |d| {
+            e.base = d;
+            e.not_editable = null;
+        },
+        .failed => |f| {
+            e.base = null;
+            e.not_editable = f.say();
+        },
+    }
 }
 
 // ------------------------------------------------------------------- tests
@@ -596,9 +688,24 @@ const Fixture = struct {
         return f.parse(try f.t.open(f.a(), f.wd(), path, scope));
     }
 
+    /// **A ticket the tests may edit.** `open` alone is read-only since task
+    /// 3493: the capability comes from `openPreview`'s matched plugin, so a
+    /// unit test that bypasses that door binds it here, by name.
+    fn bindEdit(f: *Fixture, token: []const u8) !void {
+        try f.t.bindEdit(token, "edit-text", true);
+    }
+
     fn isRefused(f: *Fixture, text: []const u8) !bool {
         const v = try f.parse(text);
         return v.object.get("refused") != null;
+    }
+
+    /// The refusal code of an answer, or `""` when it is a success. **A
+    /// string and not `.?`**: a floor that breaks the gate makes the answer
+    /// a success, and a test that panicked on the missing field would report
+    /// a crash instead of "expected read_only, found success".
+    fn refusalOf(v: std.json.Value) []const u8 {
+        return if (v.object.get("refused")) |r| r.string else "";
     }
 };
 
@@ -617,6 +724,83 @@ test "2573 C7: a ticket for a text file says what it is, and that it can be edit
     try testing.expect(info.get("not_editable").? == .null);
     try testing.expectEqual(@as(usize, 32), tokenOf(v).len);
     try testing.expectEqual(@as(usize, 1), f.t.count());
+}
+
+test "3493: resolve on the ticket's own file carries the version an editor proposes with" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("w/a.md", "one\ntwo\n");
+    const opened = try f.open("a.md", .file);
+    const t = tokenOf(opened);
+    // The page's `info()` is `resolve("")`; it must answer all three, and the
+    // version must be the one `open` gave -- a page that had to guess one
+    // would propose against the wrong text and hear `stale_base`.
+    const r = try f.parse(try f.t.resolve(f.a(), t, ""));
+    try testing.expect(r.object.get("editable").?.bool);
+    try testing.expect(r.object.get("not_editable").? == .null);
+    try testing.expectEqualStrings(
+        opened.object.get("info").?.object.get("version").?.string,
+        r.object.get("version").?.string,
+    );
+    // A sibling is not the ticket's file: no proposal can be made against it,
+    // so neither field is invented for it.
+    try f.put("w/b.md", "b");
+    const sibling = try f.parse(try f.t.resolve(f.a(), t, "b.md"));
+    try testing.expect(sibling.object.get("editable") == null);
+    try testing.expect(sibling.object.get("version") == null);
+}
+
+test "3493: resolve says why the ticket's own file cannot be edited" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("w/bin.dat", "ab\x00cd");
+    const t = tokenOf(try f.open("bin.dat", .file));
+    const r = try f.parse(try f.t.resolve(f.a(), t, ""));
+    try testing.expect(!r.object.get("editable").?.bool);
+    try testing.expectEqualStrings("it is not text", r.object.get("not_editable").?.string);
+    try testing.expect(r.object.get("version").? == .null);
+}
+
+test "3493: only a ticket bound to an editing plugin can propose, and the binding names the key" {
+    var f = try Fixture.init();
+    defer f.deinit();
+    try f.put("w/a.md", "one\n");
+    const v = try f.open("a.md", .file);
+    const t = tokenOf(v);
+    const ver = v.object.get("info").?.object.get("version").?.string;
+
+    // **A ticket made by `open` alone is read-only**, even though the text
+    // is editable: holding a ticket is not holding an editor.
+    const denied = try f.parse(try f.t.propose(f.a(), t, "two\n", ver));
+    try testing.expectEqualStrings("read_only", Fixture.refusalOf(denied));
+    var r = try f.parse(try f.t.resolve(f.a(), t, ""));
+    try testing.expect(!r.object.get("can_edit").?.bool);
+    try testing.expect(r.object.get("edit_plugin").? == .null);
+
+    // A matched plugin that did not declare `edits` binds no capability and
+    // leaves no key behind: read-only is read-only.
+    try f.t.bindEdit(t, "view-markdown", false);
+    const still = try f.parse(try f.t.propose(f.a(), t, "two\n", ver));
+    try testing.expectEqualStrings("read_only", Fixture.refusalOf(still));
+    r = try f.parse(try f.t.resolve(f.a(), t, ""));
+    try testing.expect(!r.object.get("can_edit").?.bool);
+    try testing.expect(r.object.get("edit_plugin").? == .null);
+
+    // The editor binds: the capability is true, the key is the plugin's, and
+    // propose succeeds.
+    try f.t.bindEdit(t, "edit-text", true);
+    r = try f.parse(try f.t.resolve(f.a(), t, ""));
+    try testing.expect(r.object.get("can_edit").?.bool);
+    try testing.expectEqualStrings("edit-text", r.object.get("edit_plugin").?.string);
+    const p = try f.parse(try f.t.propose(f.a(), t, "two\n", ver));
+    try testing.expect(p.object.get("refused") == null);
+    try testing.expect(p.object.get("proposal_id") != null);
+
+    // The capability is the **ticket's**, not the file's: a second ticket on
+    // the same file is still read-only until its own plugin is bound.
+    const t2 = tokenOf(try f.open("a.md", .file));
+    const second = try f.parse(try f.t.propose(f.a(), t2, "three\n", ver));
+    try testing.expectEqualStrings("read_only", Fixture.refusalOf(second));
 }
 
 test "2573 C7: a file that cannot be edited says why, and has no version to propose against" {
@@ -831,6 +1015,7 @@ test "2573 C7: propose then commit writes the file, and the next propose is agai
     try f.put("w/a.md", "one\ntwo\nthree\n");
     const v = try f.open("a.md", .file);
     const t = tokenOf(v);
+    try f.bindEdit(t);
     const ver = v.object.get("info").?.object.get("version").?.string;
 
     const p = try f.parse(try f.t.propose(f.a(), t, "one\n2\nthree\n", ver));
@@ -856,6 +1041,7 @@ test "2573 C7: a proposal id is spent by its commit" {
     defer f.deinit();
     try f.put("w/a.md", "a\n");
     const v = try f.open("a.md", .file);
+    try f.bindEdit(tokenOf(v));
     const ver = v.object.get("info").?.object.get("version").?.string;
     const p = try f.parse(try f.t.propose(f.a(), tokenOf(v), "b\n", ver));
     const id = p.object.get("proposal_id").?.string;
@@ -869,6 +1055,7 @@ test "2573 C7: closing the ticket drops its proposals, so they can no longer wri
     defer f.deinit();
     try f.put("w/a.md", "a\n");
     const v = try f.open("a.md", .file);
+    try f.bindEdit(tokenOf(v));
     const ver = v.object.get("info").?.object.get("version").?.string;
     const p = try f.parse(try f.t.propose(f.a(), tokenOf(v), "b\n", ver));
     _ = try f.t.close(f.a(), tokenOf(v));
@@ -881,6 +1068,7 @@ test "2573 C7: the disk changing before commit comes back as a new proposal, and
     defer f.deinit();
     try f.put("w/a.md", "one\ntwo\nthree\n");
     const v = try f.open("a.md", .file);
+    try f.bindEdit(tokenOf(v));
     const ver = v.object.get("info").?.object.get("version").?.string;
     const p = try f.parse(try f.t.propose(f.a(), tokenOf(v), "ONE\ntwo\nthree\n", ver));
     try f.put("w/a.md", "one\ntwo\nTHREE!\n");
@@ -902,6 +1090,7 @@ test "2573 C7: a file that has gone is not put back unless the user chose to" {
     defer f.deinit();
     try f.put("w/a.md", "a\n");
     const v = try f.open("a.md", .file);
+    try f.bindEdit(tokenOf(v));
     const ver = v.object.get("info").?.object.get("version").?.string;
     const p = try f.parse(try f.t.propose(f.a(), tokenOf(v), "b\n", ver));
     const id = p.object.get("proposal_id").?.string;
@@ -919,6 +1108,7 @@ test "2573 C7: choices that do not fit the conflicts leave the proposal where it
     defer f.deinit();
     try f.put("w/a.md", "one\ntwo\nthree\n");
     const v = try f.open("a.md", .file);
+    try f.bindEdit(tokenOf(v));
     const ver = v.object.get("info").?.object.get("version").?.string;
     const p = try f.parse(try f.t.propose(f.a(), tokenOf(v), "ONE\ntwo\nthree\n", ver));
     try f.put("w/a.md", "uno\ntwo\nthree\n");
@@ -940,6 +1130,7 @@ test "2573 C7: a ticket keeps a few proposals, and the oldest stops working" {
     defer f.deinit();
     try f.put("w/a.md", "a\n");
     const v = try f.open("a.md", .file);
+    try f.bindEdit(tokenOf(v));
     const ver = v.object.get("info").?.object.get("version").?.string;
     var first: []const u8 = "";
     var i: usize = 0;

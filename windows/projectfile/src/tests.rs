@@ -11,7 +11,7 @@ fn one_tab(name: &str, root: SavedNode) -> Snapshot {
         group: None,
         color: PaneColor::None,
         windows: vec![Window { frame: None, front: 0, tabs: vec![Tab::unnamed(root)] }],
-        next_scrollback: None,
+        next_scrollback: None, opened_by_supervisor: Vec::new(),
     }
 }
 
@@ -186,7 +186,7 @@ fn a_format_1_file_reads_as_one_window_with_one_tab_and_nobody_knows_who_was_in_
                     })
                 }],
             }],
-            next_scrollback: Some(2),
+            next_scrollback: Some(2), opened_by_supervisor: Vec::new(),
         }
     );
     assert_eq!(format_of(bytes), Ok(1));
@@ -378,6 +378,30 @@ fn next_scrollback_survives_a_read_and_a_write() {
     assert_eq!(parse_snapshot(again.as_bytes()).unwrap(), snap);
 }
 
+/// Task 3491: the panes the supervisor opened are written by name after
+/// the counter and before the windows, and a format 3 file's copy of the
+/// key is not that format's.
+#[test]
+fn opened_by_supervisor_survives_a_read_and_a_write() {
+    let mut snap = one_tab("p", leaf("/a"));
+    snap.next_scrollback = Some(3);
+    snap.opened_by_supervisor = vec!["0.snap".into(), "2.snap".into()];
+    let text = emit(&snap).unwrap();
+    assert!(text.contains(",\"next_scrollback\":3,\"opened_by_supervisor\":[\"0.snap\",\"2.snap\"],\"windows\":"), "{text}");
+    assert_eq!(parse_snapshot(text.as_bytes()).unwrap(), snap);
+
+    // Empty is left out; format 3 ignores the key; a bad or repeated name
+    // is Corrupt.
+    let plain = one_tab("p", leaf("/a"));
+    assert!(!emit(&plain).unwrap().contains("opened_by_supervisor"));
+    let old = br#"{"format":3,"name":"p","saved_at":1,"opened_by_supervisor":["1.snap"],"windows":[{"front":0,"tabs":[{"root":{"kind":"leaf","agent":{"kind":"none"}}}]}]}"#;
+    assert!(parse_snapshot(old).unwrap().opened_by_supervisor.is_empty());
+    for list in ["\"1.snap\"", "[1]", "[\"not a name\"]", "[\"1.snap\",\"1.snap\"]", "null"] {
+        let bytes = format!("{{\"format\":4,\"name\":\"p\",\"saved_at\":1,\"opened_by_supervisor\":{list},\"windows\":[{{\"front\":0,\"tabs\":[{{\"root\":{{\"kind\":\"leaf\",\"agent\":{{\"kind\":\"none\"}}}}}}]}}]}}");
+        assert_eq!(parse_snapshot(bytes.as_bytes()), Err(ReadError::Corrupt), "{list}");
+    }
+}
+
 #[test]
 fn direction_strings_match_project_zig_not_layout_rs() {
     assert_eq!(direction_str(Axis::Horizontal), "horizontal");
@@ -406,7 +430,7 @@ fn three_tabs() -> Snapshot {
             },
             Window { frame: None, front: 0, tabs: vec![Tab::unnamed(leaf("/other window"))] },
         ],
-        next_scrollback: Some(5),
+        next_scrollback: Some(5), opened_by_supervisor: Vec::new(),
     }
 }
 
@@ -422,7 +446,7 @@ fn the_tab_in_front_is_the_first_windows_front_tab() {
     let mut odd = was.clone();
     odd.windows[0].front = 9;
     assert_eq!(odd.front_tab(), Some(&was.windows[0].tabs[0].root));
-    let blank = Snapshot { name: "p".to_string(), saved_at: 1, group: None, color: PaneColor::None, windows: Vec::new(), next_scrollback: None };
+    let blank = Snapshot { name: "p".to_string(), saved_at: 1, group: None, color: PaneColor::None, windows: Vec::new(), next_scrollback: None , opened_by_supervisor: Vec::new() };
     assert_eq!(blank.front_tab(), None);
 }
 
@@ -540,7 +564,7 @@ fn the_four_marks_are_written_after_by_supervisor_in_order_and_only_when_not_the
         bytes.contains(r#""cwd":"/a","by_supervisor":true,"supervisor_seat":true,"color":"orange","workers":"refused","shielded":true,"agent":{"kind":"none"}"#),
         "{bytes}"
     );
-    assert!(bytes.starts_with(r#"{"format":3,"#), "{bytes}");
+    assert!(bytes.starts_with(r#"{"format":4,"#), "{bytes}");
     assert_eq!(the_leaf(&parse_snapshot(bytes.as_bytes()).unwrap()), marked);
 
     // The defaults are not written at all.
@@ -600,9 +624,9 @@ fn a_format_2_file_has_no_marks_and_its_seat_is_where_its_supervisor_was() {
     assert_eq!((l.supervisor_seat, l.color, l.workers, l.shielded), (Some(true), Some(PaneColor::None), Some(Workers::Allowed), Some(false)));
     let nobody = the_leaf(&parse_snapshot(one_leaf_file(2, marks, r#"{"kind":"none"}"#).as_bytes()).unwrap());
     assert_eq!(nobody.supervisor_seat, Some(false), "a seat key in format 2 is not read");
-    // And written again, it is format 3 with the seat.
+    // And written again, it is format 4 with the seat.
     let again = emit(&parse_snapshot(one_leaf_file(2, "", sup).as_bytes()).unwrap()).unwrap();
-    assert!(again.starts_with(r#"{"format":3,"#) && again.contains(r#""supervisor_seat":true"#), "{again}");
+    assert!(again.starts_with(r#"{"format":4,"#) && again.contains(r#""supervisor_seat":true"#), "{again}");
 }
 
 /// In format 3 the seat is the pane's and the agent's `supervisor` says
@@ -632,8 +656,8 @@ fn two_seats_are_none() {
 }
 
 #[test]
-fn a_format_4_file_is_refused_as_too_new() {
-    assert_eq!(parse_snapshot(one_leaf_file(4, "", r#"{"kind":"none"}"#).as_bytes()), Err(ReadError::TooNew { found: 4 }));
+fn a_format_5_file_is_refused_as_too_new() {
+    assert_eq!(parse_snapshot(one_leaf_file(5, "", r#"{"kind":"none"}"#).as_bytes()), Err(ReadError::TooNew { found: 5 }));
 }
 
 // ---------------------------------------------------------------------------

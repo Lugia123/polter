@@ -48,6 +48,10 @@ pub struct Layout {
     /// What the detail draws, worked out here because how tall it is
     /// depends on how its words wrap.
     pub detail: Vec<Draw>,
+    /// The parts of the detail that can be pressed (task 3500): related
+    /// tasks' chips and the channel's older-page control. Worked out in
+    /// the same walk that drew them, so the two cannot disagree.
+    pub detail_hits: Vec<DetailHit>,
     /// The keys' strip, the page's width at its bottom: **its own room, not
     /// over the list** (#2083, plan A; the user on 0.11.2217: the keys lay
     /// over the tasks).
@@ -148,6 +152,24 @@ impl Layout {
     /// On the key beside the filter box that clears it.
     pub fn on_clear(&self, x: f64, y: f64) -> bool {
         self.filter.as_ref().is_some_and(|f| inside(f.clear, x, y))
+    }
+
+    /// The related task whose chip is under `(x, y)`, if one is: pressing
+    /// it opens that task. Only inside the list's viewport, as a row is.
+    pub fn related_at(&self, x: f64, y: f64) -> Option<u64> {
+        if !self.in_list(y) {
+            return None;
+        }
+        self.detail_hits.iter().find_map(|h| match h.what {
+            DetailHitWhat::Related(id) if inside(h.rect, x, y) => Some(id),
+            _ => None,
+        })
+    }
+
+    /// On the channel's "older" control.
+    pub fn on_channel_older(&self, x: f64, y: f64) -> bool {
+        self.in_list(y)
+            && self.detail_hits.iter().any(|h| h.what == DetailHitWhat::ChannelOlder && inside(h.rect, x, y))
     }
 }
 
@@ -777,9 +799,178 @@ fn detail_banner(d: &Detail, x0: f64, y0: f64, w: f64, theme: &Theme, measure: M
 /// What the open task shows under its line, from `(x0, y0)` in a space
 /// `w` wide; and how tall it is. The banner (squad, worktree, tokens)
 /// comes first, above both columns, as the mac host's `VStack` has it.
-pub fn detail(
+/// One part of the open task's detail that can be pressed: a related
+/// task's chip, or the channel's "older" control (task 3500).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailHitWhat {
+    Related(u64),
+    ChannelOlder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DetailHit {
+    pub what: DetailHitWhat,
+    pub rect: Rect,
+}
+
+/// What `detail` drew: the draws, how tall they are, and what in them can
+/// be pressed. The heights and the hit rectangles come out of the same
+/// walk, so a chip cannot be drawn in one place and pressed in another.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DetailScene {
+    pub draws: Vec<Draw>,
+    pub height: f64,
+    pub hits: Vec<DetailHit>,
+}
+
+/// Between two sections of the detail (the mac host's `VStack(spacing:)`).
+const SECTION_GAP: f64 = 14.0;
+
+/// Record v2's "no dispatch" and "not recorded" must not read as each
+/// other (`task-records-v2-contract.md` §4.3). Legacy is the core's word
+/// for a task whose record predates the field.
+fn absent_word(legacy: bool, tr: &dyn Fn(&str) -> String) -> String {
+    if legacy { tr(n_("Not saved")) } else { tr(n_("No dispatch yet")) }
+}
+
+/// A failure's own code as a word. A code this build does not know is
+/// drawn as the code itself: a guess would say "delivered" for a reason
+/// nobody wrote a word for.
+fn why_word(why: &str, tr: &dyn Fn(&str) -> String) -> String {
+    match why {
+        "" => String::new(),
+        "UserPresent" => tr(n_("the person is at the keyboard")),
+        "DraftInLine" => tr(n_("a half-typed line is in the terminal")),
+        "NoAgent" => tr(n_("no agent is in the terminal")),
+        "ApprovalOnScreen" => tr(n_("a permission box is on its screen")),
+        "NotAtPrompt" => tr(n_("it is not at its prompt")),
+        "AgentBusy" => tr(n_("the agent is busy")),
+        other => other.to_string(),
+    }
+}
+
+fn sent_word(sent: bool, tr: &dyn Fn(&str) -> String) -> String {
+    tr(n_(if sent { "Sent" } else { "Not sent" }))
+}
+
+fn fit(text: &str, style: &Style, w: f64, measure: Measure) -> String {
+    if measure(text, style) <= w {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut try_ = out.clone();
+        try_.push(ch);
+        try_.push('…');
+        if measure(&try_, style) > w {
+            break;
+        }
+        out.push(ch);
+    }
+    out.push('…');
+    out
+}
+
+/// `text` in lines `width` wide, drawn from `y` in `style`: one line, then
+/// the next down. The height it took goes back in `y`.
+fn block(out: &mut Vec<Draw>, text: &str, x: f64, y: &mut f64, width: f64, style: Style, measure: Measure) {
+    if text.is_empty() {
+        return;
+    }
+    for line in wrapped(text, &style, width, measure) {
+        if scene::draws(&line) {
+            out.push(Draw::Item(Item::Text { rect: Rect { x, y: *y, w: width, h: k::BODY_LINE_HEIGHT }, text: line, style, align: Align::Left }));
+        }
+        *y += k::BODY_LINE_HEIGHT;
+    }
+}
+
+/// A heading and the words under it, the two of them `width` wide from
+/// `x`. What it drew and how tall the whole section is.
+fn titled_section(
+    title: &str,
+    text: &str,
+    x: f64,
+    y0: f64,
+    width: f64,
+    style: Style,
+    theme: &Theme,
+    scale: f64,
+    measure: Measure,
+) -> (Vec<Draw>, f64) {
+    let mut out = Vec::new();
+    let mut y = y0;
+    out.extend(label(title, (x, y), width, theme, scale, measure));
+    y += k::HEADING_HEIGHT;
+    block(&mut out, text, x, &mut y, width, style, measure);
+    (out, y - y0)
+}
+
+fn body_section(d: &Detail, x: f64, y: f64, w: f64, theme: &Theme, scale: f64, measure: Measure) -> (Vec<Draw>, f64) {
+    titled_section(&d.body_title, &d.body, x, y, w, l3(theme.text), theme, scale, measure)
+}
+
+fn acceptance_section(d: &Detail, x: f64, y: f64, w: f64, theme: &Theme, scale: f64, measure: Measure, tr: &dyn Fn(&str) -> String) -> (Vec<Draw>, f64) {
+    let legacy = d.body_source == "legacy";
+    let text = if d.acceptance.is_empty() {
+        // A new task must have one (`task_create` refuses otherwise), so
+        // an empty one is either an old task or a record missing a
+        // required field. Both are said as missing, not drawn as blank.
+        tr(n_(if legacy { "Not saved" } else { "Not filled in" }))
+    } else {
+        d.acceptance.clone()
+    };
+    let style = if d.acceptance.is_empty() { l3(theme.text_tertiary) } else { l3(theme.text) };
+    titled_section(&d.acceptance_title, &text, x, y, w, style, theme, scale, measure)
+}
+
+fn related_section(
     d: &Detail,
-    x0: f64,
+    x: f64,
+    y0: f64,
+    w: f64,
+    theme: &Theme,
+    scale: f64,
+    measure: Measure,
+    tr: &dyn Fn(&str) -> String,
+) -> (Vec<Draw>, f64, Vec<DetailHit>) {
+    if d.related.is_empty() {
+        return (Vec::new(), 0.0, Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut hits = Vec::new();
+    let mut y = y0;
+    out.extend(label(&tr(n_("Related tasks")), (x, y), w, theme, scale, measure));
+    y += k::HEADING_HEIGHT;
+    let style = l3(theme.text);
+    let cap = scene::over(theme.terminal_background, theme.perf_card_edge, 1.0);
+    let mut cx = x;
+    for r in &d.related {
+        let text = format!("#{} {}", r.id, r.title);
+        let full = measure(&text, &style) + 2.0 * k::KEY_PAD_X;
+        let cw = full.min(w);
+        if cx > x && cx + full > x + w {
+            cx = x;
+            y += k::KEY_HEIGHT + k::KEY_GAP;
+        }
+        let rect = Rect { x: cx, y, w: cw, h: k::KEY_HEIGHT };
+        out.push(Draw::Item(Item::Round { rect, radius: radius::ROW, color: cap, edge: None }));
+        let inner = (cw - 2.0 * k::KEY_PAD_X).max(0.0);
+        out.push(Draw::Item(Item::Text {
+            rect: Rect { x: cx + k::KEY_PAD_X, y, w: inner, h: k::KEY_HEIGHT },
+            text: fit(&text, &style, inner, measure),
+            style,
+            align: Align::Left,
+        }));
+        hits.push(DetailHit { what: DetailHitWhat::Related(r.id), rect });
+        cx += full + k::KEY_GAP;
+    }
+    (out, y + k::KEY_HEIGHT - y0, hits)
+}
+
+fn dispatch_section(
+    d: &Detail,
+    x: f64,
     y0: f64,
     w: f64,
     theme: &Theme,
@@ -788,37 +979,60 @@ pub fn detail(
     tr: &dyn Fn(&str) -> String,
 ) -> (Vec<Draw>, f64) {
     let mut out = Vec::new();
-    let banner = banner_height(d);
-    let top = if banner > 0.0 {
-        out.extend(detail_banner(d, x0, y0, w, theme, measure, tr));
-        y0 + banner + card::BANNER_GAP
-    } else {
-        y0
-    };
-    let left_w = k::DETAIL_LEFT_WIDTH.min(((w - k::DETAIL_COLUMN_GAP) / 2.0).max(0.0)).max(0.0);
-    let right_x = x0 + left_w + k::DETAIL_COLUMN_GAP;
-    let right_w = (x0 + w - right_x).max(0.0);
-    let body = l3(theme.text);
-
-    // Left: the wording, then the history.
-    let mut y = top;
-    out.extend(label(&d.body_title, (x0, y), left_w, theme, scale, measure));
+    let mut y = y0;
+    out.extend(label(&d.dispatch_title, (x, y), w, theme, scale, measure));
     y += k::HEADING_HEIGHT;
-    for line in wrapped(&d.body, &body, left_w, measure) {
-        if scene::draws(&line) {
-            out.push(Draw::Item(Item::Text { rect: Rect { x: x0, y, w: left_w, h: k::BODY_LINE_HEIGHT }, text: line, style: body, align: Align::Left }));
-        }
-        y += k::BODY_LINE_HEIGHT;
+    if d.dispatches.is_empty() {
+        let legacy = d.body_source == "legacy";
+        block(&mut out, &absent_word(legacy, tr), x, &mut y, w, l3(theme.text_tertiary), measure);
+        return (out, y - y0);
     }
-    y += k::BODY_BOTTOM;
-    out.extend(label(&d.log_title, (x0, y), left_w, theme, scale, measure));
+    let body = l3(theme.text);
+    for want in &d.dispatches {
+        let who = if want.seat.is_empty() { &want.who } else { &want.seat };
+        let mut parts = vec![words(&want.at, mono(theme.text_secondary), Side::Lead, 0.0)];
+        if !who.is_empty() {
+            parts.push(words(who, strong(mono(theme.text)), Side::Lead, k::SAID_HEAD_GAP));
+        }
+        let ink = if want.sent { theme.task_done } else { theme.problem_text };
+        parts.push(words(&sent_word(want.sent, tr), l3(ink), Side::Lead, k::SAID_HEAD_GAP));
+        if !want.sent {
+            let why = why_word(&want.why, tr);
+            if !why.is_empty() {
+                parts.push(words("(", l3(theme.text_secondary), Side::Lead, 2.0));
+                parts.push(words(&why, l3(theme.text_secondary), Side::Lead, 0.0));
+                parts.push(words(")", l3(theme.text_secondary), Side::Lead, 0.0));
+            }
+        }
+        out.push(Draw::Item(Item::Line { rect: Rect { x, y, w, h: k::BODY_LINE_HEIGHT }, parts }));
+        y += k::BODY_LINE_HEIGHT;
+        block(&mut out, &want.text, x, &mut y, w, body, measure);
+        y += 8.0;
+    }
+    (out, y - y0)
+}
+
+fn log_section(
+    d: &Detail,
+    x: f64,
+    y0: f64,
+    w: f64,
+    theme: &Theme,
+    scale: f64,
+    measure: Measure,
+    tr: &dyn Fn(&str) -> String,
+) -> (Vec<Draw>, f64) {
+    let mut out = Vec::new();
+    let mut y = y0;
+    out.extend(label(&d.log_title, (x, y), w, theme, scale, measure));
     y += k::HEADING_HEIGHT;
-    let rail_x = x0 + k::LOG_TIME + k::LOG_TRACK_X;
+    let rail_x = x + k::LOG_TIME + k::LOG_TRACK_X;
     let rail_color = scene::over(theme.terminal_background, theme.text_tertiary, 0.6);
+    let body = l3(theme.text);
     let n = d.log.len();
     for (i, l) in d.log.iter().enumerate() {
         match l {
-            LogLine::Event { at, who, text, last } => {
+            LogLine::Event { at, who, text, last, reason, conclusion, sent } => {
                 let h = k::LOG_ROW;
                 // The rail runs through every line, from the first dot down
                 // to the last.
@@ -830,47 +1044,246 @@ pub fn detail(
                 out.push(Draw::Item(Item::Round { rect: dot, radius: k::LOG_DOT / 2.0, color: fill, edge }));
                 let row = |cx: f64, cw: f64| Rect { x: cx, y, w: cw, h };
                 if let Some(at) = at {
-                    out.push(Draw::Item(Item::Text { rect: row(x0, k::LOG_TIME), text: at.clone(), style: mono(theme.text_secondary), align: Align::Left }));
+                    out.push(Draw::Item(Item::Text { rect: row(x, k::LOG_TIME), text: at.clone(), style: mono(theme.text_secondary), align: Align::Left }));
                 }
-                let who_x = x0 + k::LOG_TIME + k::LOG_TRACK;
+                let who_x = x + k::LOG_TIME + k::LOG_TRACK;
                 if let Some(who) = who {
                     out.push(Draw::Item(Item::Text { rect: row(who_x, k::LOG_WHO), text: who.clone(), style: mono(theme.text_secondary), align: Align::Left }));
                 }
                 let text_x = who_x + k::LOG_WHO;
-                out.push(Draw::Item(Item::Text { rect: row(text_x, (x0 + left_w - text_x).max(0.0)), text: text.clone(), style: body, align: Align::Left }));
+                let text_w = (x + w - text_x).max(0.0);
+                // A dispatch that did not reach its terminal is drawn in
+                // the problem ink; the word in the line already says so,
+                // and this is the same fact where the eye lands first.
+                let style = match sent {
+                    Some(false) => l3(theme.problem_text),
+                    _ => body,
+                };
+                out.push(Draw::Item(Item::Text { rect: row(text_x, text_w), text: text.clone(), style, align: Align::Left }));
                 y += h;
+                // §4.4: the record's own words under the event that
+                // carried them. The core sends them as they are; this only
+                // says which they are.
+                if let Some(reason) = reason {
+                    let line = format!("{}: {}", tr(n_("Reason")), reason);
+                    block(&mut out, &line, text_x, &mut y, text_w, l3(theme.text_secondary), measure);
+                }
+                if let Some(conclusion) = conclusion {
+                    let line = format!("{}: {}", tr(n_("Conclusion")), conclusion);
+                    block(&mut out, &line, text_x, &mut y, text_w, l3(theme.text), measure);
+                }
             }
             LogLine::Gap { text } => {
                 let h = k::LOG_GAP_ROW;
                 out.push(Draw::Stroke { points: vec![(rail_x, y), (rail_x, y + h)], width: 0.5, color: rail_color, dash: Some((k::GAP_DASH, k::GAP_DASH_GAP)) });
-                let who_x = x0 + k::LOG_TIME + k::LOG_TRACK;
-                out.push(Draw::Item(Item::Text { rect: Rect { x: who_x, y, w: (x0 + left_w - who_x).max(0.0), h }, text: text.clone(), style: l3(theme.text_secondary), align: Align::Left }));
+                let who_x = x + k::LOG_TIME + k::LOG_TRACK;
+                out.push(Draw::Item(Item::Text { rect: Rect { x: who_x, y, w: (x + w - who_x).max(0.0), h }, text: text.clone(), style: l3(theme.text_secondary), align: Align::Left }));
                 y += h;
             }
         }
     }
-    let left_h = y - y0;
+    (out, y - y0)
+}
 
-    // Right: what the group said of it, newest last.
-    let mut y = top;
-    out.extend(label(&d.said_title, (right_x, y), right_w, theme, scale, measure));
+fn channel_section(
+    d: &Detail,
+    x: f64,
+    y0: f64,
+    w: f64,
+    theme: &Theme,
+    scale: f64,
+    measure: Measure,
+    tr: &dyn Fn(&str) -> String,
+) -> (Vec<Draw>, f64, Vec<DetailHit>) {
+    // An answer from a core before this key existed: nothing is drawn,
+    // rather than "you cannot see it" (`channel_visible: None`).
+    let Some(visible) = d.channel_visible else { return (Vec::new(), 0.0, Vec::new()); };
+    let mut out = Vec::new();
+    let mut hits = Vec::new();
+    let mut y = y0;
+    let more = visible && d.channel_more;
+    let more_word = tr(n_(if more { "Older" } else { "Start of history" }));
+    let more_w = if visible {
+        measure(&more_word, &l3(theme.text)) + 2.0 * k::KEY_PAD_X
+    } else {
+        0.0
+    };
+    let head_w = (w - if visible { more_w + k::KEY_GAP } else { 0.0 }).max(0.0);
+    out.extend(label(&d.channel_title, (x, y), head_w, theme, scale, measure));
+    if visible {
+        let rect = Rect { x: x + w - more_w, y, w: more_w, h: k::KEY_HEIGHT };
+        let style = if more { l3(theme.text) } else { l3(theme.text_tertiary) };
+        out.push(Draw::Item(Item::Round { rect, radius: radius::ROW, color: scene::over(theme.terminal_background, theme.perf_card_edge, 1.0), edge: None }));
+        out.push(Draw::Item(Item::Text { rect, text: more_word, style, align: Align::Centre }));
+        if more {
+            hits.push(DetailHit { what: DetailHitWhat::ChannelOlder, rect });
+        }
+    }
     y += k::HEADING_HEIGHT;
+    if !visible {
+        // The core's three readings: this is "not yours", not "empty".
+        block(&mut out, &tr(n_("You cannot see this task's channel")), x, &mut y, w, l3(theme.text_tertiary), measure);
+    } else if d.channel.is_empty() {
+        block(&mut out, &tr(n_("No messages in this channel yet")), x, &mut y, w, l3(theme.text_tertiary), measure);
+    } else {
+        let body = l3(theme.text);
+        for line in &d.channel {
+            out.push(Draw::Item(Item::Line {
+                rect: Rect { x, y, w, h: k::BODY_LINE_HEIGHT },
+                parts: vec![words(&line.at, mono(theme.text_secondary), Side::Lead, 0.0), words(&line.who, strong(mono(theme.text)), Side::Lead, k::SAID_HEAD_GAP)],
+            }));
+            y += k::BODY_LINE_HEIGHT;
+            block(&mut out, &line.text, x, &mut y, w, body, measure);
+            y += k::SAID_BOTTOM;
+        }
+    }
+    (out, y - y0, hits)
+}
+
+fn said_section(
+    d: &Detail,
+    x: f64,
+    y0: f64,
+    w: f64,
+    theme: &Theme,
+    scale: f64,
+    measure: Measure,
+) -> (Vec<Draw>, f64) {
+    let mut out = Vec::new();
+    let mut y = y0;
+    out.extend(label(&d.said_title, (x, y), w, theme, scale, measure));
+    y += k::HEADING_HEIGHT;
+    let body = l3(theme.text);
     for s in &d.said {
         out.push(Draw::Item(Item::Line {
-            rect: Rect { x: right_x, y, w: right_w, h: k::BODY_LINE_HEIGHT },
+            rect: Rect { x, y, w, h: k::BODY_LINE_HEIGHT },
             parts: vec![words(&s.at, mono(theme.text_secondary), Side::Lead, 0.0), words(&s.who, strong(mono(theme.text)), Side::Lead, k::SAID_HEAD_GAP)],
         }));
         y += k::BODY_LINE_HEIGHT;
-        for line in wrapped(&s.text, &body, right_w, measure) {
-            if scene::draws(&line) {
-                out.push(Draw::Item(Item::Text { rect: Rect { x: right_x, y, w: right_w, h: k::BODY_LINE_HEIGHT }, text: line, style: body, align: Align::Left }));
-            }
-            y += k::BODY_LINE_HEIGHT;
-        }
+        block(&mut out, &s.text, x, &mut y, w, body, measure);
         y += k::SAID_BOTTOM;
     }
-    let right_h = y - y0;
-    (out, left_h.max(right_h))
+    (out, y - y0)
+}
+
+pub fn detail(
+    d: &Detail,
+    x0: f64,
+    y0: f64,
+    w: f64,
+    theme: &Theme,
+    scale: f64,
+    measure: Measure,
+    tr: &dyn Fn(&str) -> String,
+) -> DetailScene {
+    let mut draws = Vec::new();
+    let mut hits = Vec::new();
+    let banner = banner_height(d);
+    let mut y = if banner > 0.0 {
+        draws.extend(detail_banner(d, x0, y0, w, theme, measure, tr));
+        y0 + banner + card::BANNER_GAP
+    } else {
+        y0
+    };
+    // A core before record v2: the page exactly as it was -- the task's
+    // words and its log on the left, what the group said on the right.
+    // Nothing is called "not saved", because that core never promised it.
+    if !d.record_v2 {
+        let left_w = k::DETAIL_LEFT_WIDTH.min(((w - k::DETAIL_COLUMN_GAP) / 2.0).max(0.0)).max(0.0);
+        let right_x = x0 + left_w + k::DETAIL_COLUMN_GAP;
+        let right_w = (x0 + w - right_x).max(0.0);
+        let mut left_y = y;
+        let (part, h) = body_section(d, x0, left_y, left_w, theme, scale, measure);
+        draws.extend(part);
+        left_y += h + k::BODY_BOTTOM;
+        let (part, h) = log_section(d, x0, left_y, left_w, theme, scale, measure, tr);
+        draws.extend(part);
+        left_y += h;
+        let (part, h) = said_section(d, right_x, y, right_w, theme, scale, measure);
+        draws.extend(part);
+        let right_y = y + h;
+        return DetailScene { draws, height: (left_y.max(right_y) - y0).max(0.0), hits };
+    }
+
+    // Whose task it is, and -- for an old one -- what its record does not
+    // have. Full width, above either shape of the rest.
+    if !d.creator.is_empty() {
+        draws.push(Draw::Item(Item::Line {
+            rect: Rect { x: x0, y, w, h: k::BODY_LINE_HEIGHT },
+            parts: vec![
+                words(&tr(n_("Creator")), l3(theme.text_secondary), Side::Lead, 0.0),
+                words(&d.creator, strong(mono(theme.text)), Side::Lead, k::SAID_HEAD_GAP),
+            ],
+        }));
+        y += k::BODY_LINE_HEIGHT + 4.0;
+    }
+    if d.body_source == "legacy" {
+        block(
+            &mut draws,
+            &tr(n_("Old task: no stored original or acceptance. The text below is what its records have; dispatch history and the close conclusion were not saved.")),
+            x0,
+            &mut y,
+            w,
+            l3(theme.text_tertiary),
+            measure,
+        );
+        y += 6.0;
+    }
+
+    // Narrow: one column, in reading order. Wide: the task on the left,
+    // its channel and the public mentions on the right.
+    let narrow = w < k::DETAIL_NARROW_WIDTH;
+    let (left_x, left_w, right_x, right_w) = if narrow {
+        (x0, w, x0, w)
+    } else {
+        let left_w = k::DETAIL_LEFT_WIDTH.min(((w - k::DETAIL_COLUMN_GAP) / 2.0).max(0.0)).max(0.0);
+        let right_x = x0 + left_w + k::DETAIL_COLUMN_GAP;
+        (x0, left_w, right_x, (x0 + w - right_x).max(0.0))
+    };
+
+    let mut left_y = y;
+    let mut right_y = y;
+
+    let (part, h) = body_section(d, left_x, left_y, left_w, theme, scale, measure);
+    draws.extend(part);
+    left_y += h + SECTION_GAP;
+    let (part, h) = acceptance_section(d, left_x, left_y, left_w, theme, scale, measure, tr);
+    draws.extend(part);
+    left_y += h + SECTION_GAP;
+    let (part, h, hit) = related_section(d, left_x, left_y, left_w, theme, scale, measure, tr);
+    draws.extend(part);
+    hits.extend(hit);
+    if h > 0.0 {
+        left_y += h + SECTION_GAP;
+    }
+    let (part, h) = dispatch_section(d, left_x, left_y, left_w, theme, scale, measure, tr);
+    draws.extend(part);
+    left_y += h + SECTION_GAP;
+    let (part, h) = log_section(d, left_x, left_y, left_w, theme, scale, measure, tr);
+    draws.extend(part);
+    left_y += h;
+
+    if narrow {
+        left_y += SECTION_GAP;
+        let (part, h, hit) = channel_section(d, x0, left_y, w, theme, scale, measure, tr);
+        draws.extend(part);
+        hits.extend(hit);
+        left_y += h + SECTION_GAP;
+        let (part, h) = said_section(d, x0, left_y, w, theme, scale, measure);
+        draws.extend(part);
+        left_y += h;
+        return DetailScene { draws, height: (left_y - y0).max(0.0), hits };
+    }
+
+    let (part, h, hit) = channel_section(d, right_x, right_y, right_w, theme, scale, measure, tr);
+    draws.extend(part);
+    hits.extend(hit);
+    right_y += h + SECTION_GAP;
+    let (part, h) = said_section(d, right_x, right_y, right_w, theme, scale, measure);
+    draws.extend(part);
+    right_y += h;
+
+    DetailScene { draws, height: (left_y.max(right_y) - y0).max(0.0), hits }
 }
 
 /// `t`'s page `width` by `height`, its list scrolled up by `scroll`: the
@@ -922,6 +1335,7 @@ pub fn layout(
     let mut tasks = Vec::new();
     let mut glass = None;
     let mut drawn = Vec::new();
+    let mut detail_hits = Vec::new();
     for task in &t.open {
         let open = task.detail.as_ref();
         if open.is_some() {
@@ -931,7 +1345,7 @@ pub fn layout(
         tasks.push(TaskAt { id: task.id, rect, closed: false });
         y += k::ROW_HEIGHT;
         if let Some(d) = open {
-            let (draws, h) = detail(
+            let scene = detail(
                 d,
                 x0 + k::DETAIL_PAD_LEFT,
                 y + k::DETAIL_PAD_TOP,
@@ -941,8 +1355,9 @@ pub fn layout(
                 measure,
                 tr,
             );
-            drawn = draws;
-            y += k::DETAIL_PAD_TOP + h + k::DETAIL_PAD_BOTTOM;
+            drawn = scene.draws;
+            detail_hits = scene.hits;
+            y += k::DETAIL_PAD_TOP + scene.height + k::DETAIL_PAD_BOTTOM;
             glass = Some(Rect { x: x0, y: rect.y, w: inner, h: y - rect.y });
             y += k::DETAIL_MARGIN_Y;
         }
@@ -954,15 +1369,40 @@ pub fn layout(
         r
     });
     for task in &t.closed {
-        tasks.push(TaskAt { id: task.id, rect: Rect { x: x0, y, w: inner, h: k::ROW_HEIGHT }, closed: true });
+        let open = task.detail.as_ref();
+        if open.is_some() {
+            y += k::DETAIL_MARGIN_Y;
+        }
+        let rect = Rect { x: x0, y, w: inner, h: k::ROW_HEIGHT };
+        tasks.push(TaskAt { id: task.id, rect, closed: true });
         y += k::ROW_HEIGHT;
+        // A closed task's detail is shown too (task 3500): the close
+        // conclusion is part of what the person came to read, and the
+        // core already attaches `detail` to a closed row asked for.
+        if let Some(d) = open {
+            let scene = detail(
+                d,
+                x0 + k::DETAIL_PAD_LEFT,
+                y + k::DETAIL_PAD_TOP,
+                (inner - k::DETAIL_PAD_LEFT - k::DETAIL_PAD_RIGHT).max(0.0),
+                theme,
+                scale,
+                measure,
+                tr,
+            );
+            drawn = scene.draws;
+            detail_hits = scene.hits;
+            y += k::DETAIL_PAD_TOP + scene.height + k::DETAIL_PAD_BOTTOM;
+            glass = Some(Rect { x: x0, y: rect.y, w: inner, h: y - rect.y });
+            y += k::DETAIL_MARGIN_Y;
+        }
     }
     let content_height = y + scroll - top;
     let hint_closed = t.hint_closed.as_ref().map(|h| {
         let w = keyed_width(h, theme, measure);
         Rect { x: width - k::BAR_PAD_X - w, y: strip.y, w, h: strip.h }
     });
-    Layout { width, goal, goal_rows: goal_shown, filter, viewport, head, no_match, tasks, section, glass, detail: drawn, strip, hint_closed, content_height }
+    Layout { width, goal, goal_rows: goal_shown, filter, viewport, head, no_match, tasks, section, glass, detail: drawn, detail_hits, strip, hint_closed, content_height }
 }
 
 fn key_style(theme: &Theme) -> Style {
@@ -1299,7 +1739,7 @@ mod tests {
     use super::*;
     use crate::look::DARK;
     use crate::tasks::decode;
-    use crate::tasks::tests::{CLOSED, NULLS, OPEN, SQUAD};
+    use crate::tasks::tests::{CLOSED, NULLS, OPEN, SQUAD, V2, V2_LEGACY};
 
     /// The `tr` the existing tests pass: the catalogue is not consulted, so
     /// the words stay the msgids they were written as. A test about the
@@ -1357,7 +1797,7 @@ mod tests {
     fn the_detail_is_as_tall_as_its_taller_column() {
         let t = decode(OPEN).unwrap();
         let d = t.open[1].detail.as_ref().unwrap();
-        let (_, h) = detail(d, 0.0, 0.0, 1000.0, &DARK, 1.0, &nominal, &same);
+        let h = detail(d, 0.0, 0.0, 1000.0, &DARK, 1.0, &nominal, &same).height;
         // Left: label, three lines of wording, room, label, seven events and two gaps.
         let left = 24.0 + 3.0 * 20.0 + 12.0 + 24.0 + 7.0 * 24.0 + 2.0 * 20.0;
         assert_eq!(h, left);
@@ -1367,7 +1807,7 @@ mod tests {
         let mut short = d.clone();
         short.log.truncate(1);
         let short_left = 24.0 + 3.0 * 20.0 + 12.0 + 24.0 + 24.0;
-        let (_, h) = detail(&short, 0.0, 0.0, 1000.0, &DARK, 1.0, &nominal, &same);
+        let h = detail(&short, 0.0, 0.0, 1000.0, &DARK, 1.0, &nominal, &same).height;
         assert!(h >= 24.0 + 4.0 * (20.0 + 20.0 + 12.0) && h > short_left, "{h}");
     }
 
@@ -1543,7 +1983,7 @@ mod tests {
     fn the_rail_runs_from_the_first_dot_to_the_last_and_a_gap_is_dashed() {
         let t = decode(OPEN).unwrap();
         let d = t.open[1].detail.as_ref().unwrap();
-        let (draws, _) = detail(d, 0.0, 100.0, 1000.0, &DARK, 1.0, &nominal, &same);
+        let draws = detail(d, 0.0, 100.0, 1000.0, &DARK, 1.0, &nominal, &same).draws;
         let rails: Vec<(f64, f64, bool)> = draws
             .iter()
             .filter_map(|d| match d {
@@ -2013,5 +2453,119 @@ mod tests {
         let at = layout(&t, 1200.0, 800.0, 0.0, &DARK, 1.0, &nominal, &same);
         let said: Vec<String> = texts(&at.detail).into_iter().map(|(_, s)| s).collect();
         assert!(said.contains(&"Squad seat matrix (0 seats · adaptive)".to_string()), "{said:?}");
+    }
+
+    /// Every word drawn in the detail: a `Text` is one, and a `Line` is
+    /// each of its parts.
+    fn detail_words(draws: &[Draw]) -> Vec<String> {
+        let mut out: Vec<String> = texts(draws).into_iter().map(|(_, s)| s).collect();
+        for d in draws {
+            if let Draw::Item(Item::Line { parts, .. }) = d {
+                for p in parts {
+                    if let Piece::Words { text, .. } = &p.piece {
+                        out.push(text.clone());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// #3500: record v2's detail draws the original, the acceptance, the
+    /// related chips, the dispatches, the timeline's own words, the task
+    /// channel and the public mentions -- and the chip and "older" control
+    /// are pressable where they are drawn.
+    #[test]
+    fn a_v2_detail_draws_every_section_and_its_chips_are_pressed_where_drawn() {
+        let t = decode(V2).unwrap();
+        let at = layout(&t, 1200.0, 800.0, 0.0, &DARK, 1.0, &nominal, &same);
+        let words = detail_words(&at.detail);
+        for want in ["任务原文", "验收标准", "Related tasks", "下发指令", "任务频道", "公共频道提及", "Sent", "Not sent"] {
+            assert!(words.iter().any(|s| s == want), "{want:?} not drawn: {words:?}");
+        }
+        assert!(words.iter().any(|s| s.starts_with("Reason:")), "the progress line's reason: {words:?}");
+        assert!(words.iter().any(|s| s.contains("no agent is in the terminal")), "the refusal's word: {words:?}");
+        assert!(words.iter().any(|s| s == "#3499 任务记录核心与 MCP"), "the chip: {words:?}");
+        // The channel's first page and the public mention are two sections.
+        assert!(words.iter().any(|s| s.contains("设计稿已交")) && words.iter().any(|s| s.contains("#3500 旧任务也要能看")));
+
+        // Press **where the chip's own words were drawn**, not where the
+        // hit rectangle says it is: the two are separate readings, and a
+        // test that presses the hit's own rect moves both together.
+        let chip = at
+            .detail
+            .iter()
+            .find_map(|d| match d {
+                Draw::Item(Item::Text { rect, text, .. }) if text.starts_with("#3499 ") => Some(*rect),
+                _ => None,
+            })
+            .expect("the chip's words are drawn");
+        assert_eq!(at.related_at(chip.x + 1.0, chip.y + 1.0), Some(3499));
+        assert_eq!(at.related_at(chip.x - 1000.0, chip.y + 1.0), None);
+        // The same for the "older" control: its words, not its hit rect.
+        let older = at
+            .detail
+            .iter()
+            .find_map(|d| match d {
+                Draw::Item(Item::Text { rect, text, .. }) if text == "Older" => Some(*rect),
+                _ => None,
+            })
+            .expect("the older control's words are drawn");
+        assert!(at.on_channel_older(older.x + 1.0, older.y + 1.0));
+        // Outside the viewport nothing is pressed, as a row's own rule.
+        assert_eq!(at.related_at(chip.x + 1.0, at.viewport.y - 1.0), None);
+    }
+
+    /// #3500: narrow, the detail is one column -- the task channel comes
+    /// under the timeline rather than beside it -- and still draws every
+    /// section.
+    #[test]
+    fn narrow_the_detail_is_one_column_and_keeps_every_section() {
+        let t = decode(V2).unwrap();
+        let at = layout(&t, 700.0, 800.0, 0.0, &DARK, 1.0, &nominal, &same);
+        let words = detail_words(&at.detail);
+        assert!(words.iter().any(|s| s == "任务频道") && words.iter().any(|s| s == "公共频道提及"));
+        // In one column the channel's heading is as far left as the
+        // archive's, rather than at the right column's x.
+        let headings: Vec<&Draw> = at
+            .detail
+            .iter()
+            .filter(|d| matches!(d, Draw::Item(Item::Text { text, .. }) if text == "任务频道" || text == "任务原文"))
+            .collect();
+        assert_eq!(headings.len(), 2);
+        let xs: Vec<f64> = headings.iter().map(|d| match d { Draw::Item(Item::Text { rect, .. }) => rect.x, _ => 0.0 }).collect();
+        assert_eq!(xs[0], xs[1], "one column: {xs:?}");
+    }
+
+    /// #3500: a v2 core's old task says what is not recorded, and an old
+    /// core's answer says none of it.
+    #[test]
+    fn a_legacy_task_is_marked_and_a_pre_v2_answer_is_not() {
+        let legacy = decode(V2_LEGACY).unwrap();
+        let at = layout(&legacy, 1200.0, 800.0, 0.0, &DARK, 1.0, &nominal, &same);
+        let words = detail_words(&at.detail);
+        assert!(words.iter().any(|s| s.contains("Old task:")), "the legacy note: {words:?}");
+        assert!(words.contains(&"Not saved".to_string()), "acceptance and dispatch say so: {words:?}");
+        // The real channel is still drawn.
+        assert!(words.iter().any(|s| s.contains("2968 的详细报告")));
+        // A core before v2: no note, no new sections' words.
+        let old = decode(OPEN).unwrap();
+        let at = layout(&old, 1200.0, 800.0, 0.0, &DARK, 1.0, &nominal, &same);
+        let words = detail_words(&at.detail);
+        assert!(!words.iter().any(|s| s.contains("Old task:")));
+        assert!(!words.contains(&"Not saved".to_string()));
+        assert!(!words.contains(&"Related tasks".to_string()));
+    }
+
+    /// #3500: the channel's three readings are three pages: visible and
+    /// empty, visible with messages, and not yours to see.
+    #[test]
+    fn a_channel_that_is_not_yours_is_not_drawn_as_an_empty_one() {
+        let hidden = decode(&V2.replacen("\"channel_visible\": true", "\"channel_visible\": false", 1)).unwrap();
+        let at = layout(&hidden, 1200.0, 800.0, 0.0, &DARK, 1.0, &nominal, &same);
+        let words = detail_words(&at.detail);
+        assert!(words.iter().any(|s| s.contains("You cannot see this task's channel")), "{words:?}");
+        assert!(!words.iter().any(|s| s.contains("设计稿已交")));
+        assert!(!at.detail_hits.iter().any(|h| h.what == DetailHitWhat::ChannelOlder));
     }
 }
