@@ -1767,7 +1767,15 @@ struct ControlRoomWorkdirsPage: View {
     /// and is put in the workbench -- **this page's own cell, for the group
     /// in front** (task 2775), so the chat page's sidebar keeps its own file.
     private func open(_ node: Node) {
-        guard let dir = dirs.first(where: { ControlRoomWorkdirs.contains($0.path, node.path) }) else {
+        // **The model's one answer, not a second one here** (task 3492): a
+        // file nested inside two roots belongs to the **most specific
+        // readable** one (`directory(holding:in:)`). `dirs.first(where:
+        // contains)` looks the same and is not: with an unreadable HOME row
+        // before a readable `~/t3502-work` row it picked HOME, and the
+        // ticket was refused with `too_wide` ("this working directory is
+        // one that is not read from") for a file the child row may read.
+        guard let answer = model.workdirs,
+              let dir = ControlRoomWorkdirs.directory(holding: node.path, in: answer) else {
             refusal = ControlRoomWorkdirs.noDirectory
             return
         }

@@ -131,6 +131,25 @@ struct ControlRoomWorkdirsTests {
     /// person's own directory is two rows, and a file in the worktree
     /// belongs to the worktree: the other answer is a ticket for a
     /// directory that merely contains the one the file is in.
+    /// **A readable child row wins over an unreadable parent that also
+    /// holds the file** (task 3492, the e311 real-machine regression): the
+    /// core lists HOME as `readable:false` and a worktree under it as a
+    /// readable row of its own. A file in the worktree belongs to the
+    /// worktree, never to HOME -- a ticket minted from HOME is refused with
+    /// `too_wide` ("this working directory is one that is not read from").
+    /// The old page used `dirs.first(where: contains)`, which is the HOME row
+    /// in the core's order.
+    @Test func aReadableChildRootWinsOverAnUnreadableHomeThatHoldsTheFile() throws {
+        let text = page([
+            dir("home", "/Users/x", readable: false),
+            dir("work", "/Users/x/t3502-work", readable: true),
+        ].joined(separator: ","))
+        let answer = try Workdirs.read(text).get()
+        #expect(Workdirs.directory(holding: "/Users/x/t3502-work/apple2.docx", in: answer)?.id == "work")
+        #expect(Workdirs.directory(holding: "/Users/x/elsewhere.txt", in: answer) == nil,
+                "the unreadable HOME is still not a directory to mint from")
+    }
+
     @Test func aFileBelongsToTheNearestDirectoryThatContainsIt() throws {
         let answer = try Workdirs.read(page([
             dir("aaaaaaaaaaaaaaaa", "/Users/x"),
