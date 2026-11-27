@@ -3316,6 +3316,22 @@ const SocketPair = struct {
         return self.theirs.?;
     }
 
+    /// Close the client end, and forget it so `deinit` does not close it
+    /// twice.
+    ///
+    /// **This is how a test says the client is done.** A named-pipe client
+    /// has no disconnect of its own -- `DisconnectNamedPipe` is the
+    /// server's call, and on a client handle it does nothing -- so
+    /// `shutdownConn` on this end would leave a read parked on the server
+    /// forever (the Windows test EXE hung at 2170 exactly here). Closing
+    /// the handle is the platform's own "the client is gone": the server's
+    /// read gets `ERROR_BROKEN_PIPE`, which is the end of stream this test
+    /// wants the loop to see.
+    fn closeClient(self: *SocketPair) void {
+        if (self.ours) |c| c.close(self.io);
+        self.ours = null;
+    }
+
     fn deinit(self: *SocketPair) void {
         if (self.theirs) |c| c.close(self.io);
         if (self.ours) |c| c.close(self.io);
@@ -3503,10 +3519,13 @@ test "2170: a request line past the cap is answered with an error, and the loop 
     // **That it returned at all is a reading**: on the old code this was
     // `error.StreamTooLong` out of `serve`, and the process exited 1.
     //
-    // `shutdownConn` rather than `close`: `SocketPair.deinit` owns both
-    // descriptors, and closing one twice would be closing a number somebody
-    // else may hold by then.
-    transport.shutdownConn(ours, pair.io);
+    // **Close the client end, not `shutdownConn` on it.** On POSIX a
+    // shutdown would do, but on Windows `DisconnectNamedPipe` is the
+    // server's call and is a silent no-op on a client handle: the pump's
+    // read stayed parked and `join` hung with zero CPU (the Windows test
+    // EXE, test 2170). Closing the handle is what a client leaving is, and
+    // `closeClient` forgets it so `pair.deinit` does not close it twice.
+    pair.closeClient();
     pump.join();
 
     // **And the line after the long one was the request**, not the tail of it.

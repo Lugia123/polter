@@ -59,6 +59,22 @@ const Text = @import("Text.zig");
 const Merge = @import("Merge.zig");
 const Diff = @import("Diff.zig");
 
+/// **The real Windows attribute**, imported only on Windows: `Stat.permissions`
+/// was measured not to carry `FILE_ATTRIBUTE_READONLY` on a real machine
+/// (task 3493), and the standard library's permission helpers do not compile
+/// there. POSIX keeps the mode bits.
+const WindowsAttributes = if (@import("builtin").os.tag == .windows)
+    @import("WindowsAttributes.zig")
+else
+    struct {
+        // The tests below are compiled for every target and skip on the
+        // others; this keeps their call sites type-checkable without a
+        // Windows extern on a POSIX build.
+        pub fn setReadOnly(_: []const u8, _: bool) anyerror!void {
+            return error.Unsupported;
+        }
+    };
+
 const log = std.log.scoped(.poltergeist);
 
 /// What "the file has not changed" means (PLAN §1.2): all three.
@@ -103,6 +119,10 @@ pub const Failure = union(enum) {
     /// directory may be writable and `rename` may succeed -- an atomic
     /// replace is still not the file's owner saying "write me".
     read_only,
+    /// **The platform could not answer whether the file is read-only.**
+    /// Kept apart from `read_only` and from `unreadable`: "I could not ask"
+    /// must not be drawn as "it is writable" (task 3493).
+    permissions_unknown,
     unreadable,
     /// The temporary file or the rename failed; the file is as it was.
     write_failed: []const u8,
@@ -114,6 +134,7 @@ pub const Failure = union(enum) {
             .not_editable => |n| n.say(),
             .mixed_eol => "its lines end in both LF and CRLF, and saving would change some of them",
             .read_only => "it is read-only; writing would replace a file whose permissions forbid writing",
+            .permissions_unknown => "its permissions could not be read, so it will not be written",
             .unreadable => "it could not be read",
             .write_failed => "it could not be written; the file is as it was",
         };
@@ -195,6 +216,9 @@ pub fn commit(
         // not a "the file moved".** The answer names the reason the person
         // can act on; nothing was written.
         error.ReadOnly => return .{ .failed = .read_only },
+        // **Not "writable".** The last check could not read the real
+        // attribute; nothing was written.
+        error.PermissionsUnknown => return .{ .failed = .permissions_unknown },
         // It moved after the check above: nothing was written.
         error.ChangedUnderneath => return changedAgain(arena, io, target, proposal),
         else => return failedWrite(now.path, e),
@@ -266,6 +290,18 @@ const windows_readonly_attribute: u32 = 0x00000001;
 /// Whether the platform says this file is explicitly read-only. POSIX: no
 /// write bit for any class (`0444`); Windows: `FILE_ATTRIBUTE_READONLY`.
 /// Targets with no permission bits (WASI) never are.
+/// The platform's answer for **this file**. On Windows the real attribute
+/// is asked of Win32 (by path, the same path `commit` is about to rename
+/// over); on POSIX the mode bits are the answer. **A failed query is an
+/// error, never `false`** -- the caller must not treat "I could not ask" as
+/// "it is writable".
+fn fileReadOnly(path: []const u8, permissions: Io.File.Permissions) error{Unavailable}!bool {
+    if (@import("builtin").os.tag == .windows) {
+        return WindowsAttributes.readOnly(path) catch error.Unavailable;
+    }
+    return explicitlyReadOnly(permissions);
+}
+
 pub fn explicitlyReadOnly(p: Io.File.Permissions) bool {
     const tag = @import("builtin").os.tag;
     if (tag == .windows) return @intFromEnum(p) & windows_readonly_attribute != 0;
@@ -325,7 +361,8 @@ fn load(arena: Allocator, io: Io, target: Target, path: []const u8, reopen: bool
     // result would look untouched while the person's bytes replaced it.
     // `load` is the one door `begin`, `propose` and `commit` all come
     // through, so the check is here and re-made on every one of them.
-    if (explicitlyReadOnly(st.permissions)) return .{ .failed = .read_only };
+    const read_only = fileReadOnly(real.path, st.permissions) catch return .{ .failed = .permissions_unknown };
+    if (read_only) return .{ .failed = .read_only };
     const name = std.fs.path.basename(real.path);
     if (st.size > Text.edit_limit) return .{ .failed = .{ .not_editable = .too_big } };
     const bytes = Io.Dir.cwd().readFileAlloc(io, real.path, arena, .limited(Text.edit_limit + 1)) catch |e| switch (e) {
@@ -465,7 +502,8 @@ fn writeAtomic(io: Io, path: []const u8, bytes: []const u8, permissions: ?Io.Fil
         // `commit` loaded it; if it is read-only now, the temporary file is
         // not renamed over it and the caller is told which change it was.
         const now = Io.Dir.cwd().statFile(io, path, .{}) catch return error.ChangedUnderneath;
-        if (explicitlyReadOnly(now.permissions)) return error.ReadOnly;
+        const read_only = fileReadOnly(path, now.permissions) catch return error.PermissionsUnknown;
+        if (read_only) return error.ReadOnly;
         if (!unchanged(io, path, v)) return error.ChangedUnderneath;
     }
     switch (mode) {
@@ -483,7 +521,8 @@ fn unchanged(io: Io, path: []const u8, v: Version) bool {
     // read-only now, renaming over it would be the same bypass this check
     // exists to narrow. The answer is `ChangedUnderneath`, which `commit`
     // turns into a new proposal and no write.
-    if (explicitlyReadOnly(st.permissions)) return false;
+    const read_only = fileReadOnly(path, st.permissions) catch return false;
+    if (read_only) return false;
     return st.size == v.size and @as(i128, st.mtime.nanoseconds) == v.mtime_ns;
 }
 
@@ -727,6 +766,18 @@ test "3493: a file made read-only after propose cannot commit, and is not replac
     const p = try fx.propose(base, "changed\n");
     try fx.readOnly("w/ro.txt");
     try expectFailed(.read_only, try fx.commit(p, &.{}));
+    try testing.expectEqualStrings("keep\n", try fx.get("w/ro.txt"));
+}
+
+test "3493: a real Windows read-only file is refused, and its bytes stay" {
+    if (builtin.os.tag != .windows) return error.SkipZigTest;
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    try fx.put("w/ro.txt", "keep\n");
+    const p = try fx.tmp.dir.realPathFileAlloc(testing.io, "w/ro.txt", fx.a());
+    try WindowsAttributes.setReadOnly(p, true);
+    defer WindowsAttributes.setReadOnly(p, false) catch {};
+    try expectFailed(.read_only, try begin(fx.a(), testing.io, fx.target(), "ro.txt"));
     try testing.expectEqualStrings("keep\n", try fx.get("w/ro.txt"));
 }
 

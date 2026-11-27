@@ -129,14 +129,25 @@ absent, so **holding a ticket is not holding an editor**; the host's native
 confirmation is the second layer, not the first. `edit_plugin` is the key the
 host compares with the page it actually loaded.
 
-**A read-only file is refused explicitly** (task 3493). `Io.File.Permissions
-.readOnly()` is the platform's own answer: POSIX has no write bit for any
-class (`0444`), Windows has `FILE_ATTRIBUTE_READONLY`. `load` -- the one door
+**A read-only file is refused explicitly** (task 3493). `Write.fileReadOnly`
+is the platform's own answer: POSIX has no write bit for any class (`0444`),
+and **Windows asks Win32 for the real `FILE_ATTRIBUTE_READONLY`**
+(`WindowsAttributes.zig`, `GetFileAttributesW` on the same real path), because
+a real machine showed `Stat.permissions` not carrying it. **A failed Windows
+query is `Failure.permissions_unknown`, never "writable".** Not
+`Io.File.Permissions.readOnly()`/`setReadOnly()`: Zig 0.16's two Windows
+implementations name `std.os.windows.FILE_ATTRIBUTE_READONLY`, a constant the
+standard library does not define, so calling either is a compile error on a
+Windows target (`File.zig:351` and `:357`). The attribute is stable in
+`winnt.h`; `withReadOnly` builds the platform value for tests from the same
+bit. `load` -- the one door
 `begin`, `propose` and `commit` all use -- returns `Failure.read_only` when it
 is true, so a `0444` file in a writable directory is refused even though the
 directory would let `rename` replace it. The `unchanged` check just before the
-rename tests the same bit, so a file that **becomes** read-only after the
-version check comes back as a new proposal instead of being replaced. Reads
+rename tests the same real attribute, so a file that **becomes** read-only
+after the version check comes back as a new proposal instead of being
+replaced; a query that cannot answer blocks the write as
+`permissions_unknown`. Reads
 for preview are a separate path and are not affected: the file is still shown;
 only editing and saving are refused. The reason is the page's (`not_editable`
 on open, `failure: "read_only"` on propose/commit), not a conflict and not a

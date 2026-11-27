@@ -565,6 +565,7 @@ fn failedJson(arena: Allocator, f: Write.Failure) Allocator.Error![]const u8 {
         .not_editable => "not_editable",
         .mixed_eol => "mixed_eol",
         .read_only => "read_only",
+        .permissions_unknown => "permissions_unknown",
         .unreadable => "unreadable",
         .write_failed => "write_failed",
     };

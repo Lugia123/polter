@@ -14,6 +14,11 @@ pub const Recent = @import("Recent.zig");
 pub const Watch = @import("Watch.zig");
 pub const Listing = @import("Listing.zig");
 pub const Tickets = @import("Tickets.zig");
+pub const Door = @import("Door.zig");
+pub const WindowsAttributes = if (@import("builtin").os.tag == .windows)
+    @import("WindowsAttributes.zig")
+else
+    struct {};
 
 test {
     _ = Workdirs;
@@ -27,4 +32,6 @@ test {
     _ = Watch;
     _ = Listing;
     _ = Tickets;
+    _ = Door;
+    _ = WindowsAttributes;
 }
