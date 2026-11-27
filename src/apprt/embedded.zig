@@ -2272,8 +2272,7 @@ pub const CAPI = struct {
             cap,
             filesExecute,
             &ctx,
-        ) catch |err| blk: {
-            _ = err;
+        ) catch blk: {
             // **A failed probe must not hand back a length**: the host would
             // allocate and call again, and a side-effecting request would run
             // twice. Zero is this door's "no answer", so the host stops.
