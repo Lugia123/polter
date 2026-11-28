@@ -95,25 +95,6 @@ pub enum SlotKind {
     Workdir,
 }
 
-/// **A diagnostic id, never the capability itself** (task 3493): 64-bit
-/// FNV-1a, spelled `0x{:016x}` here and in the core's `Tickets.shortId`, so
-/// the two logs can be lined up without recording a token or a proposal id.
-fn short_id(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-fn slot_word(key: &SlotKey) -> &'static str {
-    match &key.kind {
-        SlotKind::Chat => "chat",
-        SlotKind::Workdir => "workdir",
-    }
-}
-
 /// One preview slot's owner. **The parent window is part of the key**: the
 /// same group watched in two native pages must not share one controller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,7 +348,6 @@ pub fn dirty(key: &SlotKey) -> Option<bool> {
 /// of a write for this page: the page's `true` is accepted only when this
 /// moved during the save.
 pub fn note_written(token: &str) {
-    crate::plogf!("[filesdiag] note_written token=0x{:016x}", short_id(token));
     SLOTS.with(|m| {
         if let Ok(mut m) = m.try_borrow_mut() {
             if let Some((_, slot)) = m.slots.iter_mut().find(|(_, s)| s.token.as_deref() == Some(token)) {
@@ -558,7 +538,6 @@ const SAVE_SCRIPT: &str = r#"(function () {
 /// `written` count moved during the call, and the slot still shows the same
 /// token and generation. A second ask while one is in flight is refused.
 pub fn save_page(token: &str, key: &SlotKey, done: impl FnOnce(bool) + 'static) {
-    crate::plogf!("[filesdiag] save_page slot={} token=0x{:016x}", slot_word(key), short_id(token));
     let mut done: Option<Box<dyn FnOnce(bool)>> = Some(Box::new(done));
     let started = SLOTS.with(|m| -> Option<ICoreWebView2> {
         let mut m = m.borrow_mut();
@@ -615,7 +594,6 @@ fn save_done(token: &str, said: bool) {
         pending.done.take().map(|done| (done, same && written && said))
     });
     if let Some((done, ok)) = done {
-        crate::plogf!("[filesdiag] save_done token=0x{:016x} ok={} said={}", short_id(token), ok, said);
         done(ok);
     }
 }
@@ -647,7 +625,6 @@ fn close_token(token: &str) {
     if token.is_empty() {
         return;
     }
-    crate::plogf!("[filesdiag] close token=0x{:016x}", short_id(token));
     if let Err(why) = ask_core("files_close", serde_json::json!({ "token": token })) {
         // process-wide: the ticket is the core's; a refusal is logged and
         // the host holds nothing that could retry it.
@@ -868,13 +845,6 @@ pub fn show(
                 slot.dirty = false;
                 let old_ctl = slot.controller.take();
                 let old_token = slot.token.replace(token.to_owned());
-                crate::plogf!(
-                    "[filesdiag] slot={} gen={} token {} -> 0x{:016x}",
-                    slot_word(&key),
-                    tick,
-                    old_token.as_deref().map(|t| format!("0x{:016x}", short_id(t))).unwrap_or_else(|| "-".into()),
-                    short_id(token)
-                );
                 Ok((old_ctl, old_token))
             },
         );
@@ -961,13 +931,6 @@ pub fn show(
             // once after this borrow.
             let old_ctl = slot.controller.take();
             let old_token = slot.token.replace(token.to_owned());
-            crate::plogf!(
-                "[filesdiag] slot={} gen={} token {} -> 0x{:016x}",
-                slot_word(&key),
-                tick,
-                old_token.as_deref().map(|t| format!("0x{:016x}", short_id(t))).unwrap_or_else(|| "-".into()),
-                short_id(token)
-            );
             // Closing inside the borrow is only a COM Close; the token
             // goes out through the ticket ledger in the same step.
             if let Some(ctl) = old_ctl {
@@ -1509,7 +1472,7 @@ fn configure(
                     return Ok(());
                 }
                 if let (Some(wv), Some(args)) = (wv, args) {
-                    on_message(&wv, &args, &t, &guard, generation);
+                    on_message(&wv, &args, &t);
                 }
                 Ok(())
             })),
@@ -1834,13 +1797,7 @@ form-action 'none'; base-uri 'none'; frame-ancestors 'none'; media-src 'self' {P
 /// one, and its `.css`/`.json` answers had drifted from the macOS host's
 /// while both sent `nosniff`. See that crate for the table and the fixture
 /// that pins both hosts to it.
-fn on_message(
-    wv: &ICoreWebView2,
-    args: &ICoreWebView2WebMessageReceivedEventArgs,
-    token: &str,
-    key: &SlotKey,
-    generation: u64,
-) {
+fn on_message(wv: &ICoreWebView2, args: &ICoreWebView2WebMessageReceivedEventArgs, token: &str) {
     let mut src = PWSTR::null();
     let _ = unsafe { args.Source(&mut src) };
     let source = take_pwstr(src);
@@ -1875,24 +1832,6 @@ fn on_message(
         return;
     }
 
-    // **The save operations, short ids and the slot's generation** (task
-    // 3493 diagnostic): enough to tell a proposal that the core lost from a
-    // ticket that a refresh closed. No token, proposal id, path or file
-    // contents are written -- `short_id` is one-way and the ids are the
-    // only strings this round records.
-    let diag = method == "propose" || method == "confirmSave";
-    let proposal = argument.get("proposalId").and_then(|v| v.as_str());
-    if diag {
-        crate::plogf!(
-            "[filesdiag] slot={} gen={} {} token=0x{:016x} proposal=0x{}",
-            slot_word(key),
-            generation,
-            method,
-            short_id(token),
-            proposal.map(|p| format!("{:016x}", short_id(p))).unwrap_or_else(|| "-".into())
-        );
-    }
-
     // **`Call::parse` is the whole surface.** A method that is not one of
     // the eight is `no such call: <name>`, so an author who guessed finds out
     // instead of waiting on a promise that never settles -- and there is no
@@ -1902,39 +1841,6 @@ fn on_message(
         None => Err(format!("no such call: {method}")),
         Some(call) => answer(call, token, &argument),
     };
-    if diag {
-        match &reply {
-            Ok(v) => {
-                let status = v.get("status").and_then(|s| s.as_str()).unwrap_or("-");
-                let refused = v.get("refused").and_then(|s| s.as_str()).unwrap_or("-");
-                let why = v.get("why").and_then(|s| s.as_str()).unwrap_or("-");
-                let pid = v
-                    .get("proposal_id")
-                    .and_then(|s| s.as_str())
-                    .map(|p| format!("{:016x}", short_id(p)))
-                    .unwrap_or_else(|| "-".into());
-                crate::plogf!(
-                    "[filesdiag] slot={} gen={} {} token=0x{:016x} result status={} refused={} why={} proposal=0x{}",
-                    slot_word(key),
-                    generation,
-                    method,
-                    short_id(token),
-                    status,
-                    refused,
-                    why,
-                    pid
-                );
-            }
-            Err(why) => crate::plogf!(
-                "[filesdiag] slot={} gen={} {} token=0x{:016x} error={}",
-                slot_word(key),
-                generation,
-                method,
-                short_id(token),
-                why
-            ),
-        }
-    }
     let out = match reply {
         Ok(result) => serde_json::json!({ "id": id, "result": result }),
         Err(error) => serde_json::json!({ "id": id, "error": error }),

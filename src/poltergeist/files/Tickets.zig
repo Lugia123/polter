@@ -123,7 +123,6 @@ pub fn count(self: *const Tickets) usize {
 
 fn drop(self: *Tickets, i: usize) void {
     const e = self.entries.orderedRemove(i);
-    log.info("files: drop token=0x{x:0>16} held_after={d}", .{ shortId(&e.token), self.entries.items.len });
     for (e.proposals.items) |*h| h.arena.deinit();
     e.proposals.deinit(self.gpa);
     var arena = e.arena;
@@ -140,19 +139,6 @@ fn newId(self: *Tickets) [32]u8 {
 fn find(self: *Tickets, token: []const u8) ?*Entry {
     for (self.entries.items) |e| if (std.mem.eql(u8, &e.token, token)) return e;
     return null;
-}
-
-/// **A short, non-reversible id for a diagnostic line** (task 3493): the
-/// token and proposal id are capabilities, so the log carries a 64-bit
-/// FNV-1a of them and never the string. The host uses the same function and
-/// the same `0x{x:0>16}` spelling, so the two logs can be lined up.
-fn shortId(bytes: []const u8) u64 {
-    var h: u64 = 0xcbf29ce484222325;
-    for (bytes) |b| {
-        h ^= b;
-        h *%= 0x100000001b3;
-    }
-    return h;
 }
 
 // -------------------------------------------------------------- the answers
@@ -245,10 +231,7 @@ pub fn open(
 
     try self.entries.append(self.gpa, e);
     errdefer _ = self.entries.pop();
-    log.info("files: open token=0x{x:0>16} held={d}", .{ shortId(&e.token), self.entries.items.len });
     // The cap: the oldest goes, and is then a ticket that was closed.
-    if (self.entries.items.len > max_tickets)
-        log.info("files: cap reached held={d} max={d}", .{ self.entries.items.len, max_tickets });
     while (self.entries.items.len > max_tickets) self.drop(0);
 
     var out: Io.Writer.Allocating = .init(arena);
@@ -338,7 +321,7 @@ fn readSample(arena: Allocator, io: Io, path: []const u8) !?[]const u8 {
 /// ticket's scope **every time**.
 pub fn resolve(self: *Tickets, arena: Allocator, token: []const u8, rel: []const u8) Allocator.Error![]const u8 {
     const e = self.find(token) orelse {
-        log.info("files: resolve no_ticket token=0x{x:0>16} held={d}", .{ shortId(token), self.entries.items.len });
+        log.debug("files: resolve on a ticket not held", .{});
         return noTicket(arena);
     };
     const path = if (rel.len == 0)
@@ -464,7 +447,6 @@ pub fn list(self: *Tickets, arena: Allocator, token: []const u8, rel: []const u8
 /// held is not an error: the answer is the same.
 pub fn close(self: *Tickets, arena: Allocator, token: []const u8) Allocator.Error![]const u8 {
     for (self.entries.items, 0..) |e, i| if (std.mem.eql(u8, &e.token, token)) {
-        log.info("files: close token=0x{x:0>16} held={d}", .{ shortId(token), self.entries.items.len });
         self.drop(i);
         break;
     };
@@ -494,10 +476,7 @@ pub fn propose(
     full_text: []const u8,
     base_version: []const u8,
 ) Allocator.Error![]const u8 {
-    const e = self.find(token) orelse {
-        log.info("files: propose no_ticket token=0x{x:0>16} held={d}", .{ shortId(token), self.entries.items.len });
-        return noTicket(arena);
-    };
+    const e = self.find(token) orelse return noTicket(arena);
     const base = e.base orelse return refused(arena, .not_editable, "this file cannot be edited");
     if (!e.edits) return refused(arena, .read_only, "this preview is not an editor");
     if (!try sameVersion(arena, base.version, base_version))
@@ -520,9 +499,6 @@ pub fn propose(
 
 fn keep(self: *Tickets, arena: Allocator, e: *Entry, pa: std.heap.ArenaAllocator, p: Write.Proposal) Allocator.Error![]const u8 {
     const id = self.newId();
-    log.info("files: propose token=0x{x:0>16} proposal=0x{x:0>16} conflicts={d} disk_changed={} held_props={d}", .{
-        shortId(&e.token), shortId(&id), p.merged.conflicts, p.disk_changed, e.proposals.items.len + 1,
-    });
     try e.proposals.append(self.gpa, .{ .id = id, .arena = pa, .proposal = p });
     while (e.proposals.items.len > max_proposals) {
         var old = e.proposals.orderedRemove(0);
@@ -589,18 +565,8 @@ pub fn commit(
     for (self.entries.items) |e| for (e.proposals.items, 0..) |h, i| {
         if (std.mem.eql(u8, &h.id, proposal_id)) found = .{ .e = e, .i = i };
     };
-    const at = found orelse {
-        var held_props: usize = 0;
-        for (self.entries.items) |e| held_props += e.proposals.items.len;
-        log.info("files: commit no_proposal proposal=0x{x:0>16} tickets={d} proposals={d}", .{
-            shortId(proposal_id), self.entries.items.len, held_props,
-        });
-        return noTicket(arena);
-    };
+    const at = found orelse return noTicket(arena);
     const e = at.e;
-    log.info("files: commit start token=0x{x:0>16} proposal=0x{x:0>16} choices={d}", .{
-        shortId(&e.token), shortId(proposal_id), choices.len,
-    });
     if (!e.edits) return refused(arena, .read_only, "this preview is not an editor");
     const held = &e.proposals.items[at.i];
     const target: Write.Target = .{ .workdir = e.workdir, .too_wide = e.too_wide };
@@ -616,17 +582,9 @@ pub fn commit(
         else => return std.fmt.allocPrint(arena, "{{\"status\":\"bad_choices\",\"why\":{f}}}", .{std.json.fmt(@errorName(err), .{})}),
     };
     switch (outcome) {
-        .failed => |f| {
-            log.info("files: commit failed token=0x{x:0>16} proposal=0x{x:0>16} why={s}", .{
-                shortId(&e.token), shortId(proposal_id), f.say(),
-            });
-            return failedJson(arena, f);
-        },
+        .failed => |f| return failedJson(arena, f),
         .ok => |c| switch (c) {
             .written => |v| {
-                log.info("files: commit written token=0x{x:0>16} proposal=0x{x:0>16}", .{
-                    shortId(&e.token), shortId(proposal_id),
-                });
                 // The proposal is spent. What the file is now is the new base.
                 var spent = e.proposals.orderedRemove(at.i);
                 spent.arena.deinit();
@@ -640,9 +598,6 @@ pub fn commit(
                 // disk as it is, under another id (the old one is spent).
                 held.proposal = p;
                 held.id = self.newId();
-                log.info("files: commit changed token=0x{x:0>16} proposal=0x{x:0>16} new=0x{x:0>16} conflicts={d}", .{
-                    shortId(&e.token), shortId(proposal_id), shortId(&held.id), p.merged.conflicts,
-                });
                 const body = try proposalJson(arena, &held.id, p);
                 return std.fmt.allocPrint(arena, "{{\"status\":\"changed\",\"proposal\":{s}}}", .{body});
             },
