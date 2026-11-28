@@ -1921,9 +1921,17 @@ test "a file from a later format is refused as too new, and is never read as for
 
     // It has everything a format 1 file has. Read as one, it is a project
     // of one pane, and the next save writes that over whatever it was.
-    try testing.expectError(error.TooNew, parse(alloc,
-        \\{"format":4,"name":"later","saved_at":1,"root":{"kind":"leaf","cwd":"/a"}}
-    ));
+    //
+    // **One past this build, whatever this build is.** This was written
+    // with 4 and went stale when 4 became the format this build writes
+    // (task 3491); a hardcoded number here fails with `Corrupt` instead of
+    // `TooNew` the day the format moves, which reads like a parser defect.
+    const later = try std.fmt.allocPrint(
+        alloc,
+        "{{\"format\":{d},\"name\":\"later\",\"saved_at\":1,\"root\":{{\"kind\":\"leaf\",\"cwd\":\"/a\"}}}}",
+        .{format_version + 1},
+    );
+    try testing.expectError(error.TooNew, parse(alloc, later));
     try testing.expectError(error.TooNew, parse(alloc, "{\"format\":9000,\"name\":\"n\",\"saved_at\":1,\"windows\":[]}"));
 
     // A `format` that is not a version at all is a damaged file.

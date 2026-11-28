@@ -18427,7 +18427,7 @@ test "#1285: while the records are closed, no tool says a group is gone when it 
         .{ .group_members = .{ .group = "build" } },
         .{ .task_list = .{ .group = "build" } },
         .{ .task_history = .{ .group = "build" } },
-        .{ .task_create = .{ .group = "build", .title = "t", .kind = "bug" } },
+        .{ .task_create = .{ .group = "build", .title = "t", .kind = "bug", .body = panel_filler, .acceptance = "the tests pass" } },
     };
 
     var covered: usize = 0;
@@ -20001,6 +20001,7 @@ test "cancelling reaches a task whose terminal has no agent left" {
     fake.agent_present = false;
 
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{
+        .reason = "called off in the test",
         .task = id,
     } });
 
@@ -20023,6 +20024,8 @@ test "making and handing out work is the supervisor's" {
 
     const made = try dispatch(alloc, &b, fake.host(), term(boss), .{
         .task_create = .{
+            .body = panel_filler,
+            .acceptance = "the tests pass",
             .group = "build",
             .title = "get the core building",
             // Not `bug` or `feature`: those plan a worktree since c4aa61e82, and
@@ -20037,10 +20040,10 @@ test "making and handing out work is the supervisor's" {
     // close or cancel one. Four separate calls because a single switch arm
     // covering all four is exactly what a later edit splits.
     for ([_]Request{
-        .{ .task_create = .{ .group = "build", .title = "mine" } },
+        .{ .task_create = .{ .group = "build", .title = "mine", .body = panel_filler, .acceptance = "the tests pass" } },
         .{ .task_assign = .{ .task = 1, .id = other } },
-        .{ .task_close = .{ .task = 1 } },
-        .{ .task_cancel = .{ .task = 1 } },
+        .{ .task_close = .{ .task = 1, .conclusion = "checked in the test" } },
+        .{ .task_cancel = .{ .task = 1, .reason = "called off in the test" } },
     }) |req| {
         const res = try dispatch(alloc, &b, fake.host(), term(worker), req);
         try testing.expectEqualStrings("NotPermitted", res.failed.code);
@@ -20309,7 +20312,7 @@ test "a closed task is gone from the worker and still on the panel" {
         try testing.expectEqual(@as(usize, 1), res.tasks.rows.len);
     }
 
-    _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = id } });
+    _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = id, .conclusion = "checked in the test" } });
 
     {
         const res = try dispatch(alloc, &b, fake.host(), term(worker), .{ .task_list = .{
@@ -20456,6 +20459,7 @@ test "cancelling says so to the worker before the task goes" {
 
     try testing.expect(fake.sent == null);
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{
+        .reason = "called off in the test",
         .task = id,
     } });
 
@@ -20496,6 +20500,7 @@ test "a cancellation the worker could not be told leaves the task standing" {
     try panel.assign(id, worker);
 
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{
+        .reason = "called off in the test",
         .task = id,
     } });
     try testing.expectEqualStrings("OwnerGone", res.failed.code);
@@ -20515,7 +20520,7 @@ test "closing sends nothing, because the worker already reported" {
 
     const id = try mkPanel(&panel, "build", "one", .bug);
     try panel.assign(id, worker);
-    _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = id } });
+    _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = id, .conclusion = "checked in the test" } });
     try testing.expect(fake.sent == null);
 }
 
@@ -20534,10 +20539,15 @@ test "a worker may move its own task and is refused another's" {
     const theirs = try mkPanel(&panel, "build", "theirs", .other);
     try panel.assign(theirs, other);
 
-    _ = try dispatch(alloc, &b, fake.host(), term(worker), .{ .task_progress = .{
-        .task = mine,
-        .progress = "blocked",
-    } });
+    _ = try dispatch(alloc, &b, fake.host(), term(worker), .{
+        .task_progress = .{
+            .task = mine,
+            .progress = "blocked",
+            // Required since task 3499: a blocked report without a reason is
+            // the one thing a supervisor reads `blocked` for, missing.
+            .reason = "stuck in the test",
+        },
+    });
     try testing.expectEqual(Tasks.Progress.blocked, panel.get(mine).?.progress);
 
     const res = try dispatch(alloc, &b, fake.host(), term(worker), .{ .task_progress = .{
@@ -20568,7 +20578,7 @@ test "progress on a cancelled task refuses, so a missed cancellation is heard" {
 
     const id = try mkPanel(&panel, "build", "one", .feature);
     try panel.assign(id, worker);
-    _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = id } });
+    _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = id, .reason = "called off in the test" } });
 
     const res = try dispatch(alloc, &b, fake.host(), term(worker), .{ .task_progress = .{
         .task = id,
@@ -20589,6 +20599,8 @@ test "work cannot be put on a group somebody else made" {
     fake.group_owner = other;
 
     const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{
+        .body = panel_filler,
+        .acceptance = "the tests pass",
         .group = "build",
         .title = "one",
         .kind = "bug",
@@ -20669,12 +20681,12 @@ test "2419: the other panel writes ask the same question" {
     try testing.expectEqualStrings("NotYours", edited.failed.code);
     try testing.expectEqualStrings("one", panel.get(id).?.title);
 
-    const closed = try dispatch(alloc, &b, fake.host(), term(other), .{ .task_close = .{ .task = id } });
+    const closed = try dispatch(alloc, &b, fake.host(), term(other), .{ .task_close = .{ .task = id, .conclusion = "checked in the test" } });
     try testing.expectEqualStrings("NotYours", closed.failed.code);
     try testing.expectEqual(Tasks.State.open, panel.get(id).?.state);
 
     fake.sent = null;
-    const cancelled = try dispatch(alloc, &b, fake.host(), term(other), .{ .task_cancel = .{ .task = id } });
+    const cancelled = try dispatch(alloc, &b, fake.host(), term(other), .{ .task_cancel = .{ .task = id, .reason = "called off in the test" } });
     try testing.expectEqualStrings("NotYours", cancelled.failed.code);
     try testing.expect(fake.sent == null);
     try testing.expectEqual(Tasks.State.open, panel.get(id).?.state);
@@ -20799,7 +20811,7 @@ test "no panel tool is a plugin's" {
     try testing.expectError(error.NotPermitted, authorize(
         &b,
         plug(&.{"task_create"}),
-        .{ .task_create = .{ .group = "build", .title = "one" } },
+        .{ .task_create = .{ .group = "build", .title = "one", .body = panel_filler, .acceptance = "the tests pass" } },
     ));
     try testing.expectError(error.NotATerminal, authorize(
         &b,
@@ -20835,7 +20847,7 @@ test "the whole life of a task, as it goes over the wire" {
         .{
             .who = boss,
             .line =
-            \\{"method":"task_create","params":{"group":"build","title":"get the core building","kind":"feature"}}
+            \\{"method":"task_create","params":{"group":"build","title":"get the core building","body":"A body written for a test, long enough to clear the sixty character floor with room to spare.","acceptance":"the tests pass","kind":"feature"}}
             ,
             .want = "\"task\":1",
         },
@@ -20847,6 +20859,17 @@ test "the whole life of a task, as it goes over the wire" {
             \\{"method":"task_assign","params":{"task":1,"id":"0x2222"}}
             ,
             .want = "\"ok\":true",
+        },
+
+        // ...sends the instruction, which is what a `working` is checked
+        // against (task 3499): a task that carries a body may not be
+        // reported `working` by a seat nothing was dispatched to.
+        .{
+            .who = boss,
+            .line =
+            \\{"method":"task_dispatch","params":{"task":1,"text":"make the core build, then report"}}
+            ,
+            .want = "Sent to",
         },
 
         // The worker finds it, and finds only it.
@@ -20880,7 +20903,7 @@ test "the whole life of a task, as it goes over the wire" {
         .{
             .who = boss,
             .line =
-            \\{"method":"task_close","params":{"task":1}}
+            \\{"method":"task_close","params":{"task":1,"conclusion":"checked in the test after the worker reported"}}
             ,
             .want = "\"ok\":true",
         },
@@ -25804,6 +25827,8 @@ const SquadRig = struct {
 
 fn createTrio(alloc: std.mem.Allocator, b: *Bus, fake: *FakeHost, members: []const []const u8) !wire.Response {
     return dispatch(alloc, b, fake.host(), term(boss), .{ .task_create = .{
+        .body = panel_filler,
+        .acceptance = "the tests pass",
         .group = "build",
         .title = "squad work",
         .kind = "feature",
@@ -25871,6 +25896,8 @@ test "rpc: task_create 的 plan 只含点名的位，可选位不点名就不在
     try testing.expectEqualStrings("DuplicateAlias", twice.failed.code);
     // The person at the keyboard asks the supervisor; they do not open it.
     const user = try dispatch(alloc, &b, fake.host(), term(Chat.user_id), .{ .task_create = .{
+        .body = panel_filler,
+        .acceptance = "the tests pass",
         .group = "build",
         .title = "x",
         .kind = "feature",
@@ -26149,7 +26176,7 @@ test "rpc: task_cancel 带成员 —— 一个成员预检不过则整体拒绝�
 
     // The second seat's terminal has a half-typed line.
     fake.type_blocked = &.{other};
-    const refused = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 1 } });
+    const refused = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 1, .reason = "called off in the test" } });
     try testing.expectEqualStrings("NotTold", refused.failed.code);
     try testing.expect(std.mem.indexOf(u8, refused.failed.message, "\"test\"") != null);
     try testing.expectEqual(@as(usize, 0), fake.sent_n);
@@ -26157,7 +26184,7 @@ test "rpc: task_cancel 带成员 —— 一个成员预检不过则整体拒绝�
 
     // Negative control: nobody blocked, and both are told.
     fake.type_blocked = &.{};
-    const done = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 1 } });
+    const done = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 1, .reason = "called off in the test" } });
     try testing.expect(done == .text);
     try testing.expectEqual(@as(usize, 2), fake.sent_n);
     try testing.expectEqual(Tasks.State.cancelled, panel.get(1).?.state);
@@ -26183,7 +26210,7 @@ test "rpc: task_cancel 先打字后取消的顺序仍成立" {
     // The terminal cannot be written to once the preflight has passed: the
     // task is cancelled anyway and the reply names who was not told.
     fake.send_error = error.ChildExited;
-    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 1 } });
+    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 1, .reason = "called off in the test" } });
     try testing.expect(res == .text);
     try testing.expect(std.mem.indexOf(u8, res.text, "could not be") != null);
     try testing.expectEqual(Tasks.State.cancelled, panel.get(1).?.state);
@@ -26193,7 +26220,7 @@ test "rpc: task_cancel 先打字后取消的顺序仍成立" {
     _ = try createTrio(alloc, &b, &fake, &.{"dev"});
     try panel.join(2, "dev", "", worker, "", 0, true);
     fake.sent = null;
-    _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 2 } });
+    _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 2, .reason = "called off in the test" } });
     try testing.expect(fake.sent != null);
     try testing.expect(std.mem.indexOf(u8, fake.sent.?.text, "cancelled") != null);
 }
@@ -26418,7 +26445,7 @@ test "squad: task_list 每行带 seats——谁坐着、谁空着、谁是 lead�
     var fake = panelFixture(&panel);
     rig.wire(&fake);
     _ = try createTrio(alloc, &b, &fake, &.{ "dev", "test", "review" });
-    _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "alone", .kind = "other" } });
+    _ = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "alone", .kind = "other", .body = panel_filler, .acceptance = "the tests pass" } });
     // dev: agent there (lead); test: its agent is gone; review: empty.
     try panel.join(1, "dev", "", worker, "claude abcd1234", 0, true);
     try panel.join(1, "test", "", other, "", 0, false);
@@ -26485,7 +26512,7 @@ test "squad: task_cancel 摘掉每个成员的身份并关掉 span" {
     try panel.join(1, "test", "", other, "", 0, false);
     try testing.expectEqual(@as(?i64, null), panel.get(1).?.spans[0].to_ms);
 
-    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 1 } });
+    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 1, .reason = "called off in the test" } });
     try testing.expect(res == .text);
     const t = panel.get(1).?;
     try testing.expectEqual(Tasks.State.cancelled, t.state);
@@ -26575,7 +26602,7 @@ test "rpc: task_close 默认关闭空闲且总管开出的成员终端；忙的�
     // test: busy; review: the person's. dev: idle and the supervisor's.
     b.entries.getPtr(0x3333).?.agent.state = .in_turn;
     b.entries.getPtr(0x4444).?.opened_by = null;
-    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1 } });
+    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1, .conclusion = "checked in the test" } });
     try testing.expect(res == .text);
     try testing.expectEqual(@as(usize, 1), fake.closed_n);
     try testing.expectEqual(@as(Bus.Id, 0x2222), fake.closed_ids[0]);
@@ -26603,7 +26630,7 @@ test "rpc: task_close 的 refused 和 shield 不关，点名" {
 
     try b.setWorkers(0x3333, .refused, .user);
     try b.setShielded(0x4444, true, .user);
-    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1 } });
+    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1, .conclusion = "checked in the test" } });
     try testing.expectEqual(@as(usize, 1), fake.closed_n);
     try testing.expectEqual(@as(Bus.Id, 0x2222), fake.closed_ids[0]);
     try testing.expect(std.mem.indexOf(u8, res.text, "(test): the person marked it Don't Start Workers") != null);
@@ -26627,7 +26654,7 @@ test "rpc: task_close 不关输入框里有草稿的终端，只摘身份并点�
 
     // test's terminal is idle and the supervisor's, with a line half typed.
     fake.drafts = &.{0x3333};
-    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1 } });
+    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1, .conclusion = "checked in the test" } });
     try testing.expectEqual(@as(usize, 2), fake.closed_n);
     for (fake.closed_ids[0..fake.closed_n]) |id| try testing.expect(id != 0x3333);
     try testing.expect(std.mem.indexOf(u8, res.text, "(test): a half-typed line") != null);
@@ -26650,12 +26677,12 @@ test "rpc: release=keep 一个都不关" {
     rig.wire(&fake);
     try closingRig(alloc, &b, &panel, &fake);
 
-    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1, .release = "keep" } });
+    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1, .release = "keep", .conclusion = "checked in the test" } });
     try testing.expectEqual(@as(usize, 0), fake.closed_n);
     try testing.expect(std.mem.indexOf(u8, res.text, "release is keep") != null);
     // They are out of the task all the same.
     for (panel.get(1).?.members) |m| try testing.expect(m.slot != .filled);
-    const bad = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1, .release = "all" } });
+    const bad = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1, .release = "all", .conclusion = "checked in the test" } });
     try testing.expectEqualStrings("BadParams", bad.failed.code);
 }
 
@@ -26675,7 +26702,7 @@ test "rpc: 关 pane 被拒的终端被点名且不影响其它" {
     try closingRig(alloc, &b, &panel, &fake);
 
     fake.close_refused = &.{0x3333};
-    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1 } });
+    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1, .conclusion = "checked in the test" } });
     try testing.expectEqual(@as(usize, 2), fake.closed_n);
     try testing.expect(std.mem.indexOf(u8, res.text, "(test): not closed, CloseRefusedUsersTerminal") != null);
 }
@@ -26771,7 +26798,7 @@ test "worktree: task_create worktree=auto 记 planned，不建树；research 与
     fake.tree_base = .{ .dir = "/src/proj", .git = true };
 
     // A bug, `worktree` left out: planned, named, and nothing was made.
-    const made = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "fix", .kind = "bug" } });
+    const made = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "fix", .kind = "bug", .body = panel_filler, .acceptance = "the tests pass" } });
     try testing.expect(made == .json);
     try testing.expect(std.mem.indexOf(u8, made.json, "\"worktree\":\"planned\"") != null);
     try testing.expect(std.mem.indexOf(u8, made.json, "\"branch\":\"wt/build/1\"") != null);
@@ -26780,22 +26807,22 @@ test "worktree: task_create worktree=auto 记 planned，不建树；research 与
     try testing.expect(fake.worktree_asked == null);
 
     // Asked for outright on a kind that would not have had one.
-    const asked = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "read", .kind = "research", .worktree = "auto" } });
+    const asked = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "read", .kind = "research", .worktree = "auto", .body = panel_filler, .acceptance = "the tests pass" } });
     try testing.expect(asked == .json);
     try testing.expectEqual(Tasks.WorktreeState.planned, panel.get(2).?.worktree);
 
     // Research is `none` and says nothing: the reply it always had.
-    const research = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "look", .kind = "research" } });
+    const research = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "look", .kind = "research", .body = panel_filler, .acceptance = "the tests pass" } });
     try testing.expect(research == .task);
     try testing.expectEqual(Tasks.WorktreeState.none, panel.get(3).?.worktree);
 
     // A feature told `none`.
-    const declined = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "doc", .kind = "feature", .worktree = "none" } });
+    const declined = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "doc", .kind = "feature", .worktree = "none", .body = panel_filler, .acceptance = "the tests pass" } });
     try testing.expect(declined == .task);
     try testing.expectEqual(Tasks.WorktreeState.none, panel.get(4).?.worktree);
 
     // A value that is neither: refused before anything is made.
-    const typo = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "x", .kind = "bug", .worktree = "atuo" } });
+    const typo = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "x", .kind = "bug", .worktree = "atuo", .body = panel_filler, .acceptance = "the tests pass" } });
     try testing.expectEqualStrings("BadParams", typo.failed.code);
     try testing.expectEqual(@as(usize, 4), panel.list.items.len);
 }
@@ -26812,7 +26839,7 @@ test "worktree: 非 git 目录 → 任务 worktree=none，回执明说没隔离�
 
     // Plainly not a repository: said at task_create.
     fake.tree_base = .{ .dir = "/plain", .git = false };
-    const made = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "fix", .kind = "bug" } });
+    const made = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "fix", .kind = "bug", .body = panel_filler, .acceptance = "the tests pass" } });
     try testing.expect(made == .json);
     try testing.expect(std.mem.indexOf(u8, made.json, "\"worktree\":\"none\"") != null);
     try testing.expect(std.mem.indexOf(u8, made.json, "not in a git repository") != null);
@@ -26821,7 +26848,7 @@ test "worktree: 非 git 目录 → 任务 worktree=none，回执明说没隔离�
 
     // Where nobody stands, nothing is known, and that is said too.
     fake.tree_base = null;
-    const unknown = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "fix2", .kind = "bug" } });
+    const unknown = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_create = .{ .group = "build", .title = "fix2", .kind = "bug", .body = panel_filler, .acceptance = "the tests pass" } });
     try testing.expect(std.mem.indexOf(u8, unknown.json, "not isolated") != null);
     try testing.expectEqual(Tasks.WorktreeState.none, panel.get(2).?.worktree);
 
@@ -26998,7 +27025,7 @@ test "worktree: task_close 的回执用 closeout 的文字，带上站在树里�
     b.entries.getPtr(0x3333).?.agent.state = .in_turn;
     fake.standing_ids = &.{ 0x3333, 0x9999 };
     fake.closeout_text = "Task 1 closed. TREE-SENTENCE";
-    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1 } });
+    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1, .conclusion = "checked in the test" } });
     try testing.expectEqualStrings("Task 1 closed. TREE-SENTENCE", res.text);
 
     const ask = fake.closeout_asked.?;
@@ -27024,7 +27051,7 @@ test "worktree: task_close 的回执用 closeout 的文字，带上站在树里�
     var bare = panelFixture(&bare_panel);
     rig.wire(&bare);
     try closingRig(alloc, &bare_b, &bare_panel, &bare);
-    const plain = try dispatch(alloc, &bare_b, bare.host(), term(boss), .{ .task_close = .{ .task = 1 } });
+    const plain = try dispatch(alloc, &bare_b, bare.host(), term(boss), .{ .task_close = .{ .task = 1, .conclusion = "checked in the test" } });
     try testing.expect(std.mem.startsWith(u8, plain.text, "Task 1 closed. Closed the idle terminals"));
     try testing.expect(std.mem.indexOf(u8, plain.text, "worktree") == null);
 }
@@ -27045,14 +27072,14 @@ test "worktree: task_close 的树在后台处理时，请求停着；回来时�
     try closingRig(alloc, &b, &panel, &fake);
 
     fake.closeout_error = error.WorktreePending;
-    const parked = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1 } });
+    const parked = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1, .conclusion = "checked in the test" } });
     try testing.expectEqualStrings("WorktreePending", parked.failed.code);
     try testing.expectEqual(@as(usize, 3), fake.closed_n);
 
     // The second time round: the host has the answer, so nothing else runs.
     fake.parked_text = "Task 1 closed. ANSWER";
     const closed_before = fake.closed_n;
-    const back = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1 } });
+    const back = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_close = .{ .task = 1, .conclusion = "checked in the test" } });
     try testing.expectEqualStrings("Task 1 closed. ANSWER", back.text);
     try testing.expectEqual(closed_before, fake.closed_n);
 }
@@ -27070,7 +27097,7 @@ test "worktree: task_cancel 的回执用 closeout，模式是 cancelled；单人
     // A task of one, with a tree.
     const id = try mkPanel(&panel, "build", "one", .feature);
     fake.closeout_text = "Task 1 cancelled. KEPT-OR-NOT";
-    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = id } });
+    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = id, .reason = "called off in the test" } });
     try testing.expectEqualStrings("Task 1 cancelled. KEPT-OR-NOT", res.text);
     try testing.expectEqual(worktree.CloseMode.cancelled, fake.closeout_asked.?.mode);
     try testing.expectEqualStrings(" Nobody was on it, so there was nobody to tell.", fake.closeout_asked.?.preface);
@@ -27079,7 +27106,7 @@ test "worktree: task_cancel 的回执用 closeout，模式是 cancelled；单人
     // No tree: the reply it had.
     var bare = panelFixture(&panel);
     const id2 = try mkPanel(&panel, "build", "two", .feature);
-    const plain = try dispatch(alloc, &b, bare.host(), term(boss), .{ .task_cancel = .{ .task = id2 } });
+    const plain = try dispatch(alloc, &b, bare.host(), term(boss), .{ .task_cancel = .{ .task = id2, .reason = "called off in the test" } });
     try testing.expectEqualStrings("Task 2 cancelled. Nobody was on it, so there was nobody to tell.", plain.text);
 }
 
@@ -27100,7 +27127,7 @@ test "worktree: task_cancel 小队任务也用 closeout；后台处理时停着�
 
     fake.closeout_text = "Task 1 cancelled. SQUAD-TREE";
     fake.standing_ids = &.{0x2222};
-    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 1 } });
+    const res = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 1, .reason = "called off in the test" } });
     try testing.expectEqualStrings("Task 1 cancelled. SQUAD-TREE", res.text);
     try testing.expectEqual(worktree.CloseMode.cancelled, fake.closeout_asked.?.mode);
     try testing.expectEqualStrings("dev (0x0000000000002222)", fake.closeout_asked.?.standing[0]);
@@ -27108,7 +27135,7 @@ test "worktree: task_cancel 小队任务也用 closeout；后台处理时停着�
 
     // Back from the thread: the answer, and nothing is told again.
     fake.parked_text = "Task 1 cancelled. ANSWER";
-    const back = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 1 } });
+    const back = try dispatch(alloc, &b, fake.host(), term(boss), .{ .task_cancel = .{ .task = 1, .reason = "called off in the test" } });
     try testing.expectEqualStrings("Task 1 cancelled. ANSWER", back.text);
 }
 
