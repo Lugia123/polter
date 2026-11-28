@@ -319,7 +319,10 @@ pub fn withReadOnly(p: Io.File.Permissions, read_only: bool) Io.File.Permissions
     const bits = @intFromEnum(p);
     const Int = @TypeOf(bits);
     const mask: Int = if (tag == .windows) windows_readonly_attribute else 0o222;
-    return @enumFromInt(if (read_only) bits & ~mask else bits | mask);
+    // A set bit means opposite things: POSIX's `0o222` says "writable" when
+    // set, Windows' `FILE_ATTRIBUTE_READONLY` says "read-only" when set.
+    const set = if (tag == .windows) read_only else !read_only;
+    return @enumFromInt(if (set) bits | mask else bits & ~mask);
 }
 
 // ------------------------------------------------------------ reading
