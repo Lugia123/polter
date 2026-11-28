@@ -1,0 +1,36 @@
+# 第三片冻结清单（任务 #3498 / #3502 返工：CSV 首绘、DOCX Blob/图片、read-only 映射）
+
+- 冻结日期：2026-11-27
+- 树：worktree `wt-3498`，HEAD `6164ea8261402ecfca82a39f8b08ea735940af01`
+- 第一、二批 `tools/build-preview-batch{1,2}/FROZEN.txt` **原样保留**；本文件是它们之后的增量，
+  下列文件的旧哈希由本文件取代。未 add/commit。
+- 重跑：
+  ```sh
+  node --test tools/csv-preview/scan.test.cjs tools/csv-preview/save.test.cjs tools/csv-preview/render-queue.test.cjs tools/doc-preview/local-blob.test.cjs
+  node --test --test-name-pattern=zz-nothing-matches tools/doc-preview/local-blob.test.cjs
+  python3 tools/the-preview-pages-are-read-only.py
+  python3 tools/every-shipped-plugin-string-has-chinese.py
+  python3 tools/the-files-a-plugin-names-can-be-started.py
+  swiftc -O -framework WebKit -framework AppKit tools/build-preview-fixes-3502/wk-preview-probe.swift -o /tmp/probe
+  ```
+
+## 改动的文件
+
+```
+3652de6d774503e834d68a0d2dfb3e294d1e2e6d91167a746da0c156fc245725  plugins/view-csv/page/index.html
+5d08ad1ba2f45c9c1cbea34e0db6dadad44e640b909d36053f2ee57f3d032deb  plugins/view-doc/page/index.html
+4f0220bb75d0302ba485cd4b293d843e0cd19fdbdc0c2c94fe697c06198d1776  tools/the-preview-pages-are-read-only.py
+5ccaf872471e51bf890facc9fe046fbd40184127abf43810cdb246cf8f417921  plugins/view-csv/page/save-model.js
+7772cdf270dd351f327cf9c90de740b0ff5d3f881d1beabac469b15b61677d78  tools/csv-preview/save.test.cjs
+```
+
+## 新增的文件
+
+```
+10eac4c5ba9f76316db435a5d13fae50b97d983b9e3435b247866ffe9bc44104  plugins/view-csv/page/render-queue.js
+4f8d8134344301765c7c245a04a5639712e4bfd986f4d9480aef80653aa26d41  tools/csv-preview/render-queue.test.cjs
+1f46e705bf84e809708fc2b343bc30bd95b3bda993bfec2476fa3b63918664ee  plugins/view-doc/page/local-blob.js
+bcf7f74dcd1979b240479f444fbee60a90c98545c08993a2421585f4dc4bcb8a  tools/doc-preview/local-blob.test.cjs
+3df0b9b2e1d30fc82330b168c9eed69d05a8bf046ca5227acb021a58979457e2  tools/build-preview-fixes-3502/FIXES.md
+eca50f16c8d91636f265f48a1262ef5b6c6c753915c874108826ac1941f585b8  tools/build-preview-fixes-3502/wk-preview-probe.swift
+```

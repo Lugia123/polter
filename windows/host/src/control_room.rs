@@ -855,6 +855,14 @@ struct TaskPage {
     /// a line's room round it: the filter cleared, the list back whole
     /// (round 6, F5: it was left wherever the shorter list had been).
     reveal: bool,
+    /// The open task's channel, every page read so far (record v2, #3500).
+    /// The merge -- duplicates at a page boundary, an older page in front,
+    /// a stale page for another task -- is `tasks::ChannelPages`, where it
+    /// is tested without a host.
+    channel: tasks::ChannelPages,
+    /// The cursor of the older page asked for, while one is in flight:
+    /// **one shot**, cleared when the answer is merged.
+    channel_before: Option<u64>,
 }
 
 /// The filter box's text control (#2083), as the name field's
@@ -1151,7 +1159,24 @@ fn tasks_sync(hwnd: HWND) {
         match t.as_mut() {
             Some(x) if x.group == group => (!x.asked, false),
             _ => {
-                *t = Some(TaskPage { group, selected: None, open_task: None, closed: false, data: None, scroll: 0.0, drawn: None, keys: false, asked: false, said: None, said_missing: Vec::new(), filter: None, hover: None, reveal: false });
+                *t = Some(TaskPage {
+                    group,
+                    selected: None,
+                    open_task: None,
+                    closed: false,
+                    data: None,
+                    scroll: 0.0,
+                    drawn: None,
+                    keys: false,
+                    asked: false,
+                    said: None,
+                    said_missing: Vec::new(),
+                    filter: None,
+                    hover: None,
+                    reveal: false,
+                    channel: tasks::ChannelPages::default(),
+                    channel_before: None,
+                });
                 (true, true)
             }
         }
@@ -1178,13 +1203,51 @@ fn tasks_sync(hwnd: HWND) {
     }
 }
 
+/// How many channel messages one answer asks for (#3500). The core's
+/// default is its own; this is what the page asks for.
+const CHANNEL_PAGE: u64 = 30;
+
+/// Keep the page of the open task's channel the answer carried. The merge
+/// itself is `tasks::ChannelPages` (tested without a host); this only
+/// says which task the answer was asked for, so that **a page that comes
+/// back after the person opened another task is dropped** rather than
+/// merged into the new one's history.
+fn merge_channel(x: &mut TaskPage, r: &mut tasks::Tasks, requested: Option<u64>, older: bool) {
+    let Some(open) = x.open_task else { return };
+    if requested != Some(open) {
+        return;
+    }
+    let Some(task) = r.open.iter_mut().chain(r.closed.iter_mut()).find(|t| t.id == open) else { return };
+    let Some(detail) = task.detail.as_mut() else { return };
+    // A core before record v2: no channel to keep (`channel_visible` is
+    // none and the section is not drawn).
+    if !detail.record_v2 {
+        return;
+    }
+    let page = tasks::ChannelPage {
+        visible: detail.channel_visible,
+        entries: std::mem::take(&mut detail.channel),
+        more: detail.channel_more,
+    };
+    x.channel.merge(requested, page, older);
+    detail.channel = x.channel.entries.clone();
+    detail.channel_more = x.channel.more;
+}
+
 /// Ask the core for the page as it is set now, when it is in front; keep
 /// what it says. The task asked open that the core no longer has is shut.
 fn tasks_fetch(hwnd: HWND) {
     if tasks_group(hwnd).is_none() {
         return;
     }
-    let Some(ask) = TASKS.with(|t| t.borrow().as_ref().map(|x| tasks::request(&x.group, x.open_task, x.closed, x.filter.as_deref(), x.selected))) else { return };
+    let Some((ask, requested)) = TASKS.with(|t| {
+        let mut t = t.borrow_mut();
+        let x = t.as_mut()?;
+        // A different task open: its channel starts at its newest page.
+        x.channel.reset(x.open_task);
+        let ask = tasks::request(&x.group, x.open_task, x.closed, x.filter.as_deref(), x.selected, x.channel_before, x.channel_before.map(|_| CHANNEL_PAGE));
+        Some((ask, x.open_task))
+    }) else { return };
     let frame = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let answer = source::page(&ask).and_then(|text| tasks::decode(&text).map_err(|e| format!("{e:?}")));
     TASKS.with(|t| {
@@ -1192,7 +1255,9 @@ fn tasks_fetch(hwnd: HWND) {
         let Some(x) = t.as_mut() else { return };
         x.asked = true;
         match answer {
-            Ok(r) if r.group == x.group => {
+            Ok(mut r) if r.group == x.group => {
+                let older = x.channel_before.take().is_some();
+                merge_channel(x, &mut r, requested, older);
                 let was = x.selected;
                 // A task the core no longer has is neither selected nor open;
                 // while filtering, the first it found is selected (#2083) --
@@ -1246,6 +1311,7 @@ fn tasks_fetch(hwnd: HWND) {
 fn tasks_press(hwnd: HWND, x: i32, y: i32) -> bool {
     let scale = geometry(hwnd).scale;
     let had_keys = TASKS.with(|t| t.borrow().as_ref().is_some_and(|p| p.keys));
+    let mut clear_filter = false;
     let what = TASKS.with(|t| {
         let mut t = t.borrow_mut();
         let p = t.as_mut()?;
@@ -1262,6 +1328,39 @@ fn tasks_press(hwnd: HWND, x: i32, y: i32) -> bool {
         if lay.on_clear(px, py) {
             return Some("clear".to_string());
         }
+        // The channel's "older" control: one more page, by the oldest
+        // message already read (#3500).
+        if lay.on_channel_older(px, py) {
+            if p.channel.more {
+                if let Some(seq) = p.channel.entries.first().map(|c| c.seq) {
+                    p.channel_before = Some(seq);
+                    return Some("channel: asked for the older page".to_string());
+                }
+            }
+            return Some(String::new());
+        }
+        // A related task's chip: open it. A filter that would hide it is
+        // cleared, and the closed ones are listed when that is where it
+        // is (`related[].state`), so the open task is on the page it
+        // asks for.
+        if let Some(id) = lay.related_at(px, py) {
+            if p.open_task == Some(id) {
+                return Some(String::new());
+            }
+            let state = p
+                .data
+                .as_ref()
+                .and_then(|r| r.open.iter().chain(r.closed.iter()).find(|t| Some(t.id) == p.open_task))
+                .and_then(|t| t.detail.as_ref())
+                .and_then(|d| d.related.iter().find(|x| x.id == id))
+                .map_or(String::new(), |x| x.state.clone());
+            clear_filter = p.filter.take().is_some();
+            // Anything not open is behind the closed ones' line.
+            p.closed = state != "open";
+            p.selected = Some(id);
+            p.open_task = Some(id);
+            return Some(format!("task #{id} opened from a related chip"));
+        }
         if lay.on_section(px, py) || lay.on_hint_closed(px, py) {
             p.closed = !p.closed;
             return Some(format!("closed tasks {}", if p.closed { "listed" } else { "folded" }));
@@ -1272,6 +1371,11 @@ fn tasks_press(hwnd: HWND, x: i32, y: i32) -> bool {
         }
         Some(String::new())
     });
+    // The filter box goes with the filter it carried -- after the borrow,
+    // since destroying it sends messages back here (`tasks_sync`).
+    if clear_filter {
+        drop_filter_field();
+    }
     // **The keys coming or going is drawn at once** (round 7, C2: a press
     // off the page left the chip lit until something else drew the page
     // again): the chip and its outline are what says where the keys are.
@@ -1460,8 +1564,6 @@ pub(crate) fn chat_group() -> Option<String> {
 // (`preview_page`) until another file replaces it or the page goes.
 
 struct Opened {
-    /// The file's own name, for the workbench's bar.
-    name: String,
     token: String,
     /// The core's `plugin` descriptor, handed to `preview_page::show`
     /// untouched: this host does not decide which view a file gets.
@@ -1489,7 +1591,13 @@ struct Workdirs {
     /// the layout in the page's own. One value answers a press, a hover and
     /// the wheel (task 3158).
     drawn: Option<(workdirs_scene::At, workdirs_scene::Layout)>,
-    /// The file in the workbench, and the ticket that shows it.
+    /// **The workbench's open files** (task 3492): paths, pinned, unsaved.
+    /// The rules are `workdirs::Tabs`'s; this host only acts on them.
+    tabs: workdirs::Tabs,
+    /// The first tab the strip draws (the strip is a window; the wheel
+    /// moves it).
+    tab_start: usize,
+    /// The selected tab's live page: the ticket that shows it.
     open: Option<Opened>,
     /// Why the last file pressed was not opened.
     open_said: Option<String>,
@@ -1550,6 +1658,8 @@ fn workdirs_sync(hwnd: HWND) {
                     scroll: 0.0,
                     hover: None,
                     drawn: None,
+                    tabs: workdirs::Tabs::default(),
+                    tab_start: 0,
                     open: None,
                     open_said: None,
                 });
@@ -1632,6 +1742,15 @@ fn workdirs_read_open() {
                 if !x.page.tree.is_open(&dir.id) {
                     continue;
                 }
+                // **The core says which rows may not be read** (`Workdirs.Why
+                // .too_wide`: `/`, the home directory and above). A ticket
+                // for one is refused; stored as a "failure", it is not a
+                // level, so `nodes` drew nothing and the open root looked
+                // empty for good. The scene draws the core's reason under the
+                // row (task 3492 diagnosis); nothing is asked here.
+                if !dir.readable {
+                    continue;
+                }
                 if !x.page.levels.has_asked(&dir.path) {
                     return Some((dir.id.clone(), dir.path.clone(), String::new()));
                 }
@@ -1654,9 +1773,19 @@ fn workdirs_read_open() {
             match answer {
                 Ok(text) => match workdirs::read_listing(&text) {
                     Ok(level) => x.page.levels.keep(&path, level),
-                    Err(f) => x.page.levels.keep_failure(&path, f),
+                    Err(f) => {
+                        // **Said, not only stored**: a failed read used to be
+                        // invisible (a root's failure has no row), and the
+                        // log is where the test seat can see which door
+                        // refused it (task 3492 diagnosis).
+                        plogf!("[workdirs] listing {:?}: {}", path, f.why().unwrap_or("no sentence from the core"));
+                        x.page.levels.keep_failure(&path, f);
+                    }
                 },
-                Err(why) => x.page.levels.keep_failure(&path, workdirs::Failure::Unavailable(why)),
+                Err(why) => {
+                    plogf!("[workdirs] ticket/read for {:?}: {}", path, why);
+                    x.page.levels.keep_failure(&path, workdirs::Failure::Unavailable(why));
+                }
             }
         });
     }
@@ -1709,7 +1838,17 @@ fn workdirs_act(hwnd: HWND, key: &str, what: RowWhat) {
     match what {
         RowWhat::Root => WORKDIRS.with(|w| {
             if let Some(x) = w.borrow_mut().as_mut() {
+                let path = x.page.dir(key).map(|d| d.path.clone());
                 x.page.tree.toggle(key);
+                // **A click that opens a root retries a read that failed**
+                // (task 3492): a failure is not an answer, and before this
+                // the stored failure made `read_open` skip the root for
+                // ever. A level that answered -- even empty -- stays.
+                if x.page.tree.is_open(key) {
+                    if let Some(path) = path {
+                        x.page.levels.retry(&path);
+                    }
+                }
             }
         }),
         RowWhat::Dir => WORKDIRS.with(|w| {
@@ -1725,33 +1864,79 @@ fn workdirs_act(hwnd: HWND, key: &str, what: RowWhat) {
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
 }
 
-/// A file was clicked: `files_open` on it, and the token and the core's
-/// plugin descriptor are put in the preview slot at the next paint (the
-/// paint that knows where the workbench is).
+/// A file was clicked in the tree: select the tab it already has, or open it
+/// as a new one. **A file already in front with a live page is left alone**,
+/// so a second click does not re-read it (the macOS host's early return).
 fn workdirs_open_file(hwnd: HWND, path: &str) {
+    let same = WORKDIRS.with(|w| {
+        w.borrow()
+            .as_ref()
+            .is_some_and(|x| x.tabs.is_selected(path) && x.open.is_some())
+    });
+    if same {
+        return;
+    }
     let found = WORKDIRS.with(|w| {
         let w = w.borrow();
         let x = w.as_ref()?;
         let dir = workdirs::dir_holding(x.page.answer.as_ref()?, path)?;
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
-        Some((dir.id.clone(), name))
+        let rel = workdirs::rel_of(&dir.path, path).unwrap_or_default();
+        Some((dir.id.clone(), rel))
     });
-    let Some((dir_id, name)) = found else {
-        // **The last file's view goes with the failure**: a workbench that
-        // said why this file could not be opened while still showing the
-        // one before it would be two answers to one press.
-        crate::preview_page::close(&crate::preview_page::SlotKey::workdir(hwnd));
-        WORKDIRS.with(|w| {
-            if let Some(x) = w.borrow_mut().as_mut() {
-                x.open = None;
-                x.open_said = Some(crate::i18n::tr("The file is not in the group's working directory, or it is gone."));
-            }
+    let Some((dir_id, rel)) = found else {
+        // **The last file's view goes with the failure -- after the draft
+        // question**, because the page being dropped is somebody's unsaved
+        // text. A workbench that said why this file could not be opened
+        // while still showing the one before it would be two answers to one
+        // press (task 3492).
+        workdirs_leave_current(hwnd, move || {
+            crate::preview_page::close(&crate::preview_page::SlotKey::workdir(hwnd));
+            WORKDIRS.with(|w| {
+                if let Some(x) = w.borrow_mut().as_mut() {
+                    x.open = None;
+                    x.open_said = Some(crate::i18n::tr("The file is not in the group's working directory, or it is gone."));
+                }
+            });
+            let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
         });
-        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
         return;
     };
+    let tab = workdirs::Tab::new(&dir_id, path, &rel);
+    workdirs_leave_current(hwnd, move || workdirs_show_tab(hwnd, tab));
+}
+
+/// Select a tab already in the strip: the same draft gate a new file has,
+/// then the file is re-read into the one live slot.
+fn workdirs_select_tab(hwnd: HWND, path: &str) {
+    let same = WORKDIRS.with(|w| {
+        w.borrow()
+            .as_ref()
+            .is_some_and(|x| x.tabs.is_selected(path) && x.open.is_some())
+    });
+    if same {
+        return;
+    }
+    let tab = WORKDIRS.with(|w| w.borrow().as_ref().and_then(|x| x.tabs.tab(path).cloned()));
+    let Some(tab) = tab else { return };
+    workdirs_leave_current(hwnd, move || workdirs_show_tab(hwnd, tab));
+}
+
+/// Put `tab` in the workbench and its file in the one live preview slot.
+///
+/// **The old page is closed before the new one is decided**: a ticket that
+/// could not be minted must not leave the last file's page on screen under a
+/// new name, and one live slot is what the ticket ledger was built for (the
+/// macOS host's `PreviewSlot`). The tab is kept even when the ticket is
+/// refused, selected, with the core's sentence in the body -- the same
+/// answer the macOS host gives.
+fn workdirs_show_tab(hwnd: HWND, tab: workdirs::Tab) {
     let frame = unsafe { GetAncestor(hwnd, GA_ROOT) };
-    let text = crate::preview_page::ask_raw(&workdirs::open_request(&dir_id, path, workdirs::FILE_SCOPE));
+    let path = tab.path.clone();
+    let text = crate::preview_page::ask_raw(&workdirs::open_request(
+        &tab.workdir_id,
+        &tab.path,
+        workdirs::FILE_SCOPE,
+    ));
     let parsed = text.and_then(|t| {
         serde_json::from_str::<serde_json::Value>(&t).map_err(|e| format!("the core's answer is not JSON: {e}"))
     });
@@ -1769,7 +1954,6 @@ fn workdirs_open_file(hwnd: HWND, path: &str) {
         Ok(v) => match v.get("token").and_then(|t| t.as_str()) {
             Some(token) => {
                 opened = Some(Opened {
-                    name,
                     token: token.to_string(),
                     plugin: v.get("plugin").cloned(),
                     rect: None,
@@ -1782,21 +1966,402 @@ fn workdirs_open_file(hwnd: HWND, path: &str) {
             said = Some(crate::i18n::tr(workdirs_scene::msg::NOT_OPENED));
         }
     }
-    // **The old view goes before the new one is decided**: a ticket that
-    // could not be minted must not leave the last file's page on screen
-    // under a new name.
     crate::preview_page::close(&crate::preview_page::SlotKey::workdir(hwnd));
     WORKDIRS.with(|w| {
         if let Some(x) = w.borrow_mut().as_mut() {
+            x.tabs.open(tab);
             x.open = opened;
             x.open_said = said;
+            // Keep the tab that was just opened in the strip's window. **The
+            // count is the model's now**, not the last paint's: a tab was
+            // just added, and a `Layout` built before that would move the
+            // window by the old count.
+            let index = x.tabs.files().iter().position(|t| t.path == path);
+            let count = x.tabs.files().len();
+            let capacity = x.drawn.as_ref().map(|(_, lay)| lay.tab_capacity).unwrap_or(0);
+            if let Some(i) = index {
+                x.tab_start = workdirs_scene::follow_tab_index(i, x.tab_start, count, capacity);
+            }
         }
     });
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
 }
 
-/// A press on the page: on the tree, the row acted on; anywhere else on the
-/// page, the keys. Whether it was on the page.
+/// **May the live page be replaced?** A clean page always may; one with
+/// unsaved changes asks Save / Discard / Cancel, **Cancel is the default**,
+/// and only an explicit Discard lets the page go (task 3492; the
+/// supervisor's ruling of 2026-11-27).
+/// **May the live page be replaced?** A clean page always may -- `leave`
+/// runs now and this returns true. One with unsaved text asks Save /
+/// Discard / Cancel, **Cancel is the default**; Discard runs `leave`, a
+/// successful, same-page Save runs it later, and anything else leaves
+/// `leave` uncalled (task 3492). False means "not now": the caller must not
+/// do anything else.
+fn workdirs_leave_current(hwnd: HWND, leave: impl FnOnce() + 'static) -> bool {
+    workdirs_sync_dirty(hwnd);
+    let path = WORKDIRS.with(|w| {
+        w.borrow()
+            .as_ref()
+            .and_then(|x| x.tabs.current().map(|t| t.path.clone()))
+    });
+    match path {
+        Some(path) => workdirs_ask_draft(hwnd, &path, leave),
+        None => {
+            leave();
+            true
+        }
+    }
+}
+
+/// **The one pre-check every entry that can destroy the working-directories
+/// page calls** (task 3492): a tab close, a tab-group close, the window's X,
+/// a "Close All Windows", the core's `close_window` action.
+///
+/// This is the synchronous face of the guard for callers whose close cannot
+/// wait (the OS close entries pass no continuation here): a clean page or an
+/// explicit Discard lets the close go on; a Save is **started** and the close
+/// stays for this attempt -- once it succeeds the tab is clean and the
+/// person's retry goes through. **Nothing changes on false** -- no tab, no
+/// ticket, no dirty flag, no undo entry.
+pub fn may_close_control_room() -> bool {
+    let Some(hwnd) = panel() else {
+        // No panel is "no control room" unless a state outlived it; a state
+        // we cannot ask about is a close we hold, not wave through.
+        return WORKDIRS.with(|w| w.borrow().is_none());
+    };
+    workdirs_leave_current(hwnd, || {})
+}
+
+/// **The page's own answer about unsaved changes, onto the selected tab.**
+/// The flag lives once, in the preview slot (`preview_page::dirty`), and the
+/// tab is the copy that survives the page being destroyed (task 3492). Called
+/// by the paint and by the leave guard, so a press between the page's word
+/// and the next paint does not find the tab still clean.
+fn workdirs_sync_dirty(hwnd: HWND) {
+    if let Some(dirty) = crate::preview_page::dirty(&crate::preview_page::SlotKey::workdir(hwnd)) {
+        WORKDIRS.with(|w| {
+            let mut w = w.borrow_mut();
+            if let Some(x) = w.as_mut() {
+                if let Some(selected) = x.tabs.selected().map(str::to_string) {
+                    x.tabs.set_dirty(&selected, dirty);
+                }
+            }
+        });
+    }
+}
+
+/// **3493's save, as the leave guard calls it** (task 3492; the frozen
+/// contract in `polter-artifacts/3493/seam/SAVE-PAGE-CONTRACT.md` §4).
+///
+/// One request, bound to the selected tab's path and the slot's ticket; the
+/// completion runs **at most once**. `true` only when the page saved, the
+/// host saw its own `written`, and the same tab/path/ticket is still in
+/// front -- in which case the tab's dirty is cleared here. A cancel, a
+/// failure, or a page that moved underneath is `false` and changes nothing.
+fn workdirs_save_current(hwnd: HWND, done: impl FnOnce(bool) + 'static) {
+    workdirs_sync_dirty(hwnd);
+    let key = crate::preview_page::SlotKey::workdir(hwnd);
+    let Some(token) = crate::preview_page::showing(&key) else {
+        wlogf!(frame_of(hwnd), "[workdirs] save: no live page to save");
+        return done(false);
+    };
+    let Some(path) = WORKDIRS.with(|w| {
+        w.borrow().as_ref().and_then(|x| x.tabs.current().map(|t| t.path.clone()))
+    }) else {
+        return done(false);
+    };
+    // **The completion owns its own copy of the two identifiers**: the call
+    // below borrows `token`/`key`, so moving either into the closure is
+    // E0505 (the candidate build's exact reading). The clones are the same
+    // values, not a second question.
+    let key_done = key.clone();
+    let token_done = token.clone();
+    crate::preview_page::save_page(&token, &key, move |saved| {
+        let same = crate::preview_page::showing(&key_done).as_deref() == Some(token_done.as_str())
+            && WORKDIRS.with(|w| {
+                w.borrow()
+                    .as_ref()
+                    .and_then(|x| x.tabs.current().map(|t| t.path.clone()))
+                    .as_deref()
+                    == Some(path.as_str())
+            });
+        if saved && same {
+            WORKDIRS.with(|w| {
+                if let Some(x) = w.borrow_mut().as_mut() {
+                    x.tabs.set_dirty(&path, false);
+                }
+            });
+        }
+        done(saved && same);
+    });
+}
+
+fn frame_of(hwnd: HWND) -> HWND {
+    unsafe { GetAncestor(hwnd, GA_ROOT) }
+}
+
+/// Ask about `path`'s unsaved text, and act on the answer: **Discard is the
+/// only one that lets it go now**. Save is the asynchronous contract
+/// (`save_page`); `leave` runs on a successful save of the **same**
+/// page/ticket, or once when the page itself reports there is no draft left
+/// (contract §2.6). Cancel and failure leave `leave` uncalled.
+fn workdirs_ask_draft(hwnd: HWND, path: &str, leave: impl FnOnce() + 'static) -> bool {
+    // **Ask the slot before the tab** (task 3492): the page's answer lands
+    // on the tab at the next paint, and a press in between must not find the
+    // tab still clean and lose the draft.
+    workdirs_sync_dirty(hwnd);
+    let dirty = WORKDIRS.with(|w| w.borrow().as_ref().is_some_and(|x| x.tabs.unsaved(path)));
+    if !dirty {
+        leave();
+        return true;
+    }
+    let frame = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    // **Through the catalogue, not the crate's plain constants** (task
+    // 3492): the workdirs page's own words are deliberately not in `po/`,
+    // and these four are the host's prompt. A literal is what `xgettext`
+    // extracts (`--keyword=tr`); a constant would not be.
+    let buttons = vec![tr("Save"), tr("Discard Changes"), tr("Cancel")];
+    // The last button is the one that does nothing and the one Return
+    // presses; in the message-box fallback OK is the first (Save), which
+    // keeps the text too.
+    let answer = crate::projects_ui::ask_with_default(
+        frame,
+        "[workdirs]",
+        &tr("This file has unsaved changes."),
+        &tr("If you close it or switch away, the changes will be lost."),
+        &buttons,
+        2,
+        true,
+    );
+    match answer {
+        Some(1) => {
+            WORKDIRS.with(|w| {
+                if let Some(x) = w.borrow_mut().as_mut() {
+                    x.tabs.answered(path, workdirs::Draft::Discard);
+                }
+            });
+            leave();
+            true
+        }
+        Some(0) => {
+            // **The save answers later.** The leave runs only from the
+            // completion, and the flag below makes a duplicated completion
+            // unable to run it twice. The page may report "no draft" before
+            // resolving false; that is the one case where a false answer
+            // retries the leave, once (contract §2.6).
+            let path = path.to_string();
+            let leave = std::cell::RefCell::new(Some(leave));
+            workdirs_save_current(hwnd, move |saved| {
+                let mut slot = leave.borrow_mut();
+                let Some(leave) = slot.take() else { return };
+                if saved {
+                    leave();
+                    return;
+                }
+                wlogf!(frame_of(hwnd), "[workdirs] save did not happen; the page is kept");
+                let clean = WORKDIRS.with(|w| {
+                    w.borrow().as_ref().is_some_and(|x| !x.tabs.unsaved(&path))
+                });
+                if clean {
+                    leave();
+                }
+            });
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Close one tab -- its ×, or the menu's first row. **An unsaved tab is
+/// asked about first**; the model refuses it otherwise.
+fn workdirs_close_tab(hwnd: HWND, path: &str) {
+    let path = path.to_string();
+    let before = WORKDIRS.with(|w| w.borrow().as_ref().and_then(|x| x.tabs.selected().map(str::to_string)));
+    // The ask borrows `path`; the leave closure gets its own copy (E0505).
+    let path_leave = path.clone();
+    workdirs_ask_draft(hwnd, &path, move || {
+        let force = WORKDIRS.with(|w| w.borrow().as_ref().is_some_and(|x| !x.tabs.unsaved(&path_leave)));
+        let closed = WORKDIRS.with(|w| w.borrow_mut().as_mut().is_some_and(|x| x.tabs.close(&path_leave, force)));
+        if closed {
+            workdirs_after_bulk(hwnd, before);
+        }
+    });
+}
+
+/// Close Others / Close to the Right / Close All. **The model keeps every
+/// unsaved tab and every pinned tab the row's rule protects**, so none of
+/// these can discard text silently.
+fn workdirs_close_others(hwnd: HWND, path: &str) {
+    let before = WORKDIRS.with(|w| w.borrow().as_ref().and_then(|x| x.tabs.selected().map(str::to_string)));
+    WORKDIRS.with(|w| {
+        if let Some(x) = w.borrow_mut().as_mut() {
+            x.tabs.close_others(path, false);
+        }
+    });
+    workdirs_after_bulk(hwnd, before);
+}
+
+fn workdirs_close_right(hwnd: HWND, path: &str) {
+    let before = WORKDIRS.with(|w| w.borrow().as_ref().and_then(|x| x.tabs.selected().map(str::to_string)));
+    WORKDIRS.with(|w| {
+        if let Some(x) = w.borrow_mut().as_mut() {
+            x.tabs.close_to_right(path, false);
+        }
+    });
+    workdirs_after_bulk(hwnd, before);
+}
+
+fn workdirs_close_all(hwnd: HWND) {
+    let before = WORKDIRS.with(|w| w.borrow().as_ref().and_then(|x| x.tabs.selected().map(str::to_string)));
+    WORKDIRS.with(|w| {
+        if let Some(x) = w.borrow_mut().as_mut() {
+            x.tabs.close_all(false);
+        }
+    });
+    workdirs_after_bulk(hwnd, before);
+}
+
+/// A bulk close moved the selection (or did not): if the tab the page
+/// belonged to is gone, close the slot and open what is in front now.
+fn workdirs_after_bulk(hwnd: HWND, before: Option<String>) {
+    let changed = WORKDIRS.with(|w| {
+        w.borrow()
+            .as_ref()
+            .is_some_and(|x| x.tabs.selected().map(str::to_string) != before)
+    });
+    if changed {
+        crate::preview_page::close(&crate::preview_page::SlotKey::workdir(hwnd));
+        let tab = WORKDIRS.with(|w| {
+            let mut w = w.borrow_mut();
+            let x = w.as_mut()?;
+            x.open = None;
+            x.open_said = None;
+            x.tabs.current().cloned()
+        });
+        if let Some(tab) = tab {
+            workdirs_show_tab(hwnd, tab);
+        }
+    }
+    workdirs_follow(hwnd);
+    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+}
+
+fn workdirs_toggle_pin(hwnd: HWND, path: &str) {
+    WORKDIRS.with(|w| {
+        if let Some(x) = w.borrow_mut().as_mut() {
+            let pinned = x.tabs.tab(path).is_some_and(|t| t.pinned);
+            x.tabs.set_pinned(path, !pinned);
+        }
+    });
+    workdirs_follow(hwnd);
+    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+}
+
+/// Move the strip's window so the selected tab is in it, on the last paint's
+/// geometry (the only place the capacity is known).
+fn workdirs_follow(hwnd: HWND) {
+    WORKDIRS.with(|w| {
+        let mut w = w.borrow_mut();
+        let Some(x) = w.as_mut() else { return };
+        let index = x.tabs.files().iter().position(|t| x.tabs.is_selected(&t.path));
+        let count = x.tabs.files().len();
+        let capacity = x.drawn.as_ref().map(|(_, lay)| lay.tab_capacity).unwrap_or(0);
+        if let Some(i) = index {
+            x.tab_start = workdirs_scene::follow_tab_index(i, x.tab_start, count, capacity);
+        }
+    });
+}
+
+fn workdirs_copy_path(hwnd: HWND, path: &str) {
+    let frame = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    match crate::tabs::copy_to_clipboard(path) {
+        Ok(()) => wlogf!(frame, "[control-room] workdirs: copied the path {}", path),
+        Err(why) => wlogf!(frame, "[control-room] workdirs: the path was not copied: {}", why),
+    }
+}
+
+fn workdirs_reveal(hwnd: HWND, path: &str) {
+    let frame = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let started = crate::shellopen::detached_program(
+        Some(frame),
+        "[workdirs]",
+        "explorer.exe".to_string(),
+        format!("/select,\"{path}\""),
+    );
+    if !started {
+        wlogf!(frame, "[control-room] workdirs: Explorer could not be started for {}", path);
+    }
+}
+
+/// The menu on a workbench tab, at a client point: whether the point was one
+/// (and so whether the list's menu should be shown instead).
+///
+/// **The rows are the macOS tab's** (task 3492): Close, Close Others, Close
+/// to the Right, Close All, Pin/Unpin, Copy Path, Show in Explorer. What a
+/// row may do is the model's answer (`Tabs`): pinned tabs survive the two
+/// bulk closes, unsaved ones survive all of them.
+fn workdirs_tab_menu(hwnd: HWND, x: i32, y: i32) -> bool {
+    let found = WORKDIRS.with(|w| {
+        let w = w.borrow();
+        let st = w.as_ref()?;
+        let (at_page, lay) = st.drawn.as_ref()?;
+        if !at_page.holds(lay, x, y) {
+            return None;
+        }
+        let (px, py) = at_page.local(x, y);
+        let (tab, _) = lay.tab_at(px, py)?;
+        let index = st.tabs.files().iter().position(|t| t.path == tab.key)?;
+        Some((tab.key.clone(), tab.pinned, index, st.tabs.files().len()))
+    });
+    let Some((path, pinned, index, count)) = found else { return false };
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return false };
+        let item = |id: usize, label: &str, enabled: bool| {
+            let flags = if enabled { MF_STRING } else { MF_STRING | MF_GRAYED };
+            let _ = AppendMenuW(menu, flags, id, PCWSTR(wide(label).as_ptr()));
+        };
+        // **Literal msgids at the point of use** (task 3492): `xgettext`
+        // runs with `--keyword=tr`, so `tr("Close Tab")` reaches the
+        // catalogue and `tr(SOME_CONST)` does not. These are the mac tab
+        // menu's own words, so one translation serves both hosts.
+        item(1, &tr("Close Tab"), true);
+        item(2, &tr("Close Others"), count > 1);
+        item(3, &tr("Close to the Right"), index + 1 < count);
+        item(4, &tr("Close All"), true);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let pin = if pinned { tr("Unpin") } else { tr("Pin") };
+        item(5, &pin, true);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        item(6, &tr("Copy Path"), true);
+        item(7, &tr("Show in Explorer"), true);
+        let mut at = POINT { x, y };
+        let _ = ClientToScreen(hwnd, &mut at);
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, None, hwnd, None);
+        let _ = DestroyMenu(menu);
+        match picked.0 as usize {
+            1 => workdirs_close_tab(hwnd, &path),
+            2 => workdirs_close_others(hwnd, &path),
+            3 => workdirs_close_right(hwnd, &path),
+            4 => workdirs_close_all(hwnd),
+            5 => workdirs_toggle_pin(hwnd, &path),
+            6 => workdirs_copy_path(hwnd, &path),
+            7 => workdirs_reveal(hwnd, &path),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// What a left press on the page found.
+enum WorkdirsPress {
+    /// A workbench tab: select it or close it (`true`).
+    Tab(String, bool),
+    /// A tree row.
+    Row(String, RowWhat),
+}
+
+/// A press on the page: on a workbench tab, on the tree, or anywhere else on
+/// the page (which is what gives it the keys). Whether it was on the page.
 fn workdirs_press(hwnd: HWND, x: i32, y: i32) -> bool {
     let acted = WORKDIRS.with(|w| {
         let mut w = w.borrow_mut();
@@ -1814,14 +2379,32 @@ fn workdirs_press(hwnd: HWND, x: i32, y: i32) -> bool {
             return None;
         }
         st.keys = true;
-        let row = at_page.hit(lay, x, y)?;
+        let (px, py) = at_page.local(x, y);
+        // **The strip first**: a tab is not a row, and its × is its own
+        // box (task 3492).
+        if let Some((tab, what)) = lay.tab_at(px, py) {
+            return Some(WorkdirsPress::Tab(tab.key.clone(), what == workdirs_scene::TabWhat::Close));
+        }
+        let row = lay.row_at(px, py)?;
         let (key, what) = (row.key.clone(), row.what);
         st.page.tree.select(Some(&key));
-        Some((key, what))
+        Some(WorkdirsPress::Row(key, what))
     });
-    let Some((key, what)) = acted else { return false };
-    workdirs_act(hwnd, &key, what);
-    true
+    let Some(acted) = acted else { return false };
+    match acted {
+        WorkdirsPress::Tab(path, close) => {
+            if close {
+                workdirs_close_tab(hwnd, &path);
+            } else {
+                workdirs_select_tab(hwnd, &path);
+            }
+            true
+        }
+        WorkdirsPress::Row(key, what) => {
+            workdirs_act(hwnd, &key, what);
+            true
+        }
+    }
 }
 
 /// ↑↓ move among the rows the page draws, keeping the next row in sight;
@@ -1918,6 +2501,21 @@ fn workdirs_wheel(hwnd: HWND, x: i32, y: i32, delta: i32) -> bool {
             st.scroll = to;
             return Some(moved);
         }
+        // Over the tab strip it moves the window of tabs, one tab a notch
+        // (task 3492): the strip has no scrollbar and a fixed tab width, so
+        // this is the only way to the fourth tab.
+        let inside_strip = px >= lay.strip.x
+            && px < lay.strip.x + lay.strip.w
+            && py >= lay.strip.y
+            && py < lay.strip.y + lay.strip.h;
+        if inside_strip {
+            let by: isize = if delta > 0 { -1 } else { 1 };
+            let max = lay.tab_max_start() as isize;
+            let to = (st.tab_start as isize + by).clamp(0, max) as usize;
+            let moved = to != st.tab_start;
+            st.tab_start = to;
+            return Some(moved);
+        }
         Some(false)
     });
     if moved == Some(true) {
@@ -1997,6 +2595,7 @@ unsafe fn paint_workdirs(hwnd: HWND, dc: HDC, at: Px, page: Rect, theme: &Theme)
         return;
     }
     let scale = at.scale;
+    workdirs_sync_dirty(hwnd);
     let built = WORKDIRS.with(|w| {
         let w = w.borrow();
         let x = w.as_ref()?;
@@ -2004,7 +2603,8 @@ unsafe fn paint_workdirs(hwnd: HWND, dc: HDC, at: Px, page: Rect, theme: &Theme)
             page: &x.page,
             hover: x.hover.as_deref(),
             scroll: x.scroll,
-            open_name: x.open.as_ref().map(|o| o.name.as_str()),
+            tabs: &x.tabs,
+            tab_start: x.tab_start,
             open_said: x.open_said.as_deref(),
             said: x.said.as_deref(),
         };
@@ -2081,6 +2681,18 @@ fn show_page(hwnd: HWND, page: Page) {
     if page_of(&group) == page {
         return;
     }
+    // **Leaving the working-directories page destroys its one live page**,
+    // so a draft is asked about first (task 3492). The state exists only
+    // while that page is in front; a Save runs this closure after a
+    // successful, same-page save.
+    if page_of(&group) == Page::Workdirs {
+        workdirs_leave_current(hwnd, move || show_page_now(hwnd, group, page));
+        return;
+    }
+    show_page_now(hwnd, group, page);
+}
+
+fn show_page_now(hwnd: HWND, group: String, page: Page) {
     PAGES.with(|p| p.borrow_mut().insert(group.clone(), page));
     // The panel has the keyboard from the press on the tab; the task page
     // has the keys once it is in front (task 2142).
@@ -2369,6 +2981,19 @@ fn select(hwnd: HWND, id: Option<String>) {
         sync_loan(hwnd);
         return;
     }
+    // **A change of group destroys the working-directories page's one live
+    // page**; a draft is asked about first (task 3492), and a Save runs the
+    // selection after a successful, same-page save. The state exists only
+    // while that page is in front of this group.
+    let on_workdirs = WORKDIRS.with(|w| w.borrow().is_some());
+    if on_workdirs {
+        workdirs_leave_current(hwnd, move || select_now(hwnd, id));
+        return;
+    }
+    select_now(hwnd, id);
+}
+
+fn select_now(hwnd: HWND, id: Option<String>) {
     let g = geometry(hwnd);
     // The row brought into sight first, so that both ends of the slide are
     // where they are seen after it (task 1657).
@@ -3267,15 +3892,19 @@ fn ask(frame: HWND, q: &polter_control_room::confirm::Question) -> bool {
     crate::projects_ui::ask_with_default(frame, "[control-room]", &q.main, &q.body, &q.buttons, q.default, q.warning) == Some(0)
 }
 
-/// "Close Supervisor…" (task 2889): the one terminal the group's supervisor
-/// is in -- not the tab around it, not a worker beside it, and not the
-/// control room's own tab when the terminal is shown there.
+/// "Close Supervisor…" (task 2889): the terminal the group's supervisor is
+/// in, and the panes it opened and still answers for (task 3491) -- not the
+/// tab around them, not a terminal somebody else opened, and not the
+/// control room's own tab when the supervisor is shown there.
 ///
 /// `target` is the id the menu caught. The group and that id are asked of
 /// the core again before the question and again after it, so a supervisor
 /// that ended or was replaced while the box was up is not closed in a later
-/// one's place. Nothing goes through `tabs::close_pane_asking`: its loan
-/// rule would close the control room's tab instead of the pane.
+/// one's place. The panes are read before the question is asked, and the
+/// question names how many there are, so a worker opened while the box is
+/// up is not closed without having been named in it. Nothing goes through
+/// `tabs::close_pane_asking`: its loan rule would close the control room's
+/// tab instead of the pane.
 fn close_supervisor(hwnd: HWND, group: &str, target: Option<&str>) {
     let frame = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let Some(target) = target else {
@@ -3293,7 +3922,16 @@ fn close_supervisor(hwnd: HWND, group: &str, target: Option<&str>) {
         wlogf!(frame, "[control-room] close supervisor of {:?}: it is not {} any more; nothing closed", group, target);
         return;
     }
-    let q = polter_control_room::confirm::close_supervisor(group, &|s| tr(s));
+    // What the core says closes with it, as the row the menu caught says
+    // it. One that is somehow the supervisor itself is not listed twice.
+    let also_closes: Vec<String> = match source::with(|data| match data {
+        Data::Ready(r) => r.list.row(group).map(|row| row.also_closes.clone()),
+        Data::NotYet | Data::Unreadable(_) => None,
+    }) {
+        Some(ids) => ids.into_iter().filter(|id| id != target).collect(),
+        None => Vec::new(),
+    };
+    let q = polter_control_room::confirm::close_supervisor(group, also_closes.len(), &|s| tr(s));
     if !ask(frame, &q) {
         wlogf!(frame, "[control-room] close supervisor of {:?}: not confirmed", group);
         return;
@@ -3307,7 +3945,31 @@ fn close_supervisor(hwnd: HWND, group: &str, target: Option<&str>) {
             crate::tabs::post_op(home, crate::tabs::Op::ClosePane(pane), "close supervisor");
             wlogf!(frame, "[control-room] close supervisor of {:?}: closing {} (pane {})", group, target, pane);
         }
-        None => wlogf!(frame, "[control-room] close supervisor of {:?}: {} is in no window here; nothing closed", group, target),
+        None => {
+            wlogf!(frame, "[control-room] close supervisor of {:?}: {} is in no window here; nothing closed", group, target);
+            return;
+        }
+    }
+    // **Asked again before closing any of them** (task 3491): what the
+    // question named is intersected with the core's fresh list, so a pane
+    // handed over, held, shielded or gone while the box was up is left
+    // where it is. A pane that went is nothing to do.
+    let current: Vec<String> = match source::with(|data| match data {
+        Data::Ready(r) => r.list.row(group).map(|row| row.also_closes.clone()),
+        Data::NotYet | Data::Unreadable(_) => None,
+    }) {
+        Some(ids) => ids,
+        None => Vec::new(),
+    };
+    let still = polter_control_room::list::still_closing(&also_closes, &current);
+    for id in &still {
+        match crate::tabs::place_of_terminal(id) {
+            Some((home, pane)) => {
+                crate::tabs::post_op(home, crate::tabs::Op::ClosePane(pane), "close supervisor: a pane it opened");
+                wlogf!(frame, "[control-room] close supervisor of {:?}: closing its pane {} (pane {})", group, id, pane);
+            }
+            None => wlogf!(frame, "[control-room] close supervisor of {:?}: its pane {} is gone; nothing to close", group, id),
+        }
     }
 }
 
@@ -4221,7 +4883,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // strip's: pressing and sliding off is a way out.
         WM_RBUTTONUP => {
             let (x, y) = point(lp);
-            row_menu(hwnd, x, y);
+            // **A workbench tab has its own menu** (task 3492); anywhere
+            // else on the page, the group row's.
+            if !workdirs_tab_menu(hwnd, x, y) {
+                row_menu(hwnd, x, y);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {

@@ -253,11 +253,22 @@ enum ControlRoomGroupWords {
     // MARK: Closing the supervisor
 
     /// What the question to close a group's supervisor says (task 2889):
-    /// the group's name, and that only the running supervisor ends.
-    static func closeSupervisorQuestion(name: String) -> (title: String, body: String) {
-        (String(format: String(localized: "Close the supervisor terminal of %@?", comment: "总控台：关闭总管确认框的标题，%@ 是群名"), name),
-         String(localized: "The supervisor that is running will end. The group's record, its tasks and its workers are kept.",
-                        comment: "总控台：关闭总管确认框的正文"))
+    /// the group's name, that the running supervisor ends, and -- since
+    /// task 3491 -- how many panes it opened close with it.
+    static func closeSupervisorQuestion(name: String, alsoCloses: Int) -> (title: String, body: String) {
+        let title = String(format: String(localized: "Close the supervisor terminal of %@?", comment: "总控台：关闭总管确认框的标题，%@ 是群名"), name)
+        let body: String
+        if alsoCloses == 0 {
+            body = String(localized: "The supervisor that is running will end. The group's record and its tasks are kept.",
+                          comment: "总控台：关闭总管确认框的正文（没有要一起关的格子）")
+        } else if alsoCloses == 1 {
+            body = String(localized: "The supervisor that is running will end, and the terminal it opened will close with it. The group's record and its tasks are kept.",
+                          comment: "总控台：关闭总管确认框的正文（还有一个它打开的格子一起关）")
+        } else {
+            body = String(format: String(localized: "The supervisor that is running will end, and the %lld terminals it opened will close with it. The group's record and its tasks are kept.",
+                                         comment: "总控台：关闭总管确认框的正文（有 %lld 个它打开的格子一起关）"), alsoCloses)
+        }
+        return (title, body)
     }
 
     /// Under the row when "Close Supervisor…" came to nothing because the

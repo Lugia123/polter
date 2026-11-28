@@ -10,7 +10,7 @@ import WebKit
 /// **The shell is `WebViewShell`'s** -- a non-persistent store, one origin per
 /// page, no network twice over, no navigation away, no new windows -- and the
 /// reasons are in that file's header. What is here is what a *preview* is: the
-/// eight calls `window.polter` carries, and where the bytes come from.
+/// nine calls `window.polter` carries, and where the bytes come from.
 ///
 /// # Where the bytes come from
 ///
@@ -27,12 +27,13 @@ import WebKit
 ///
 /// # What the page can reach
 ///
-/// `window.polter` with the eight calls `PreviewCall` names: `info`, `read`,
-/// `readRel`, `openPath`, `watch`, `look`, `propose`, `dirty`. **There is no
-/// `write`, no `create`, no `delete`, no `rename`, no `exec`, no `fetch`.**
-/// Writing happens only through the core's `files_commit`, and only once the
-/// person has chosen on the host's own change screen -- `propose` is not a
-/// write, it hands the text over.
+/// `window.polter` with the nine calls `PreviewCall` names: `info`, `read`,
+/// `readRel`, `openPath`, `watch`, `look`, `propose`, `dirty`, `confirmSave`.
+/// **There is no `write`, no `create`, no `delete`, no `rename`, no `exec`,
+/// no `fetch`.** Writing happens only through the core's `files_commit`, and
+/// only once the person has chosen in this host's own dialog: `propose` hands
+/// the text over, and `confirmSave` names a proposal the core already made --
+/// it cannot carry text, a path or a version of its own.
 ///
 /// # Why the settings page's scheme is not registered here
 ///
@@ -72,6 +73,85 @@ final class PreviewBridge: NSObject {
     /// switches the preview; this view does not move its own anchor.
     var onOpen: ((String) -> Void)?
 
+    /// One proposal this preview made, as the **core** described it. The
+    /// page may ask for one of these to be written; it may not name a
+    /// proposal this bridge did not issue, and it cannot supply the text,
+    /// the path or the version -- those are the core's (task 3493).
+    private struct SaveRecord {
+        let facts: PreviewSave.Facts
+        let added: Int
+        let removed: Int
+        let changed: Int
+        /// The file's own name, for the host's question. From `info`, which
+        /// is the only answer that carries it.
+        let name: String
+        /// The version the page proposed against. **Bound at the question**:
+        /// a ticket whose base has moved since the proposal (a write
+        /// elsewhere, a rebase) is not the ticket this proposal belongs to,
+        /// and the core's version check at propose is repeated here so the
+        /// host can say so before it calls commit.
+        let baseVersion: String
+    }
+
+    /// Bounded like the core's own four proposals. An id is spent by its
+    /// commit and dropped; one that is never committed is dropped here when
+    /// the map outgrows what a session can plausibly have open.
+    private var saveRecords: [String: SaveRecord] = [:]
+    private var lastInfoName = ""
+
+    /// How many times **this bridge** saw the core answer `written`. The
+    /// page's boolean is a completion signal, not the authorization: a page
+    /// that said true without a write would clear a tab and leave text
+    /// behind, so the host requires its own count to have moved too.
+    private var writes = 0
+
+    /// The live bridges, by ticket. **The leave-before-save seam**
+    /// (`ControlRoomWorkdirsPage.saveCurrent`, task 3492) holds a ticket and
+    /// not this object, and the text to save lives in the page, not here.
+    /// The registry is weak, so a closed preview is not kept alive by it.
+    @MainActor private final class WeakBridge {
+        weak var bridge: PreviewBridge?
+        init(_ bridge: PreviewBridge) { self.bridge = bridge }
+    }
+    private static var live: [String: WeakBridge] = [:]
+
+    /// The bridge showing `token`, if its view still exists.
+    static func liveBridge(forToken token: String) -> PreviewBridge? {
+        guard let box = live[token] else { return nil }
+        guard let bridge = box.bridge else {
+            live.removeValue(forKey: token)
+            return nil
+        }
+        return bridge
+    }
+
+    /// **Ask the page to run its own Save** and report whether the core
+    /// wrote the file. It is not a second write path: `__polterSave` uses
+    /// the same `propose`/`confirmSave` calls as the page's button, and the
+    /// native confirmation is in that path. The host only waits for the
+    /// boolean before it lets the page go (task 3492's seam).
+    func savePage(_ done: @escaping (Bool) -> Void) {
+        guard mayEdit() else {
+            done(false)
+            return
+        }
+        let before = writes
+        view().callAsyncJavaScript(
+            "return await window.__polterSave();",
+            arguments: [:],
+            in: nil,
+            in: .page
+        ) { [weak self] result in
+            // **Both the page's word and the host's own record.** `true`
+            // from the page is necessary and not sufficient: the core's
+            // `written` seen by `confirmSave` on this bridge is what makes
+            // it a write.
+            let said = (try? result.get()) as? Bool ?? false
+            let wrote = self.map { $0.writes > before } ?? false
+            done(said && wrote)
+        }
+    }
+
     /// The shell, made on the first ask and kept. ⚠️ `WKWebView`'s delegates
     /// are **weak**: a shell nobody holds is a shell whose delegates are
     /// deallocated before the page loads, which looks exactly like "no
@@ -92,6 +172,8 @@ final class PreviewBridge: NSObject {
         self.token = token
         self.pluginPage = pluginPage
         self.browser = browser
+        super.init()
+        Self.live[token] = WeakBridge(self)
     }
 
     /// The web view for this file, making the shell the first time.
@@ -111,7 +193,7 @@ extension PreviewBridge: WebViewShell.Page {
     static var bridgeScript: String { Self.previewBridgeScript }
 
     /// The plugin's own page, when there is one: the same web view, the same
-    /// eight calls, and the page is the one the plugin shipped. Its resources
+    /// nine calls, and the page is the one the plugin shipped. Its resources
     /// come over `PreviewPluginPage.scheme`, which is the second scheme this
     /// page declares; the ticket's bytes still come through `window.polter`
     /// and never over a URL.
@@ -148,7 +230,7 @@ extension PreviewBridge: WebViewShell.Page {
     /// a request for a ticket path. A plugin page's resources are its own
     /// directory's, and it must not be able to name the ticket's route at
     /// all -- that would be a second way for the page to read a file, past
-    /// the eight calls that are the whole surface.
+    /// the nine calls that are the whole surface.
     var policy: String {
         pluginPage == nil ? PreviewRoutes.policy(token: token) : PreviewPluginPage.policy
     }
@@ -161,11 +243,11 @@ extension PreviewBridge: WebViewShell.Page {
     /// non-configurable so a dependency that runs later cannot quietly replace
     /// it with something that logs what it is handed.
     ///
-    /// ⚠️ **The eight names are `PreviewCall`'s, and this is JavaScript.** The
+    /// ⚠️ **The nine names are `PreviewCall`'s, and this is JavaScript.** The
     /// host refuses anything else at the one name it posts to
     /// (`PreviewCall.parse` is the whole surface), so a call named here and not
     /// there comes back `no such call` rather than being lost; the route
-    /// tests hold both sides of the wire to the same eight.
+    /// tests hold both sides of the wire to the same nine.
     /// ⚠️ **`PreviewBridge.handlerName`, not `Self.handlerName`.** This is a
     /// *stored* property, and a covariant `Self` cannot be referenced from a
     /// stored property's initializer (`error: covariant 'Self' type cannot be
@@ -208,6 +290,10 @@ extension PreviewBridge: WebViewShell.Page {
             post("propose", { fullText: fullText, baseVersion: baseVersion }),
           // (bool) -> true. The host keeps this; nothing is written.
           dirty: (yes) => post("dirty", { dirty: !!yes }),
+          // (proposalId) -> {status}. **The host asks the person**, and only
+          // a proposal the core made for this ticket can be named. The page
+          // never writes; it cannot pass text, a path or a version here.
+          confirmSave: (proposalId) => post("confirmSave", { proposalId: proposalId }),
         }),
         writable: false,
         configurable: false,
@@ -217,7 +303,7 @@ extension PreviewBridge: WebViewShell.Page {
     """
 }
 
-// MARK: The eight calls
+// MARK: The nine calls
 
 extension PreviewBridge: WKScriptMessageHandlerWithReply {
     nonisolated func userContentController(
@@ -235,7 +321,7 @@ extension PreviewBridge: WKScriptMessageHandlerWithReply {
             let argument = body["argument"] as? [String: Any] ?? [:]
 
             // **`PreviewCall.parse` is the whole surface.** A method that is
-            // not one of the eight gets `no such call` back, so an author who
+            // not one of the nine gets `no such call` back, so an author who
             // guessed finds out instead of waiting on a promise that never
             // settles -- and there is no case for `write` or `delete` to fall
             // into, because there is none to give them.
@@ -257,13 +343,22 @@ extension PreviewBridge: WKScriptMessageHandlerWithReply {
         }
     }
 
-    /// One of the eight calls, answered.
+    /// One of the nine calls, answered.
     private func ask(_ call: PreviewCall, _ argument: [String: Any]) -> Result<Any, CoreFailure> {
         switch call {
         // What the file is, reread on every ask rather than kept, so a file
         // that changed under the preview is not described by what it was.
         case .info:
-            return resolve("")
+            let answer = resolve("")
+            // The file's own name, for the write question. It is the only
+            // answer that carries it, and a question that named no file
+            // would be a question about nothing.
+            if case .success(let value) = answer,
+               let object = value as? [String: Any],
+               let name = object["name"] as? String {
+                lastInfoName = name
+            }
+            return answer
 
         case .read, .readRel:
             // An empty `rel` is the ticket's own file: `read` and `readRel`
@@ -325,15 +420,41 @@ extension PreviewBridge: WKScriptMessageHandlerWithReply {
         // would be written; `files_commit` is a separate call, made only once
         // the person has chosen on the host's change screen.
         case .propose:
+            // **The first door: only an editor may even propose.** The core
+            // bound the ticket to the matched plugin that declared `edits`;
+            // this host loaded that plugin's page, and the key here must be
+            // the key on the ticket. A read-only preview holding a ticket is
+            // refused here, before the native confirmation is reached.
+            guard mayEdit() else {
+                return .failure(.refused("this preview is read-only"))
+            }
             guard let fullText = argument["fullText"] as? String else {
                 return .failure(.refused("propose needs the text"))
             }
             do {
-                return .success(try askCore("files_propose", [
+                let answer = try askCore("files_propose", [
                     "token": token,
                     "full_text": fullText,
                     "base_version": argument["baseVersion"] as? String ?? "",
-                ]))
+                ])
+                // **The host's record, not the page's word.** The dialog's
+                // counts and the two blockers are read out of the core's own
+                // proposal; a page that could describe its own change could
+                // describe a different one from what would be written.
+                if let id = answer["proposal_id"] as? String,
+                   let record = Self.saveRecord(
+                       answer,
+                       name: lastInfoName,
+                       baseVersion: argument["baseVersion"] as? String ?? "") {
+                    saveRecords[id] = record
+                    // The core keeps four proposals per ticket; a session
+                    // that proposes and never commits must not grow this
+                    // map without bound.
+                    while saveRecords.count > 8, let oldest = saveRecords.keys.first {
+                        saveRecords.removeValue(forKey: oldest)
+                    }
+                }
+                return .success(answer)
             } catch let failure as CoreFailure {
                 return .failure(failure)
             } catch {
@@ -346,6 +467,77 @@ extension PreviewBridge: WKScriptMessageHandlerWithReply {
             let dirty = argument["dirty"] as? Bool ?? false
             onDirty?(dirty)
             return .success(["dirty": dirty])
+
+        // **The host's own question, and only about a proposal it recorded.**
+        // A proposal id is not a capability a page can invent: an id this
+        // bridge did not issue is refused, and the text, the path and the
+        // version are the core's, not the page's. The two blockers are
+        // checked before the question so a dialog never offers a Write the
+        // core would refuse; a disk that moves between the question and the
+        // write comes back `changed`, and nothing is written.
+        case .confirmSave:
+            guard mayEdit() else {
+                return .failure(.refused("this preview is read-only"))
+            }
+            guard let id = argument["proposalId"] as? String,
+                  let record = saveRecords[id]
+            else {
+                return .failure(.refused("that proposal is not this preview's"))
+            }
+            switch PreviewSave.before(record.facts) {
+            case .refuse(let why):
+                return .success(["status": "blocked", "why": why.rawValue])
+            case .ask:
+                break
+            }
+            // **The version this proposal was made against, asked again.**
+            // The core's proposal is against the ticket's base; if that base
+            // has moved since, this is not the same ticket the page holds,
+            // and the person is not asked to write it.
+            do {
+                let now = try askCore("files_resolve", ["token": token, "rel": ""])
+                if let version = now["version"] as? String, version != record.baseVersion {
+                    return .success(["status": "blocked", "why": "version"])
+                }
+            } catch let failure as CoreFailure {
+                return .failure(failure)
+            } catch {
+                return .failure(.refused("the core could not answer"))
+            }
+            guard askPerson(record) == .write else {
+                return .success(["status": "cancelled"])
+            }
+            let answer: [String: Any]
+            do {
+                answer = try askCore("files_commit", [
+                    "proposal_id": id,
+                    "choices": [],
+                    "restore_gone": false,
+                ])
+            } catch let failure as CoreFailure {
+                return .failure(failure)
+            } catch {
+                return .failure(.refused("the core could not answer"))
+            }
+            switch PreviewSave.after(.write, status: answer["status"] as? String) {
+            case .written:
+                writes += 1
+                saveRecords.removeValue(forKey: id)
+                return .success(answer)
+            case .retry:
+                // Nothing was written. The core handed back a proposal
+                // against the disk as it now is, under a new id.
+                saveRecords.removeValue(forKey: id)
+                if let next = answer["proposal"] as? [String: Any],
+                   let nextId = next["proposal_id"] as? String,
+                   let nextRecord = Self.saveRecord(
+                       next, name: record.name, baseVersion: record.baseVersion) {
+                    saveRecords[nextId] = nextRecord
+                }
+                return .success(answer)
+            case .failed:
+                return .success(answer)
+            }
         }
     }
 }
@@ -495,7 +687,7 @@ extension PreviewBridge: WKURLSchemeHandler {
     ///
     /// **A `Result` and not a `throw`**, so the core's refusal and a bridge
     /// that could not ask at all arrive at the caller the same way -- which is
-    /// what the eight calls want, because both are answered to the page as
+    /// what the nine calls want, because both are answered to the page as
     /// `.failure` with the core's own sentence in it.
     private func resolve(_ rel: String) -> Result<Any, CoreFailure> {
         do {
@@ -542,6 +734,73 @@ extension PreviewBridge: WKURLSchemeHandler {
     /// The token is the whole of what makes this safe: it was minted for one
     /// workdir and one scope, and `Tickets.resolve` judges every path against
     /// *that ticket* on every call.
+    /// **Whether this page may ask to edit at all** (task 3493). The page
+    /// cannot answer: `files_resolve` says whether the ticket is bound to an
+    /// editor and which plugin key it was bound to, and this bridge compares
+    /// that key with the page it actually loaded. A read-only plugin's page
+    /// fails `can_edit`; a page loaded from somewhere else fails the key.
+    private func mayEdit() -> Bool {
+        guard let key = pluginPage?.key else { return false }
+        guard case .success(let value) = resolve(""),
+              let object = value as? [String: Any]
+        else { return false }
+        return PreviewSave.mayEdit(
+            canEdit: object["can_edit"] as? Bool ?? false,
+            ticketPlugin: object["edit_plugin"] as? String,
+            pagePlugin: key)
+    }
+
+    /// What the core's proposal says, in the two questions the host asks:
+    /// may the person be asked at all, and what does the change amount to.
+    ///
+    /// **Lines, not segments**, and only `mine_only`: `theirs_only` is the
+    /// disk's change already, `same` is no change, and a conflict is counted
+    /// apart because it is the one kind that stops the question.
+    private static func saveRecord(
+        _ proposal: [String: Any], name: String, baseVersion: String
+    ) -> SaveRecord? {
+        guard let facts = PreviewSave.Facts(proposal) else { return nil }
+        var added = 0, removed = 0, changed = 0
+        for segment in proposal["segments"] as? [[String: Any]] ?? [] {
+            guard segment["kind"] as? String == "mine_only" else { continue }
+            let base = (segment["base"] as? [Any])?.count ?? 0
+            let mine = (segment["mine"] as? [Any])?.count ?? 0
+            if base == 0 { added += mine }
+            else if mine == 0 { removed += base }
+            else { changed += max(base, mine) }
+        }
+        return SaveRecord(
+            facts: facts,
+            added: added,
+            removed: removed,
+            changed: changed,
+            name: name,
+            baseVersion: baseVersion)
+    }
+
+    /// The person's own question, drawn by the host and not by the page.
+    ///
+    /// **The counts are the core's**, and the sentence says Polter looks at
+    /// the file once more before writing, because it does: a disk that moves
+    /// now comes back `changed` and nothing is written.
+    private func askPerson(_ record: SaveRecord) -> PreviewSave.Person {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = String(
+            localized: "Write these changes?",
+            comment: "预览编辑：宿主写入前的确认标题")
+        alert.informativeText = String(
+            format: String(
+                localized: "%@ — %d added, %d removed, %d changed. Polter checks the file again before writing.",
+                comment: "预览编辑：写盘确认的正文，%@ 是文件名，后面是新增/删除/修改的行数"),
+            record.name, record.added, record.removed, record.changed)
+        alert.addButton(withTitle: String(
+            localized: "Write", comment: "预览编辑：写入按钮"))
+        alert.addButton(withTitle: String(
+            localized: "Cancel", comment: "预览编辑：取消写入按钮"))
+        return alert.runModal() == .alertFirstButtonReturn ? .write : .cancel
+    }
+
     private func askCore(_ method: String, _ params: [String: Any]) throws -> [String: Any] {
         guard let delegate = NSApp.delegate as? AppDelegate,
               let app = delegate.ghostty.app

@@ -51,7 +51,7 @@ msgstr "为本分屏记住当前选择"
 msgid "Reload configuration to show this prompt again"
 msgstr "本提示将在重载配置后再次出现"
 
-#: src/apprt/gtk/ui/1.2/close-confirmation-dialog.blp:7
+#: src/apprt/gtk/ui/1.2/close-confirmation-dialog.blp:7 windows/host/src/control_room.rs:2019
 #: src/apprt/gtk/ui/1.5/title-dialog.blp:8
 #: src/apprt/gtk/class/application.zig:2242 windows/host/src/logs_ui.rs:648
 #: windows/host/src/project_picker.rs:422 windows/host/src/project_ui.rs:439
@@ -214,7 +214,7 @@ msgstr "更改标签页标题…"
 msgid "New Tab"
 msgstr "新建标签页"
 
-#: src/apprt/gtk/ui/1.2/surface.blp:391 src/apprt/gtk/ui/1.5/window.blp:242
+#: src/apprt/gtk/ui/1.2/surface.blp:391 src/apprt/gtk/ui/1.5/window.blp:242 windows/host/src/control_room.rs:2223
 #: src/input/command.zig:714 windows/host/src/ctxmenu.rs:217
 #: windows/host/src/menu.rs:350 windows/host/src/strip.rs:2311
 msgid "Close Tab"
@@ -1432,7 +1432,7 @@ msgstr "自动滚动需要“辅助功能”权限，请慢慢向下手动滚动
 msgid "The page could not be followed any further, so the picture ends here."
 msgstr "页面没能再跟下去，图片到此为止。"
 
-#: src/input/screenshot.zig:126 windows/host/src/control_room.rs:2855
+#: src/input/screenshot.zig:126 windows/host/src/control_room.rs:2855 windows/host/src/control_room.rs:2019
 #: windows/host/src/plugins_ui.rs:521 windows/host/src/roles_ui.rs:2670
 #: windows/host/src/roles_ui.rs:2872 windows/host/src/roles_ui.rs:3317
 #: windows/host/src/roles_ui.rs:3334 windows/host/src/roles_ui.rs:3348
@@ -2713,6 +2713,36 @@ msgstr "经过"
 msgid "What the group said about #{1}"
 msgstr "群里提到 #{1} 的消息"
 
+msgid "Acceptance"
+msgstr "验收标准"
+
+msgid "Made by"
+msgstr "建立者"
+
+msgid "Related tasks"
+msgstr "关联任务"
+
+msgid "What was sent"
+msgstr "派单记录"
+
+msgid "This task's channel"
+msgstr "任务频道"
+
+msgid "This channel is not yours to read"
+msgstr "这个频道不是你可读的"
+
+msgid "Older messages are in the record"
+msgstr "更早的消息在记录里"
+
+msgid "Sent it to {1}"
+msgstr "已发送给 {1}"
+
+msgid "Could not send it to {1}"
+msgstr "发送给 {1} 失败"
+
+msgid "unknown"
+msgstr "未知"
+
 #: src/poltergeist/TaskPage.zig:178 src/poltergeist/ResourcePage.zig:263
 #: windows/control-room/src/lend.rs:442 windows/control-room/src/list.rs:161
 msgid "Supervisor"
@@ -3388,7 +3418,7 @@ msgstr "打开配置文件…"
 msgid "Edit in Config File…"
 msgstr "在配置文件中编辑…"
 
-#: windows/host/src/general_ui.rs:703 windows/host/src/general_ui.rs:990
+#: windows/host/src/general_ui.rs:703 windows/host/src/general_ui.rs:990 windows/host/src/control_room.rs:2232
 #: windows/host/src/general_ui.rs:1414 windows/host/src/general_ui.rs:1600
 #: windows/host/src/projects_ui.rs:1646 windows/control-room/src/rowmenu.rs:212
 msgid "Show in Explorer"
@@ -5042,7 +5072,7 @@ msgstr "恢复出厂设置…"
 msgid "Launch"
 msgstr "启动"
 
-#: windows/host/src/roles_ui.rs:2670 windows/host/src/roles_ui.rs:2872
+#: windows/host/src/roles_ui.rs:2670 windows/host/src/roles_ui.rs:2872 windows/host/src/control_room.rs:2019
 msgid "Discard Changes"
 msgstr "放弃修改"
 
@@ -6117,13 +6147,26 @@ msgstr "接管"
 msgid "Close the supervisor terminal of {}?"
 msgstr "关闭 {} 这个群的总管终端？"
 
-#: windows/control-room/src/confirm.rs:45
+#: windows/control-room/src/confirm.rs:44
 msgid ""
 "The supervisor that is running will end. The group's record, its tasks and "
 "its workers are kept."
 msgstr "正在运行的总管会结束。群的记录、任务和 worker 都保留。"
 
 #: windows/control-room/src/confirm.rs:46
+msgid ""
+"The supervisor that is running will end, and the terminal it opened will "
+"close with it. The group's record and its tasks are kept."
+msgstr "正在运行的总管会结束，它打开的 1 个终端也会一起关闭。群的记录和任务都保留。"
+
+#: windows/control-room/src/confirm.rs:49
+#, rust-format
+msgid ""
+"The supervisor that is running will end, and the {} terminals it opened "
+"will close with it. The group's record and its tasks are kept."
+msgstr "正在运行的总管会结束，它打开的 {} 个终端也会一起关闭。群的记录和任务都保留。"
+
+#: windows/control-room/src/confirm.rs:52
 msgid "Close Supervisor"
 msgstr "关闭总管"
 
@@ -6200,11 +6243,11 @@ msgstr "石墨"
 msgid "Add a terminal to this pane"
 msgstr "在这一格里再开一个终端"
 
-#: windows/control-room/src/panestack.rs:29
+#: windows/control-room/src/panestack.rs:29 windows/host/src/control_room.rs:2224
 msgid "Close Others"
 msgstr "关闭其他"
 
-#: windows/control-room/src/panestack.rs:30
+#: windows/control-room/src/panestack.rs:30 windows/host/src/control_room.rs:2225
 msgid "Close to the Right"
 msgstr "关闭右侧"
 
@@ -6748,11 +6791,11 @@ msgstr "让总管整理 worker 布局"
 msgid "Copy Supervisor's Terminal ID"
 msgstr "复制总管终端 ID"
 
-#: windows/control-room/src/rowmenu.rs:214
+#: windows/control-room/src/rowmenu.rs:214 windows/host/src/control_room.rs:2228
 msgid "Pin"
 msgstr "置顶"
 
-#: windows/control-room/src/rowmenu.rs:215
+#: windows/control-room/src/rowmenu.rs:215 windows/host/src/control_room.rs:2228
 msgid "Unpin"
 msgstr "取消置顶"
 
@@ -7142,6 +7185,80 @@ msgstr "带队"
 msgid "Squad seat matrix ({} seats · adaptive)"
 msgstr "小队协同席位矩阵（{} 席位 · 动态适应）"
 
+# Task 3500: the record v2 detail's own words.
+msgid "Not saved"
+msgstr "未保存"
+
+msgid "Not filled in"
+msgstr "未填写"
+
+msgid "No dispatch yet"
+msgstr "还没有派过指令"
+
+msgid "Sent"
+msgstr "已发送"
+
+msgid "Sent to {}"
+msgstr "已发送给 {}"
+
+msgid "Sending to {} failed"
+msgstr "发送给 {} 失败"
+
+msgid "Unknown"
+msgstr "未知"
+
+msgid "Sent to an unknown recipient"
+msgstr "已发送给未知收件人"
+
+msgid "Sending to an unknown recipient failed"
+msgstr "发送给未知收件人失败"
+
+
+msgid "Not sent"
+msgstr "发送失败"
+
+msgid "the person is at the keyboard"
+msgstr "人在键盘前"
+
+msgid "a half-typed line is in the terminal"
+msgstr "终端里有一句没发出去的话"
+
+msgid "no agent is in the terminal"
+msgstr "终端里没有 agent"
+
+msgid "a permission box is on its screen"
+msgstr "屏幕上有一个权限确认框"
+
+msgid "it is not at its prompt"
+msgstr "它没有停在提示符"
+
+msgid "the agent is busy"
+msgstr "agent 正忙"
+
+msgid "Reason"
+msgstr "原因"
+
+msgid "Conclusion"
+msgstr "结论"
+
+msgid "You cannot see this task's channel"
+msgstr "你看不到这个任务的频道"
+
+msgid "No messages in this channel yet"
+msgstr "这个频道还没有消息"
+
+msgid "Creator"
+msgstr "创建者"
+
+msgid "Old task: no stored original or acceptance. The text below is what its records have; dispatch history and the close conclusion were not saved."
+msgstr "旧任务：没有保存任务原文和验收标准。下面显示的是它记录里已有的内容；派单历史和关单结论没有保存。"
+
+msgid "Older"
+msgstr "更早"
+
+msgid "Start of history"
+msgstr "已到最早"
+
 #: windows/control-room/src/tasks_scene.rs:372
 #, rust-format
 msgid "Tokens used ({})"
@@ -7278,6 +7395,22 @@ msgstr "没有内嵌群聊在跑"
 msgid "Tasks %d (%d open) · Group record %@"
 msgstr "任务 %1$d 张（开着 %2$d）· 群记录 %3$@"
 
+
+#: windows/host/src/control_room.rs:2226
+msgid "Close All"
+msgstr "关闭全部"
+
+#: windows/host/src/control_room.rs:2231
+msgid "Copy Path"
+msgstr "复制路径"
+
+#: windows/host/src/control_room.rs:2026
+msgid "This file has unsaved changes."
+msgstr "这个文件有未保存的修改。"
+
+#: windows/host/src/control_room.rs:2027
+msgid "If you close it or switch away, the changes will be lost."
+msgstr "关闭或切换后这些修改会丢失。"
 #~ msgid "Loading earlier messages…"
 #~ msgstr "正在加载更早的记录…"
 
@@ -7567,3 +7700,11 @@ msgstr "任务 %1$d 张（开着 %2$d）· 群记录 %3$@"
 
 #~ msgid "Result limit reached"
 #~ msgstr "结果数量已达上限"
+
+#: windows/host/src/preview_page.rs
+msgid "Write these changes?"
+msgstr "写入这些改动？"
+
+#: windows/host/src/preview_page.rs
+msgid "Polter checks the file again before writing."
+msgstr "Polter 在写入前会再核对一次文件。"

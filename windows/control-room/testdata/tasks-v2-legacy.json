@@ -1,0 +1,55 @@
+{
+ "page": "tasks",
+ "group": "polter",
+ "goal": "旧任务只做兼容显示。",
+ "goal_lines": ["旧任务只做兼容显示。"],
+ "head": {"id": "号", "state": "状态", "title": "标题", "owner": "负责人", "idle": "多久没动"},
+ "open": [],
+ "closed_title": "已关闭或已取消的 1 条",
+ "closed_key": {"key": "c", "text": "或点这一行显示"},
+ "closed_count": 1,
+ "closed": [
+  {
+   "id": 2968,
+   "glyph": "closed",
+   "state": "已关闭",
+   "title": "群聊历史与搜索底座",
+   "title_parts": null,
+   "owner": "核心开发",
+   "idle": "11 天",
+   "emph": false,
+   "detail": {
+    "body_title": "任务原文",
+    "body": "群聊历史与搜索底座",
+    "body_source": "legacy",
+    "acceptance_title": "验收标准",
+    "acceptance": "",
+    "creator": "",
+    "related": [],
+    "dispatch_title": "下发指令",
+    "dispatches": [],
+    "channel_title": "任务频道",
+    "channel": [
+     {"seq": 1201, "at": "10:02", "who": "总管", "text": "2968 的详细报告在任务频道里。"},
+     {"seq": 1202, "at": "10:03", "who": "核心开发", "text": "收到。"}
+    ],
+    "channel_visible": true,
+    "channel_more": false,
+    "log_title": "执行经过",
+    "log": [
+     {"entry": "event", "at": "09:50", "who": "总管", "text": "建了这条任务", "last": true}
+    ],
+    "said_title": "公共频道提及",
+    "said": []
+   }
+  }
+ ],
+ "hints": [
+  {"key": "↑↓", "text": "选任务"},
+  {"key": "Enter", "text": "打开详情"},
+  {"key": "f", "text": "按标题筛选"}
+ ],
+ "hint_closed": {"key": "c", "text": "显示已关闭的 1 条"},
+ "filter": null,
+ "no_match": null
+}

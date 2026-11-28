@@ -285,13 +285,15 @@ final class ProjectStore {
     /// last save on close) or replaces the project with something else --
     /// see `ProjectFileWriter.Keeping`. It has no default.
     @discardableResult
+    // swiftlint:disable:next function_parameter_count
     func save(
         name: String,
         group: String?,
         color: PaneColor,
         pages: ProjectPages,
         tabs screen: OpenTabs,
-        who: (Ghostty.SurfaceView) -> (agent: ProjectAgent, bySupervisor: Bool, seat: Bool),
+        who: (Ghostty.SurfaceView, String) -> (agent: ProjectAgent, bySupervisor: Bool, seat: Bool),
+        openedBySupervisor: () -> Set<String> = { [] },
         keeping: ProjectFileWriter.Keeping
     ) throws -> (entry: Entry, pages: ProjectPages) {
         let (open, frames, keepingFront) = (screen.open, screen.frames, screen.keepingFront)
@@ -354,7 +356,8 @@ final class ProjectStore {
             group: group,
             color: color,
             nextScrollback: allocator.next,
-            screen: .init(live: tabs, frames: frames, keepingFront: keepingFront))
+            screen: .init(live: tabs, frames: frames, keepingFront: keepingFront),
+            openedBySupervisor: openedBySupervisor())
         let entry = try write(file, keeping: keeping)
 
         // Kept: exactly the names the saved project refers to, in every
@@ -401,7 +404,7 @@ final class ProjectStore {
                 keepingFront: false),
             // No session to ask the group's supervisor of: the seat is
             // the pane whose terminal is a supervisor, as it always was.
-            who: { view in (.unknown, false, view.poltergeistRole == .supervisor) },
+            who: { view, _ in (.unknown, false, view.poltergeistRole == .supervisor) },
             keeping: keeping).entry
     }
 
@@ -494,7 +497,7 @@ final class ProjectStore {
         guard file.group != group else { return }
         let changed = ProjectFile(
             name: file.name, savedAt: file.savedAt, group: group, color: file.color, windows: file.windows,
-            nextScrollback: file.nextScrollback)
+            nextScrollback: file.nextScrollback, openedBySupervisor: file.openedBySupervisor)
         try ProjectFileWriter.write(changed, to: entry.url, keeping: .onLayoutChange)
         NotificationCenter.default.post(name: Self.didWrite, object: self, userInfo: ["name": file.name])
     }

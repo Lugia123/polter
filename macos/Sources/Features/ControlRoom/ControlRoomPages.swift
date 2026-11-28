@@ -194,10 +194,19 @@ extension ControlRoomModel {
         guard hasPages, let group = selection else { return }
         let was = pages[group] ?? .supervisor
         guard was != page else { return }
-        if was.showsTerminal { leavingSupervisorPage() }
-        if was == .chat { leavingChatPage() }
-        pages[group] = page
-        Ghostty.logger.notice("control room: \(group, privacy: .public): page \(String(describing: page), privacy: .public) in front")
+        let apply = {
+            if was.showsTerminal { self.leavingSupervisorPage() }
+            if was == .chat { self.leavingChatPage() }
+            self.pages[group] = page
+            Ghostty.logger.notice("control room: \(group, privacy: .public): page \(String(describing: page), privacy: .public) in front")
+        }
+        // **Leaving the working-directories page destroys its one live
+        // page**: its unsaved text is asked about first (task 3492).
+        if was == .workdirs {
+            if !leaveWorkdirs(then: apply) { return }
+        } else {
+            apply()
+        }
     }
 
     /// The selected group's level, for the dot before "Performance".
@@ -237,10 +246,19 @@ extension ControlRoomModel {
     func showOverall() {
         guard overallAsk != nil else { return }
         guard !showingOverall else { return }
-        if pageInFront?.showsTerminal ?? false { leavingSupervisorPage() }
-        if pageInFront == .chat { leavingChatPage() }
-        showingOverall = true
-        Ghostty.logger.notice("control room: the overall view is in front")
+        let apply = {
+            if self.pageInFront?.showsTerminal ?? false { self.leavingSupervisorPage() }
+            if self.pageInFront == .chat { self.leavingChatPage() }
+            self.showingOverall = true
+            Ghostty.logger.notice("control room: the overall view is in front")
+        }
+        // The overall view takes the right side from the group's page, and
+        // that destroys the workdirs page's live page (task 3492).
+        if pageInFront == .workdirs {
+            if !leaveWorkdirs(then: apply) { return }
+        } else {
+            apply()
+        }
     }
 
     /// Back to the selected group's own page, where it was left.

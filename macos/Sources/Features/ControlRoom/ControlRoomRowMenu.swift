@@ -19,8 +19,8 @@ import Foundation
 /// - "Let the control room take over…" only for a supervisor that is
 ///   running with no hooks (#1635), next to "Jump to Supervisor".
 /// - "Close Supervisor…" sits directly under "Jump to Supervisor" (task
-///   2889): the one terminal that is the group's supervisor, and nothing
-///   else.
+///   2889): the terminal that is the group's supervisor, and the panes it
+///   opened and still answers for (task 3491) -- not the tab around them.
 /// - An archived group's menu is three items: reveal, unarchive, delete.
 /// - A group of items with nothing left in it is left out with its line;
 ///   no line at either end.

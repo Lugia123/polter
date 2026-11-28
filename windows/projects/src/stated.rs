@@ -30,12 +30,18 @@ pub struct Stated {
     /// The terminals now in the panes its file marks as opened by its
     /// supervisor.
     pub workers: Vec<String>,
+    /// The terminals in every pane its file says the supervisor opened --
+    /// workers and plain terminals alike (task 3491, the file's
+    /// `opened_by_supervisor`). Empty when none, the project is not open,
+    /// or the file is from before it said; a host that does not say is
+    /// **not known**, never "none opened".
+    pub opened: Vec<String>,
 }
 
 impl Stated {
     /// A project none of whose pages is open: what its file says.
     pub fn of_closed(file: &Snapshot) -> Stated {
-        Stated { name: file.name.clone(), group: file.group.clone(), pages: file.tabs().count(), open: None, supervisor: None, workers: Vec::new() }
+        Stated { name: file.name.clone(), group: file.group.clone(), pages: file.tabs().count(), open: None, supervisor: None, workers: Vec::new(), opened: Vec::new() }
     }
 
     /// A project with pages open. `open` is each open page and the
@@ -51,6 +57,7 @@ impl Stated {
         let mut on_pages: Vec<Vec<String>> = Vec::new();
         let mut supervisor = None;
         let mut workers = Vec::new();
+        let mut opened = Vec::new();
         // In the project's order, not the order the tabs were opened in.
         for id in pages.page_ids() {
             let Some((_, terminals)) = open.iter().find(|(page, _)| *page == id) else { continue };
@@ -71,6 +78,11 @@ impl Stated {
                 if leaf.by_supervisor {
                     workers.push(terminal.clone());
                 }
+                // Task 3491: the file's list is by snapshot name, and this
+                // is the terminal behind that name now.
+                if pages.opened_by_supervisor.contains(&leaf.scrollback) {
+                    opened.push(terminal.clone());
+                }
             }
         }
         Stated {
@@ -83,6 +95,7 @@ impl Stated {
             // since it was written names none of its workers either
             // (task 1799).
             workers,
+            opened,
         }
     }
 }
@@ -97,6 +110,8 @@ pub enum Refusal {
     OnTwoProjects(String, String, String),
     /// This project's supervisor is on none of its pages.
     SupervisorOffPage(String),
+    /// A pane said to be one the supervisor opened is on none of its pages.
+    OpenedOffPage(String, String),
     /// This worker of this project is on none of its pages.
     WorkerOffPage(String, String),
     /// This project is open with no page.
@@ -119,6 +134,9 @@ pub fn refusal(list: &[Stated]) -> Option<Refusal> {
             if let Some(w) = p.workers.first() {
                 return Some(Refusal::WorkerOffPage(p.name.clone(), w.clone()));
             }
+            if let Some(w) = p.opened.first() {
+                return Some(Refusal::OpenedOffPage(p.name.clone(), w.clone()));
+            }
             continue;
         };
         if open.is_empty() {
@@ -137,6 +155,9 @@ pub fn refusal(list: &[Stated]) -> Option<Refusal> {
         }
         if let Some(w) = p.workers.iter().find(|w| !here(w)) {
             return Some(Refusal::WorkerOffPage(p.name.clone(), w.clone()));
+        }
+        if let Some(w) = p.opened.iter().find(|w| !here(w)) {
+            return Some(Refusal::OpenedOffPage(p.name.clone(), w.clone()));
         }
     }
     None
@@ -161,13 +182,14 @@ pub fn statement(list: &[Stated], unreadable: &[String]) -> String {
         .iter()
         .map(|p| {
             format!(
-                "{{\"name\":{},\"group\":{},\"pages\":{},\"open\":{},\"supervisor\":{},\"workers\":{}}}",
+                "{{\"name\":{},\"group\":{},\"pages\":{},\"open\":{},\"supervisor\":{},\"workers\":{},\"opened\":{}}}",
                 quoted(&p.name),
                 p.group.as_deref().map_or("null".to_string(), quoted),
                 p.pages,
                 p.open.as_ref().map_or("null".to_string(), |pages| format!("[{}]", pages.iter().map(|t| list_of(t)).collect::<Vec<_>>().join(","))),
                 p.supervisor.as_deref().map_or("null".to_string(), quoted),
                 list_of(&p.workers),
+                list_of(&p.opened),
             )
         })
         .collect();

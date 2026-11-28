@@ -138,6 +138,33 @@ final class ControlRoomModel: ObservableObject {
     /// becomes one the person is looking at.
     var onChoose: () -> Void = {}
 
+    /// **The working-directories page's leave guard, while that page is in
+    /// front** (task 3492). It takes the move the person asked for and a
+    /// `stay` continuation, and returns true when the move may happen now;
+    /// false when the page has taken it and will call `leave` on an explicit
+    /// Discard (or a finished save) or `stay` on Cancel / a save that is not
+    /// ready. Nil when no workdirs page is drawn, which is the only state in
+    /// which the one live page is not the page's to lose.
+    var workdirsBeforeLeave: ((_ leave: @escaping () -> Void, _ stay: @escaping () -> Void) -> Bool)?
+    /// Which registration of the guard is in force, so a page that goes
+    /// does not clear the one that replaced it just set.
+    var workdirsLeaveOwner: UUID?
+
+    /// **The one pre-check every entry that destroys the one live page
+    /// calls** (task 3492): a change of tab, group, page, the overall view,
+    /// closing this window, closing the tab group from a terminal, a
+    /// "Close All Windows", or a quit.
+    ///
+    /// Runs `leave` when the page may go now (no guard, or nothing unsaved)
+    /// and returns true; false when the page took the request, in which case
+    /// it will call `leave` or `stay` once the person has answered.
+    @discardableResult
+    func leaveWorkdirs(then leave: @escaping () -> Void, stay: @escaping () -> Void = {}) -> Bool {
+        if let before = workdirsBeforeLeave, !before(leave, stay) { return false }
+        leave()
+        return true
+    }
+
     /// Told which cards are wholly on screen, each time that changes.
     /// Written by `ControlRoomController`, which tells the core.
     var onCardsInSight: ([String]) -> Void = { _ in }
@@ -161,21 +188,32 @@ final class ControlRoomModel: ObservableObject {
 
     /// The person selected `id` (nil for nothing).
     func choose(_ id: String?) {
-        selectionIsThePersons = true
-        if selection != id { selection = id }
-        // **The person asking for a group takes the overall view out of
-        // front** (task 2149, slice 2), and this is the only place that is
-        // known: a press on a row in the list is asking for that group, and
-        // leaving the whole of Polter up over it would ignore the press.
-        //
-        // **Here and not in the listener**, which was the first try. The
-        // listener sees every snapshot, and a snapshot the list caused by
-        // itself -- the same group, still selected, arriving again every two
-        // seconds -- arrives with `selectionIsThePersons` already true, so
-        // the overall view closed itself a couple of seconds after it
-        // opened. Whether the *person* asked is a fact about this call.
-        closeOverallForAGroup()
-        onChoose()
+        let apply = {
+            self.selectionIsThePersons = true
+            if self.selection != id { self.selection = id }
+            // **The person asking for a group takes the overall view out of
+            // front** (task 2149, slice 2), and this is the only place that is
+            // known: a press on a row in the list is asking for that group, and
+            // leaving the whole of Polter up over it would ignore the press.
+            //
+            // **Here and not in the listener**, which was the first try. The
+            // listener sees every snapshot, and a snapshot the list caused by
+            // itself -- the same group, still selected, arriving again every two
+            // seconds -- arrives with `selectionIsThePersons` already true, so
+            // the overall view closed itself a couple of seconds after it
+            // opened. Whether the *person* asked is a fact about this call.
+            self.closeOverallForAGroup()
+            self.onChoose()
+        }
+        // **The working-directories page's one live page goes with a change
+        // of group**, so its unsaved text is asked about first (task 3492).
+        // Re-choosing the group already selected destroys nothing, so it
+        // does not ask.
+        if selection != id {
+            if !leaveWorkdirs(then: apply) { return }
+        } else {
+            apply()
+        }
     }
 
     /// The selected row, when looking at it is the person's doing; nil

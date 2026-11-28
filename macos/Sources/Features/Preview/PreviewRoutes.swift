@@ -321,6 +321,17 @@ enum PreviewRoutes {
             ("terminal_dim", theme.terminalDim),
             ("attention", theme.attention),
             ("problem", theme.problem),
+            // The Markdown preview's syntax colours (task 3497; design 3494,
+            // 3.4). One source: `src/input/control-room-look.json`, through
+            // the generated `ControlRoomLook`, never a palette written here
+            // or in a page.
+            ("syntax_keyword", theme.syntaxKeyword),
+            ("syntax_string", theme.syntaxString),
+            ("syntax_number", theme.syntaxNumber),
+            ("syntax_comment", theme.syntaxComment),
+            ("syntax_function", theme.syntaxFunction),
+            ("syntax_type", theme.syntaxType),
+            ("syntax_punctuation", theme.syntaxPunctuation),
         ] {
             colours[name] = hex(colour)
         }
@@ -337,6 +348,21 @@ enum PreviewRoutes {
                 "card": ControlRoomLook.Radius.row,
                 "window": ControlRoomLook.Radius.window,
             ],
+            // The Markdown page's reading numbers (task 3497; design 3494,
+            // 3.2). A line height is the CSS multiplier it says it is; a
+            // heading is in points, like `size.body`; `measure_ch` is a
+            // number of `ch`.
+            "markdown": [
+                "body_line_height": ControlRoomLook.Markdown.bodyLineHeight,
+                "code_line_height": ControlRoomLook.Markdown.codeLineHeight,
+                "measure_ch": ControlRoomLook.Markdown.measureCh,
+                "heading_1": ControlRoomLook.Markdown.heading1,
+                "heading_2": ControlRoomLook.Markdown.heading2,
+                "heading_3": ControlRoomLook.Markdown.heading3,
+                "heading_4": ControlRoomLook.Markdown.heading4,
+                "heading_5": ControlRoomLook.Markdown.heading5,
+                "heading_6": ControlRoomLook.Markdown.heading6,
+            ],
         ]
     }
 }
@@ -351,8 +377,14 @@ enum PreviewRoutes {
 /// hands the text to the host, which draws the change and sends `files_commit`
 /// only once the person has chosen.
 ///
+/// **`confirmSave` is not a write either.** It names a proposal the core
+/// already made through this ticket, and the host asks the person before it
+/// calls `files_commit`; a page cannot hand it text, a path, or a version
+/// (task 3493). It is the ninth call because the save screen is the host's,
+/// not the page's, and the bridge had no way to reach it.
+///
 /// **The twin of `windows/preview-route`'s `Call`**, and the tests on both
-/// sides name the same eight: a call one host answers and the other refuses is
+/// sides name the same nine: a call one host answers and the other refuses is
 /// a page that works on one machine and not the other, with nothing to report
 /// it.
 enum PreviewCall: String, CaseIterable {
@@ -374,6 +406,10 @@ enum PreviewCall: String, CaseIterable {
     case propose
     /// Whether there are unsaved changes.
     case dirty
+    /// Ask the host to ask the person about a proposal the core made for this
+    /// ticket, then write it. **Not a write the page can make itself**: the
+    /// argument is a proposal id this bridge recorded, never text (task 3493).
+    case confirmSave
 
     var name: String { rawValue }
 

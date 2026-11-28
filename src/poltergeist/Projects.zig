@@ -71,6 +71,15 @@ pub const Stated = struct {
     /// outlives a restart: terminal ids do not, the file's mark does, and
     /// the host says here which terminals the marked panes are this time.
     workers: []const Id,
+    /// When it is open: the terminals in the panes its file says the
+    /// supervisor opened -- workers and plain terminals alike (task 3491,
+    /// the file's `opened_by_supervisor`). Empty when it is not open, marks
+    /// none, or is from a host that does not say, which is **not known**
+    /// and never read as "none opened": a pane whose association nothing
+    /// says is kept as it is, not guessed to be the supervisor's. It is
+    /// what lets the control room close those panes with the supervisor
+    /// after a restart, without closing the person's own.
+    opened: []const Id,
 
     fn holds(self: Stated, terminal: Id) bool {
         const pages = self.open orelse return false;
@@ -217,10 +226,24 @@ pub fn parse(arena: Allocator, value: std.json.Value) ParseError![]const Stated 
             },
             else => return error.BadRequest,
         };
-        o.* = .{ .name = name, .group = group, .pages = pages, .open = open, .supervisor = supervisor, .workers = workers };
+        // Task 3491. **Absent is not empty**: a host from before this said
+        // nothing about which panes the supervisor opened, and a core that
+        // read that as "none" would close nothing it should and, worse,
+        // make the next save record none. Absent leaves every pane as it
+        // is.
+        const opened: []const Id = if (obj.get("opened")) |v| switch (v) {
+            .array => |listed| opened: {
+                const made = try arena.alloc(Id, listed.items.len);
+                for (listed.items, made) |id, *m| m.* = try idOf(id);
+                break :opened made;
+            },
+            else => return error.BadRequest,
+        } else &.{};
+        o.* = .{ .name = name, .group = group, .pages = pages, .open = open, .supervisor = supervisor, .workers = workers, .opened = opened };
         // Like the supervisor's pane: a pane of this project, or the
         // statement contradicts itself.
         for (workers) |w| if (!o.holds(w)) return error.BadRequest;
+        for (opened) |w| if (!o.holds(w)) return error.BadRequest;
         // The supervisor's pane is a pane of the project: one that is on
         // none of its pages is a statement that contradicts itself.
         if (supervisor) |s| if (!o.holds(s)) return error.BadRequest;
@@ -257,6 +280,7 @@ pub fn state(self: *Projects, list: []const Stated, unreadable: []const []const 
             } else null,
             .supervisor = p.supervisor,
             .workers = try aa.dupe(Id, p.workers),
+            .opened = try aa.dupe(Id, p.opened),
         };
         if (p.open) |pages| for (pages) |page| {
             for (page) |id| try self.settled.put(self.alloc, id, {});
@@ -1013,7 +1037,7 @@ test "Projects: a statement is read whole or not at all" {
     const list = try read(aa,
         \\[{"name":"web-app","group":"web-app","pages":2,
         \\  "open":[["0x00000000000000a1","0x00000000000000b1"],["0x00000000000000b2"]],
-        \\  "supervisor":"0x00000000000000a1","workers":[]},
+        \\  "supervisor":"0x00000000000000a1","workers":[],"opened":["0x00000000000000b1"]},
         \\ {"name":"notes","group":null,"pages":1,"open":null,"supervisor":null,"workers":[]}]
     );
     try testing.expectEqual(@as(usize, 2), list.len);
@@ -1023,6 +1047,10 @@ test "Projects: a statement is read whole or not at all" {
     try testing.expectEqual(@as(?Id, 0xa1), list[0].supervisor);
     try testing.expectEqual(@as(?[]const u8, null), list[1].group);
     try testing.expect(list[1].open == null);
+    // Task 3491: the panes the supervisor opened, and absent is not empty.
+    try testing.expectEqual(@as(usize, 1), list[0].opened.len);
+    try testing.expectEqual(@as(Id, 0xb1), list[0].opened[0]);
+    try testing.expectEqual(@as(usize, 0), list[1].opened.len);
     try testing.expectEqual(@as(usize, 0), (try read(aa, "[]")).len);
 
     // Every key is said, each time: one left out is not "none".
@@ -1058,6 +1086,12 @@ test "Projects: a statement is read whole or not at all" {
         \\[{"name":"a","group":null,"pages":1,"open":[["0x00000000000000a1"]],"supervisor":"0x00000000000000a2","workers":[]}]
         ,
         \\[{"name":"a","group":null,"pages":1,"open":null,"supervisor":"0x00000000000000a2","workers":[]}]
+        ,
+        // A pane said to be one the supervisor opened that is on none of
+        // its pages, and a list that is not one.
+        \\[{"name":"a","group":null,"pages":1,"open":[["0x00000000000000a1"]],"supervisor":null,"workers":[],"opened":["0x00000000000000a2"]}]
+        ,
+        \\[{"name":"a","group":null,"pages":1,"open":null,"supervisor":null,"workers":[],"opened":"0x00000000000000a1"}]
         ,
     };
     for (bad) |b| try testing.expectError(error.BadRequest, read(aa, b));
@@ -1892,7 +1926,7 @@ test "task 1807: a project whose file does not read is not gone: its group keeps
     try testing.expect(!try p.state(&.{}, &unreadable));
 
     // The file reads again: listed, and nothing to say.
-    try testing.expect(try p.state(&.{.{ .name = "notes", .group = "notes", .pages = 1, .open = null, .supervisor = null, .workers = &.{} }}, &.{}));
+    try testing.expect(try p.state(&.{.{ .name = "notes", .group = "notes", .pages = 1, .open = null, .supervisor = null, .workers = &.{}, .opened = &.{} }}, &.{}));
     out = try p.reconcile(aa, &groups, &.{});
     try testing.expectEqual(Why.none, out.standings[0].why);
     try testing.expectEqual(@as(usize, 0), out.commits.len);

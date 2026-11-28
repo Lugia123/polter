@@ -21,9 +21,9 @@
 //!
 //! # What the page can reach
 //!
-//! `window.polter`, with the eight calls `polter_preview_route::Call` names:
+//! `window.polter`, with the nine calls `polter_preview_route::Call` names:
 //! `info`, `read`, `readRel`, `openPath`, `watch`, `look`, `propose`,
-//! `dirty`. **There is no `write`, no `create`, no `delete`, no `rename`, no
+//! `dirty`, `confirmSave`. **There is no `write`, no `create`, no `delete`, no `rename`, no
 //! `exec` and no `fetch`.** Writing happens only through the core's
 //! `files_commit`, and only after the person has chosen on the host's own
 //! change screen -- `propose` is not a write, it hands the text over.
@@ -51,7 +51,10 @@
 
 use std::cell::RefCell;
 
-use polter_preview_route::{content_type, Call, Refused, SCHEME};
+use polter_preview_route::{
+    content_type, save_after, save_before, Call, Refused, SaveAfter, SaveBefore, SaveFacts,
+    SavePerson, SCHEME,
+};
 use polter_settings_shell::plugins::PageState;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
@@ -63,7 +66,11 @@ use webview2_com::{
 use windows::core::{Interface, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::Shell::SHCreateMemStream;
+use windows::Win32::UI::WindowsAndMessaging::{
+    MessageBoxW, IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_YESNO,
+};
 
+use crate::i18n::{n_, tr};
 use crate::webview_host::{probe, take_keyboard_back, take_pwstr, user_data_dir, wide, Loader};
 
 /// The custom scheme this host registers a second time for the preview, on
@@ -142,6 +149,22 @@ pub enum ShowError {
 struct PageAssets {
     dir: String,
     page: String,
+    /// **Whether this page may save** (task 3492; the frozen contract in
+    /// `polter-artifacts/3493/seam/SAVE-PAGE-CONTRACT.md` §1). 3493's patch
+    /// fills it from the core's `can_edit` and its `edit_plugin` matching
+    /// this page's plugin; until that field reaches this host it is `false`,
+    /// so `save_page` refuses rather than guess -- and a save that is refused
+    /// never lets the leave chain run.
+    can_edit: bool,
+}
+
+/// One in-flight page save (contract §4): bound to the slot's ticket and
+/// generation, **one per slot**, and its completion is taken exactly once.
+struct PendingSave {
+    token: String,
+    generation: u64,
+    writes_before: u64,
+    done: Option<Box<dyn FnOnce(bool)>>,
 }
 
 /// One resident preview: its controller, the ticket it shows and the
@@ -153,6 +176,20 @@ struct Preview {
     rect: RECT,
     generation: u64,
     state: PageState,
+    /// **The page's own answer about unsaved changes, and the one copy of
+    /// it** (task 3492; the supervisor's ruling of 2026-11-27): `dirty` is
+    /// stored here, reset when a page is adopted or closed, and read by the
+    /// control room's workbench -- 3493's editor calls `window.polter.dirty`
+    /// and does not keep a second flag. A page that is destroyed cannot say
+    /// anything, so the tab's copy outlives it (see `workdirs::Tab`).
+    dirty: bool,
+    /// **The host's own record of `written` for this page** (contract
+    /// §2.3/§4.3): moved by `note_written`, which 3493's `confirmSave`
+    /// handler calls on `{"status":"written"}`. A page's `true` is accepted
+    /// only when this moved during the call.
+    writes: u64,
+    /// The save in flight for this slot, if any (contract §4.2).
+    save: Option<PendingSave>,
     /// `Some` when the core chose a plugin page rather than the file itself.
     page: Option<PageAssets>,
     visible: bool,
@@ -291,6 +328,297 @@ pub fn showing(key: &SlotKey) -> Option<String> {
     })
 }
 
+/// **The page's own answer about unsaved changes** for `key` (task 3492), or
+/// `None` when no preview has been asked for there.
+///
+/// This is the **one copy** of the flag (the supervisor's ruling of
+/// 2026-11-27): 3493's editor says it through `window.polter.dirty`, and the
+/// working-directories workbench reads it here to put the dot on the tab and
+/// to know whether leaving the tab would lose text.
+pub fn dirty(key: &SlotKey) -> Option<bool> {
+    SLOTS.with(|m| {
+        m.try_borrow()
+            .ok()
+            .and_then(|m| slot_index(&m, key).map(|i| m.slots[i].1.dirty))
+    })
+}
+
+/// **3493's `confirmSave` handler calls this** on
+/// `{"status":"written"}` (contract §2.3/§4.3). It is the host's own record
+/// of a write for this page: the page's `true` is accepted only when this
+/// moved during the save.
+pub fn note_written(token: &str) {
+    SLOTS.with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut() {
+            if let Some((_, slot)) = m.slots.iter_mut().find(|(_, s)| s.token.as_deref() == Some(token)) {
+                slot.writes = slot.writes.saturating_add(1);
+            }
+        }
+    });
+}
+
+/// One proposal this host made, by ticket and id (task 3493). **The page
+/// may only ask about one of these**: the text, the path and the version are
+/// the core's, and a page that could name a proposal the host never recorded
+/// could ask for somebody else's file to be written.
+#[derive(Clone, Debug)]
+struct SaveRecord {
+    token: String,
+    id: String,
+    facts: SaveFacts,
+    added: usize,
+    removed: usize,
+    changed: usize,
+    /// The version the page proposed against; re-asked before the question.
+    base_version: String,
+}
+
+thread_local! {
+    /// Bounded like the core's own four proposals per ticket; one that is
+    /// never committed is dropped here when the list outgrows a session.
+    static SAVES: RefCell<Vec<SaveRecord>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Read what the core's proposal would change, in lines.
+fn save_counts(proposal: &serde_json::Value) -> (usize, usize, usize) {
+    let mut added = 0;
+    let mut removed = 0;
+    let mut changed = 0;
+    if let Some(segments) = proposal.get("segments").and_then(|v| v.as_array()) {
+        for segment in segments {
+            if segment.get("kind").and_then(|v| v.as_str()) != Some("mine_only") {
+                continue;
+            }
+            let base = segment
+                .get("base")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            let mine = segment
+                .get("mine")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            if base == 0 {
+                added += mine;
+            } else if mine == 0 {
+                removed += base;
+            } else {
+                changed += base.max(mine);
+            }
+        }
+    }
+    (added, removed, changed)
+}
+
+fn remember_save(token: &str, proposal: &serde_json::Value, base_version: &str) {
+    let Some(id) = proposal.get("proposal_id").and_then(|v| v.as_str()) else {
+        return;
+    };
+    let Some(conflicts) = proposal.get("conflicts").and_then(|v| v.as_u64()) else {
+        return;
+    };
+    let disk_changed = proposal
+        .get("disk_changed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let (added, removed, changed) = save_counts(proposal);
+    SAVES.with(|saves| {
+        let mut saves = saves.borrow_mut();
+        saves.retain(|r| r.id != id);
+        saves.push(SaveRecord {
+            token: token.to_owned(),
+            id: id.to_owned(),
+            facts: SaveFacts {
+                conflicts: conflicts as usize,
+                disk_changed,
+            },
+            added,
+            removed,
+            changed,
+            base_version: base_version.to_owned(),
+        });
+        while saves.len() > 8 {
+            saves.remove(0);
+        }
+    });
+}
+
+fn save_record(token: &str, id: &str) -> Option<SaveRecord> {
+    SAVES.with(|saves| {
+        saves
+            .borrow()
+            .iter()
+            .find(|r| r.token == token && r.id == id)
+            .cloned()
+    })
+}
+
+fn forget_save(token: &str, id: &str) {
+    SAVES.with(|saves| {
+        saves
+            .borrow_mut()
+            .retain(|r| !(r.token == token && r.id == id))
+    });
+}
+
+/// Whether the slot holding `token` is a page the core bound as an editor.
+fn can_edit_token(token: &str) -> bool {
+    SLOTS.with(|m| {
+        m.borrow()
+            .slots
+            .iter()
+            .find(|(_, s)| s.token.as_deref() == Some(token))
+            .is_some_and(|(_, s)| s.page.as_ref().is_some_and(|a| a.can_edit))
+    })
+}
+
+/// The window a ticket's slot belongs to, for the write question.
+fn parent_of_token(token: &str) -> Option<HWND> {
+    SLOTS.with(|m| {
+        m.borrow()
+            .slots
+            .iter()
+            .find(|(_, s)| s.token.as_deref() == Some(token))
+            .map(|(key, _)| key.parent())
+    })
+}
+
+/// The person's own question, drawn by the host and not by the page.
+/// **Yes/No, not OK/Cancel**: the title is a question, and the counts are
+/// the core's (the proposal's segment table), never the page's.
+fn ask_person(token: &str, name: &str, record: &SaveRecord) -> bool {
+    let Some(frame) = parent_of_token(token) else { return false };
+    let title = wide(&tr(n_("Write these changes?")));
+    let body = wide(&format!(
+        "{}\n\n+{} / -{} / ~{}\n\n{}",
+        name,
+        record.added,
+        record.removed,
+        record.changed,
+        tr(n_("Polter checks the file again before writing."))
+    ));
+    let answer = unsafe {
+        MessageBoxW(
+            Some(frame),
+            PCWSTR(body.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONWARNING | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDYES
+}
+
+/// Drop a slot's in-flight save and tell its caller it did not happen.
+/// Used when the page is replaced or closed: a late completion for that page
+/// must never clear a new tab's dirty or move the new page (contract §4.4).
+fn fail_pending(slot: &mut Preview) {
+    if let Some(mut pending) = slot.save.take() {
+        if let Some(done) = pending.done.take() {
+            done(false);
+        }
+    }
+}
+
+/// The script that runs the page's own save and reports the promise's
+/// result over the message channel. **`ExecuteScript`'s return value is not
+/// the promise's value** (contract §4.4): this binding has no
+/// `ExecuteScriptAsync`, and `ExecuteScript` is used only to start the page's
+/// call -- the result comes back as `__polterSaveDone`.
+const SAVE_SCRIPT: &str = r#"(function () {
+  window.__polterSaveDone = function (v) {
+    window.chrome.webview.postMessage({ method: "__polterSaveDone", value: v === true });
+  };
+  (window.__polterSave ? window.__polterSave() : Promise.resolve(false))
+    .then(window.__polterSaveDone, function () { window.__polterSaveDone(false); });
+})();"#;
+
+/// **Ask the page to save its own file** (contract §4). `done` runs exactly
+/// once, on the UI thread: `true` only when the page said so, the host's own
+/// `written` count moved during the call, and the slot still shows the same
+/// token and generation. A second ask while one is in flight is refused.
+pub fn save_page(token: &str, key: &SlotKey, done: impl FnOnce(bool) + 'static) {
+    let mut done: Option<Box<dyn FnOnce(bool)>> = Some(Box::new(done));
+    let started = SLOTS.with(|m| -> Option<ICoreWebView2> {
+        let mut m = m.borrow_mut();
+        let i = slot_index(&m, key)?;
+        let slot = &mut m.slots[i].1;
+        if slot.token.as_deref() != Some(token) {
+            return None;
+        }
+        if !slot.page.as_ref().is_some_and(|a| a.can_edit) {
+            return None;
+        }
+        if slot.save.is_some() {
+            return None;
+        }
+        let controller = slot.controller.clone()?;
+        let wv = unsafe { controller.CoreWebView2() }.ok()?;
+        slot.save = Some(PendingSave {
+            token: token.to_string(),
+            generation: slot.generation,
+            writes_before: slot.writes,
+            done: done.take(),
+        });
+        Some(wv)
+    });
+    let Some(wv) = started else {
+        if let Some(done) = done.take() {
+            done(false);
+        }
+        return;
+    };
+    let script = wide(SAVE_SCRIPT);
+    // **This binding's method is `ExecuteScript`, not `ExecuteScriptAsync`**
+    // (webview2-com 0.39 / windows 0.62: the candidate build's E0599 named
+    // it). It starts the page's call and its own return value is discarded;
+    // the promise's result is the message, never this return.
+    if unsafe { wv.ExecuteScript(PCWSTR(script.as_ptr()), None) }.is_err() {
+        // The page never got the call; complete it rather than leave a
+        // pending entry nothing can finish.
+        save_done(token, false);
+    }
+}
+
+/// The page's completion message, taken once. **Every condition is the
+/// host's own**: the slot's token and generation, its write count, and the
+/// page's boolean last (contract §4.5).
+fn save_done(token: &str, said: bool) {
+    let done = SLOTS.with(|m| {
+        let mut m = m.borrow_mut();
+        let i = m.slots.iter().position(|(_, s)| s.token.as_deref() == Some(token))?;
+        let slot = &mut m.slots[i].1;
+        let mut pending = slot.save.take()?;
+        let same = pending.token == token && pending.generation == slot.generation;
+        let written = slot.writes > pending.writes_before;
+        pending.done.take().map(|done| (done, same && written && said))
+    });
+    if let Some((done, ok)) = done {
+        done(ok);
+    }
+}
+
+/// Record the page's answer for the slot holding `token`, and ask for the
+/// parent to be drawn again when it changed. **The token finds the slot**
+/// (the page does not know its key): a message from a ticket no slot holds
+/// is ignored rather than guessed at.
+fn set_dirty(token: &str, dirty: bool) {
+    let parent = SLOTS.with(|m| {
+        let Ok(mut m) = m.try_borrow_mut() else { return None };
+        let i = m.slots.iter().position(|(_, s)| s.token.as_deref() == Some(token))?;
+        if m.slots[i].1.dirty == dirty {
+            return None;
+        }
+        m.slots[i].1.dirty = dirty;
+        Some(m.slots[i].0.parent())
+    });
+    if let Some(parent) = parent {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(parent), None, false);
+        }
+    }
+}
+
 /// Close one ticket through the core door. **Ledger and view may not
 /// disagree**: a slot that stops showing a ticket closes it exactly once.
 fn close_token(token: &str) {
@@ -333,6 +661,10 @@ pub fn close_unowned(token: &str) {
 
 /// Drop a slot's controller and ticket.
 fn close_preview(slot: &mut Preview) {
+    // **A save in flight for a page that is going is a late completion**:
+    // its caller is told it did not happen, and the page's own boolean can
+    // never clear a tab afterwards (contract §4.4).
+    fail_pending(slot);
     if let Some(ctl) = slot.controller.take() {
         unsafe {
             let _ = ctl.Close();
@@ -342,6 +674,7 @@ fn close_preview(slot: &mut Preview) {
         close_token(&token);
     }
     slot.state = PageState::Loading;
+    slot.dirty = false;
     slot.visible = false;
     slot.creating = false;
 }
@@ -398,9 +731,32 @@ pub fn show(
                     .get("page")
                     .and_then(|p| p.as_str())
                     .ok_or(ShowError::Unsupported)?;
+                // **The capability, from the core and this page's key.**
+                // `files_resolve` on the ticket's own file says whether an
+                // editing plugin was bound and which key it was; the key
+                // must be this page's, or a page loaded from somewhere else
+                // would inherit somebody else's capability (task 3493).
+                let declared_edits = plugin
+                    .get("edits")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let page_key = plugin.get("key").and_then(|k| k.as_str());
+                let can_edit = declared_edits
+                    && page_key.is_some_and(|key| {
+                        ask_core(
+                            "files_resolve",
+                            serde_json::json!({ "token": token, "rel": "" }),
+                        )
+                        .ok()
+                        .is_some_and(|now| {
+                            now.get("can_edit").and_then(|v| v.as_bool()).unwrap_or(false)
+                                && now.get("edit_plugin").and_then(|v| v.as_str()) == Some(key)
+                        })
+                    });
                 Some(PageAssets {
                     dir: dir.to_owned(),
                     page: page.to_owned(),
+                    can_edit,
                 })
             }
             Some(_) => None,
@@ -460,6 +816,9 @@ pub fn show(
                                 rect,
                                 generation: tick,
                                 state: st.clone(),
+                                dirty: false,
+                                writes: 0,
+                                save: None,
                                 page: None,
                                 visible: true,
                                 creating: false,
@@ -479,6 +838,11 @@ pub fn show(
                 }
                 slot.generation = tick;
                 slot.state = st.clone();
+                // A new token is a new document: a save still in flight for
+                // the last one is refused as late, and whatever it said
+                // about unsaved text says nothing about this one.
+                fail_pending(slot);
+                slot.dirty = false;
                 let old_ctl = slot.controller.take();
                 let old_token = slot.token.replace(token.to_owned());
                 Ok((old_ctl, old_token))
@@ -533,6 +897,9 @@ pub fn show(
                         rect,
                         generation: tick,
                         state: PageState::Loading,
+                        dirty: false,
+                        writes: 0,
+                        save: None,
                         page: None,
                         visible: true,
                         creating: false,
@@ -1137,7 +1504,7 @@ pub fn entry_url(token: &str) -> String {
 }
 
 /// What the page finds on `window`, as `plugin_page`'s bridge does it: the
-/// eight calls, each a promise, frozen and non-configurable so a dependency
+/// nine calls, each a promise, frozen and non-configurable so a dependency
 /// that runs later cannot replace it. Top frame only.
 ///
 /// **The list is `polter_preview_route::Call`'s and is written out here
@@ -1175,6 +1542,10 @@ const BRIDGE: &str = r#"(function () {
       look: () => post("look"),
       propose: (fullText, baseVersion) => post("propose", { fullText: fullText, baseVersion: baseVersion }),
       dirty: (yes) => post("dirty", { dirty: !!yes }),
+      // **The host asks the person**, and only a proposal the core made for
+      // this ticket can be named. The page never writes; it cannot pass
+      // text, a path or a version here (task 3493).
+      confirmSave: (proposalId) => post("confirmSave", { proposalId: proposalId }),
     }),
     writable: false,
     configurable: false,
@@ -1451,6 +1822,16 @@ fn on_message(wv: &ICoreWebView2, args: &ICoreWebView2WebMessageReceivedEventArg
         .cloned()
         .unwrap_or(serde_json::Value::Null);
 
+    // **The page's save completion, before the nine calls** (task 3492;
+    // contract §4.5). The value is the page's signal only -- `save_done`
+    // also requires the host's own write count, and takes the pending entry
+    // so a duplicate is ignored.
+    if method == "__polterSaveDone" {
+        let said = msg.get("value").and_then(|v| v.as_bool()).unwrap_or(false);
+        save_done(token, said);
+        return;
+    }
+
     // **`Call::parse` is the whole surface.** A method that is not one of
     // the eight is `no such call: <name>`, so an author who guessed finds out
     // instead of waiting on a promise that never settles -- and there is no
@@ -1468,7 +1849,7 @@ fn on_message(wv: &ICoreWebView2, args: &ICoreWebView2WebMessageReceivedEventArg
     let _ = unsafe { wv.PostWebMessageAsJson(PCWSTR(w.as_ptr())) };
 }
 
-/// One of the eight calls.
+/// One of the nine calls.
 fn answer(
     call: Call,
     token: &str,
@@ -1543,6 +1924,13 @@ fn answer(
         // and hands back what would be written; `files_commit` is a separate
         // call, made only after the person has chosen.
         Call::Propose => {
+            // **The first door: only an editor may even propose.** The
+            // page's slot carries the capability the core bound to the
+            // matched plugin, and the plugin key was checked when the page
+            // was shown (task 3493).
+            if !can_edit_token(token) {
+                return Err("this preview is read-only".into());
+            }
             let full_text = argument
                 .get("fullText")
                 .and_then(|t| t.as_str())
@@ -1551,10 +1939,77 @@ fn answer(
                 .get("baseVersion")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            ask_core(
+            let answer = ask_core(
                 "files_propose",
                 serde_json::json!({ "token": token, "full_text": full_text, "base_version": base_version }),
-            )
+            )?;
+            remember_save(token, &answer, base_version);
+            Ok(answer)
+        }
+        // **The host's own question, and only about a proposal it recorded.**
+        // A proposal id is not a capability a page can invent: an id this
+        // ticket did not make is refused, the version it was made against is
+        // asked again, and the native confirmation is the person's consent.
+        // A disk that moves between the question and the write comes back
+        // `changed`, and nothing is written (task 3493).
+        Call::ConfirmSave => {
+            if !can_edit_token(token) {
+                return Err("this preview is read-only".into());
+            }
+            let id = argument
+                .get("proposalId")
+                .and_then(|v| v.as_str())
+                .ok_or("confirmSave needs a proposal")?;
+            let record = save_record(token, id).ok_or("that proposal is not this preview's")?;
+            match save_before(record.facts) {
+                SaveBefore::Refuse(why) => {
+                    return Ok(serde_json::json!({ "status": "blocked", "why": why.word() }));
+                }
+                SaveBefore::Ask => {}
+            }
+            // **The version this proposal was made against, asked again.**
+            let now = ask_core(
+                "files_resolve",
+                serde_json::json!({ "token": token, "rel": "" }),
+            )?;
+            if let Some(version) = now.get("version").and_then(|v| v.as_str()) {
+                if version != record.base_version {
+                    return Ok(serde_json::json!({ "status": "blocked", "why": "version" }));
+                }
+            }
+            let name = now
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or_default();
+            if !ask_person(token, name, &record) {
+                return Ok(serde_json::json!({ "status": "cancelled" }));
+            }
+            let answer = ask_core(
+                "files_commit",
+                serde_json::json!({
+                    "proposal_id": id,
+                    "choices": [],
+                    "restore_gone": false,
+                }),
+            )?;
+            let status = answer.get("status").and_then(|v| v.as_str());
+            match save_after(SavePerson::Write, status) {
+                SaveAfter::Written => {
+                    // **The host's own record of the write**: the page's
+                    // `true` is accepted by `save_done` only when this moved.
+                    note_written(token);
+                    forget_save(token, id);
+                    Ok(answer)
+                }
+                SaveAfter::Retry => {
+                    forget_save(token, id);
+                    if let Some(next) = answer.get("proposal") {
+                        remember_save(token, next, &record.base_version);
+                    }
+                    Ok(answer)
+                }
+                SaveAfter::Failed => Ok(answer),
+            }
         }
         // Whether there are unsaved changes. The host keeps this for its
         // own "you have unsaved changes" question; nothing is written.
@@ -1563,6 +2018,9 @@ fn answer(
                 .get("dirty")
                 .and_then(|d| d.as_bool())
                 .unwrap_or(false);
+            // **The one copy of the flag** (task 3492): kept on the slot and
+            // handed to the parent, which puts it on the selected tab.
+            set_dirty(token, dirty);
             Ok(serde_json::json!({ "dirty": dirty }))
         }
     }
@@ -1636,6 +2094,16 @@ fn look_tokens() -> serde_json::Value {
         ("terminal_dim", theme.terminal_dim),
         ("attention", theme.attention),
         ("problem", theme.problem),
+        // The Markdown preview's syntax colours (task 3497; design 3494,
+        // 3.4). One source: `src/input/control-room-look.json`, through the
+        // generated `look` module, never a palette written here or in a page.
+        ("syntax_keyword", theme.syntax_keyword),
+        ("syntax_string", theme.syntax_string),
+        ("syntax_number", theme.syntax_number),
+        ("syntax_comment", theme.syntax_comment),
+        ("syntax_function", theme.syntax_function),
+        ("syntax_type", theme.syntax_type),
+        ("syntax_punctuation", theme.syntax_punctuation),
     ] {
         colours.insert(name.to_string(), serde_json::Value::String(hex(c)));
     }
@@ -1652,6 +2120,20 @@ fn look_tokens() -> serde_json::Value {
             "line_height": look::font::LINE_HEIGHT_TERMINAL,
         },
         "radius": { "card": look::radius::ROW, "window": look::radius::WINDOW },
+        // The Markdown page's reading numbers (task 3497; design 3494,
+        // 3.2). A line height is the CSS multiplier it says it is; a heading
+        // is in points, like `size.body`; `measure_ch` is a number of `ch`.
+        "markdown": {
+            "body_line_height": look::markdown::BODY_LINE_HEIGHT,
+            "code_line_height": look::markdown::CODE_LINE_HEIGHT,
+            "measure_ch": look::markdown::MEASURE_CH,
+            "heading_1": look::markdown::HEADING_1,
+            "heading_2": look::markdown::HEADING_2,
+            "heading_3": look::markdown::HEADING_3,
+            "heading_4": look::markdown::HEADING_4,
+            "heading_5": look::markdown::HEADING_5,
+            "heading_6": look::markdown::HEADING_6,
+        },
     })
 }
 
@@ -1717,6 +2199,7 @@ mod tests {
         let assets = PageAssets {
             dir: "C:\\plugins\\p".into(),
             page: "ui/我的 页面.html".into(),
+            can_edit: false,
         };
         let url = page_entry_url(TOKEN, &assets);
         assert!(url.starts_with("polter-preview-plugin://"), "{url}");
@@ -1829,7 +2312,7 @@ mod tests {
     /// `post("<name>"`, one per call, which is the only place `BRIDGE` names
     /// a method.
     #[test]
-    fn the_bridge_offers_exactly_the_eight_calls_the_crate_names() {
+    fn the_bridge_offers_exactly_the_nine_calls_the_crate_names() {
         let mut said: Vec<&str> = Vec::new();
         for piece in BRIDGE.split("post(\"").skip(1) {
             said.push(piece.split('"').next().expect("a quote closes the name"));

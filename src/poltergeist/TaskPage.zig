@@ -80,6 +80,35 @@ pub const TokensDetail = struct {
     breakdown: []const TokenSlice,
 };
 
+/// One dispatch attempt (task 3499), as the detail draws it.
+pub const Dispatch = struct {
+    at_ms: i64,
+    who: []const u8,
+    /// The seat it went to; "" for a task with no squad.
+    seat: []const u8,
+    text: []const u8,
+    sent: bool,
+    /// Why not, when `sent` is false.
+    why: []const u8 = "",
+};
+
+/// A message of the task's own channel (task 3499). `seq` is the log
+/// cursor the page pages back by.
+pub const ChannelLine = struct {
+    seq: u64,
+    at_ms: i64,
+    who: []const u8,
+    text: []const u8,
+};
+
+/// A task this one refers to (task 3499), resolved for the detail card.
+pub const Related = struct {
+    id: u64,
+    title: []const u8,
+    state: Tasks.State,
+    progress: Tasks.Progress = .queued,
+};
+
 pub const Task = struct {
     id: u64,
     title: []const u8,
@@ -87,6 +116,25 @@ pub const Task = struct {
     progress: Tasks.Progress,
     /// What its owner is called; empty for nobody.
     owner: []const u8,
+
+    /// The task's stored words (task 3499), or "" for a task from before
+    /// the field existed. `body_source` says which, so the detail can fall
+    /// back for a legacy task without inventing a body for it.
+    body: []const u8 = "",
+    /// `task` when `body` is stored; `legacy` when there is none and the
+    /// old fallback (the first message naming it, else the title) applies.
+    body_source: []const u8 = "",
+    acceptance: []const u8 = "",
+    /// The terminal that made it, by name; "" when unknown (before the
+    /// field, or nobody).
+    creator: []const u8 = "",
+    /// Other tasks this one refers to (task 3499), resolved for the card.
+    related: []const Related = &.{},
+    /// The close's conclusion and the cancellation's reason, **carried on
+    /// the task too** so they survive a compaction of the record. "" while
+    /// open, and for a task from before the fields.
+    conclusion: []const u8 = "",
+    cancel_reason: []const u8 = "",
     /// The squad template's **key** this task's seats came from
     /// (`Tasks.Task.squad`); "" for a task with no squad. The key is what
     /// the panel stores and what a record replays.
@@ -109,6 +157,27 @@ pub const Task = struct {
     tokens: ?TokensDetail = null,
 };
 
+/// What a `dispatched` line adds to the timeline (task 3499).
+pub const EventDispatch = struct {
+    seat: []const u8,
+    /// **The terminal the instruction actually went to**, as a name or
+    /// `0x…` id, resolved from the dispatch line's own `terminal` -- never
+    /// from the task's current owner. A solo task has no seat alias, and
+    /// reading the owner here would make yesterday's recipient change its
+    /// name the moment the task is reassigned (task 3499). "" when the
+    /// line did not say (a terminal of zero).
+    target: []const u8 = "",
+    /// `<cli> <session>` the terminal was in when it was sent, when the
+    /// line kept one.
+    session: []const u8 = "",
+    /// The instruction, as it was sent (task 3499). The detail's dispatch
+    /// card is built from these events, so the text lives here and not on
+    /// the task -- the record is where the attempts are kept.
+    text: []const u8,
+    sent: bool,
+    why: []const u8 = "",
+};
+
 pub const Event = struct {
     at_ms: i64,
     op: TaskLog.Op,
@@ -118,6 +187,15 @@ pub const Event = struct {
     owner: []const u8,
     /// For `reowned`: `<cli> <session>` it went by (task 1978).
     via: []const u8 = "",
+    /// For `progressed`: the reason, when one was given (task 3499).
+    reason: []const u8 = "",
+    /// For `closed`: the conclusion this close was decided on.
+    conclusion: []const u8 = "",
+    /// For `created`: who made it, by name; "" when that was never
+    /// recorded (a task from before the field).
+    creator: []const u8 = "",
+    /// For `dispatched`: the seat and whether it landed.
+    dispatch: ?EventDispatch = null,
 };
 
 pub const Said = struct {
@@ -142,6 +220,15 @@ pub const In = struct {
     /// open, as before.
     selected: ?u64 = null,
     said: []const Said,
+    /// The open task's own channel (task 3499), oldest first. **Not the
+    /// public chat**: `said` is channel 0, this is `channel == task.id`.
+    channel: []const ChannelLine = &.{},
+    /// False when the caller may not read that channel at all. **Not the
+    /// same as empty**: `false` is "not yours to see", `true` with no
+    /// lines is "there were none".
+    channel_visible: bool = true,
+    /// Whether there is older still to ask for.
+    channel_more: bool = false,
     closed: bool,
     /// What the filter box holds (task 2083): null with no box, "" with
     /// one just opened. A title is matched here, ASCII case ignored, and so
@@ -173,6 +260,19 @@ pub const words = struct {
     pub const yesterday = i18n.N_("Yesterday");
     pub const days = i18n.N_("{1} days ago");
     pub const body_title = i18n.N_("The task");
+    // Task records v2 (task 3499).
+    pub const acceptance_title = i18n.N_("Acceptance");
+    pub const creator_label = i18n.N_("Made by");
+    pub const related_title = i18n.N_("Related tasks");
+    pub const dispatch_title = i18n.N_("What was sent");
+    pub const channel_title = i18n.N_("This task's channel");
+    pub const channel_hidden = i18n.N_("This channel is not yours to read");
+    /// A dispatch line whose terminal was never recorded: the recipient is
+    /// unknown, and saying so is better than an empty sentence.
+    pub const unknown = i18n.N_("unknown");
+    pub const older_in_record = i18n.N_("Older messages are in the record");
+    pub const op_dispatched = i18n.N_("Sent it to {1}");
+    pub const op_dispatched_failed = i18n.N_("Could not send it to {1}");
     pub const log_title = i18n.N_("What happened");
     pub const said_title = i18n.N_("What the group said about #{1}");
     pub const supervisor = i18n.N_("Supervisor");
@@ -214,17 +314,19 @@ pub const words = struct {
     pub const no_match_searched = i18n.N_("The closed ones were searched too. Press Esc to clear the filter.");
 
     pub const all = [_][:0]const u8{
-        head_id,         head_state,        head_title,       head_owner,       head_idle,
-        queued,          working,           blocked,          done,             closed,
-        cancelled,       nobody,            just_now,         minutes,          hours,
-        yesterday,       days,              body_title,       log_title,        said_title,
-        supervisor,      op_created,        op_assigned,      op_unassigned,    op_working,
-        op_blocked,      op_done,           op_queued,        op_closed,        op_cancelled,
-        op_edited,       op_compacted,      gap,              hint_pick,        hint_fold,
-        hint_open,       op_reowned,        closed_hidden,    closed_shown,     closed_matched,
-        closed_show_row, closed_hide_row,   hint_show_closed, hint_hide_closed, hint_filter,
-        hint_pick_match, hint_clear,        filter_count,     filter_clear,     no_match,
-        no_match_closed, no_match_searched,
+        head_id,              head_state,        head_title,       head_owner,       head_idle,
+        queued,               working,           blocked,          done,             closed,
+        cancelled,            nobody,            just_now,         minutes,          hours,
+        yesterday,            days,              body_title,       log_title,        said_title,
+        supervisor,           op_created,        op_assigned,      op_unassigned,    op_working,
+        op_blocked,           op_done,           op_queued,        op_closed,        op_cancelled,
+        op_edited,            op_compacted,      gap,              hint_pick,        hint_fold,
+        hint_open,            op_reowned,        closed_hidden,    closed_shown,     closed_matched,
+        closed_show_row,      closed_hide_row,   hint_show_closed, hint_hide_closed, hint_filter,
+        hint_pick_match,      hint_clear,        filter_count,     filter_clear,     no_match,
+        no_match_closed,      no_match_searched, acceptance_title, creator_label,    related_title,
+        dispatch_title,       channel_title,     channel_hidden,   older_in_record,  op_dispatched,
+        op_dispatched_failed, unknown,
     };
 };
 
@@ -253,6 +355,24 @@ const Part = struct { text: []const u8, hit: bool };
 const Detail = struct {
     body_title: []const u8,
     body: []const u8,
+    /// `task` when the body is stored (task 3499); `legacy` when the old
+    /// fallback was used because the task predates the field.
+    body_source: []const u8,
+    acceptance_title: []const u8,
+    acceptance: []const u8,
+    /// The maker's name; "" when it was never recorded.
+    creator: []const u8,
+    /// The close's conclusion and the cancellation's reason, from the task
+    /// (so they survive compaction); "" when there is none.
+    conclusion: []const u8,
+    cancel_reason: []const u8,
+    related: []const RelatedOut,
+    dispatch_title: []const u8,
+    dispatches: []const DispatchOut,
+    channel_title: []const u8,
+    channel: []const ChannelOut,
+    channel_visible: bool,
+    channel_more: bool,
     log_title: []const u8,
     log: []const LogLine,
     said_title: []const u8,
@@ -262,6 +382,24 @@ const Detail = struct {
     tokens: ?TokensDetail = null,
 };
 
+const RelatedOut = struct { id: u64, title: []const u8, state: []const u8 };
+const DispatchOut = struct {
+    at: []const u8,
+    who: []const u8,
+    /// The seat alias; "" for a task of one.
+    seat: []const u8,
+    /// **The recipient as the line recorded it**: a name or `0x…` id,
+    /// never the task's current owner. "" for a line whose terminal was
+    /// zero (unknown), which an old record can be.
+    target: []const u8,
+    /// `<cli> <session>` at the time, when kept.
+    session: []const u8,
+    text: []const u8,
+    sent: bool,
+    why: []const u8,
+};
+const ChannelOut = struct { seq: u64, at: []const u8, who: []const u8, text: []const u8 };
+
 const LogLine = struct {
     /// "event" or "gap". Not `kind`, which the hosts' gate reads as a
     /// host comparing kinds (API.md, seq 176).
@@ -270,6 +408,11 @@ const LogLine = struct {
     who: ?[]const u8 = null,
     text: []const u8,
     last: bool = false,
+    /// Task records v2 (task 3499): the reason on a `progressed` line, the
+    /// conclusion on a `closed` one, and whether a `dispatched` one landed.
+    reason: ?[]const u8 = null,
+    conclusion: ?[]const u8 = null,
+    sent: ?bool = null,
 };
 
 const SaidOut = struct { at: []const u8, who: []const u8, text: []const u8 };
@@ -344,7 +487,12 @@ pub fn render(arena: Allocator, in: In) Allocator.Error![]u8 {
         if (!shut) open_count += 1;
         if (!matches(t, q)) continue;
         if (shut) closed_count += 1;
-        if (shut and !in.closed) continue;
+        // **The one that was asked for is drawn even when the closed ones
+        // are folded away** (task 3499): a close's conclusion is on its
+        // detail, and a page that skipped every closed row would make it
+        // unreadable. Every other closed row stays hidden as before.
+        const asked_for = in.open_task == t.id;
+        if (shut and !in.closed and !asked_for) continue;
         var row: Row = .{
             .id = t.id,
             .glyph = glyphOf(t),
@@ -430,6 +578,18 @@ pub fn render(arena: Allocator, in: In) Allocator.Error![]u8 {
         },
     };
     return std.json.Stringify.valueAlloc(arena, out, .{});
+}
+
+/// One task's detail, as `task_detail` answers and the page's open row
+/// draws (task 3499). **The same `detail` the page uses**, so the frozen
+/// contract and the panel cannot drift.
+pub fn renderDetail(arena: Allocator, in: In) Allocator.Error![]u8 {
+    const id = in.open_task orelse return std.json.Stringify.valueAlloc(arena, .{}, .{});
+    for (in.tasks) |t| {
+        if (t.id != id) continue;
+        return std.json.Stringify.valueAlloc(arena, try detail(arena, in, t), .{});
+    }
+    return std.json.Stringify.valueAlloc(arena, .{}, .{});
 }
 
 /// The goal's lines: split at LF and CRLF, each trimmed at its ends, the
@@ -546,11 +706,25 @@ fn detail(arena: Allocator, in: In, t: Task) Allocator.Error!Detail {
         };
         prev = e.at_ms;
         const by_owner = e.op == .progressed or e.op == .reowned;
+        // The maker, when the record kept one (task 3499). A task from
+        // before the field says "Supervisor" as it always did -- the line
+        // is not being given a maker it never had.
+        const who: ?[]const u8 = if (e.op == .compacted)
+            null
+        else if (e.op == .created and e.creator.len > 0)
+            e.creator
+        else if (by_owner)
+            (if (e.owner.len > 0) e.owner else tr(words.nobody))
+        else
+            tr(words.supervisor);
         try log.append(arena, .{
             .entry = "event",
             .at = try clock(arena, e.at_ms, in.offset_ms),
-            .who = if (e.op == .compacted) null else if (by_owner) (if (e.owner.len > 0) e.owner else tr(words.nobody)) else tr(words.supervisor),
+            .who = who,
             .text = try opText(arena, tr, e),
+            .reason = if (e.reason.len > 0) e.reason else null,
+            .conclusion = if (e.conclusion.len > 0) e.conclusion else null,
+            .sent = if (e.dispatch) |d| d.sent else null,
         });
     }
     // The last line is the latest word.
@@ -579,12 +753,67 @@ fn detail(arena: Allocator, in: In, t: Task) Allocator.Error!Detail {
         .state = t.worktree,
     };
 
+    // The related tasks, each with what it is and where it stands.
+    const related = try arena.alloc(RelatedOut, t.related.len);
+    for (t.related, related) |r, *o| o.* = .{
+        .id = r.id,
+        .title = r.title,
+        .state = tr(stateWordFor(r.state, r.progress)),
+    };
+
+    // Every dispatch attempt, oldest first, **from the record**: the
+    // instruction text and why a send failed are the `dispatched` lines'
+    // (task 3499). The compact marks on the task are the guard's, not the
+    // page's.
+    var dispatches: std.ArrayListUnmanaged(DispatchOut) = .empty;
+    for (in.events) |e| {
+        if (e.task != t.id or e.op != .dispatched) continue;
+        const d = e.dispatch orelse continue;
+        try dispatches.append(arena, .{
+            .at = try clock(arena, e.at_ms, in.offset_ms),
+            .who = tr(words.supervisor),
+            .seat = d.seat,
+            // **From the event's own target, never the current owner.**
+            .target = d.target,
+            .session = d.session,
+            .text = d.text,
+            .sent = d.sent,
+            .why = d.why,
+        });
+    }
+
+    const channel = try arena.alloc(ChannelOut, in.channel.len);
+    for (in.channel, channel) |m, *o| o.* = .{
+        .seq = m.seq,
+        .at = try clock(arena, m.at_ms, in.offset_ms),
+        .who = m.who,
+        .text = m.text,
+    };
+
     var idn: [24]u8 = undefined;
     return .{
         .body_title = tr(words.body_title),
-        // The task's own words: the first message that named it, which is
-        // the supervisor handing it out; else its one-line title.
-        .body = if (in.said.len > 0) in.said[0].text else t.title,
+        // **Stored words when there are any; the old fallback only for a
+        // task that predates the field** (task 3499). Filling a legacy
+        // task's body from what the group said is compatible display, not
+        // a body it has, and `body_source` says which.
+        .body = if (std.mem.eql(u8, t.body_source, "legacy"))
+            (if (in.said.len > 0) in.said[0].text else t.title)
+        else
+            t.body,
+        .body_source = if (t.body_source.len > 0) t.body_source else "task",
+        .acceptance_title = tr(words.acceptance_title),
+        .acceptance = t.acceptance,
+        .creator = t.creator,
+        .conclusion = t.conclusion,
+        .cancel_reason = t.cancel_reason,
+        .related = related,
+        .dispatch_title = tr(words.dispatch_title),
+        .dispatches = dispatches.items,
+        .channel_title = tr(words.channel_title),
+        .channel = channel,
+        .channel_visible = in.channel_visible,
+        .channel_more = in.channel_more,
         .log_title = tr(words.log_title),
         .log = log.items,
         .said_title = try fill(arena, tr(words.said_title), &.{std.fmt.bufPrint(&idn, "{d}", .{t.id}) catch ""}),
@@ -592,6 +821,22 @@ fn detail(arena: Allocator, in: In, t: Task) Allocator.Error!Detail {
         .squad = sq_detail,
         .worktree = wt_detail,
         .tokens = t.tokens,
+    };
+}
+
+/// A state word for a related task, which is not this page's open one:
+/// `stateWord` takes the task's progress too, and a related closed task
+/// has no meaningful progress.
+fn stateWordFor(state: Tasks.State, progress: Tasks.Progress) [:0]const u8 {
+    return switch (state) {
+        .closed => words.closed,
+        .cancelled => words.cancelled,
+        .open => switch (progress) {
+            .queued => words.queued,
+            .working => words.working,
+            .blocked => words.blocked,
+            .done => words.done,
+        },
     };
 }
 
@@ -618,6 +863,23 @@ fn opText(arena: Allocator, tr: Tr, e: Event) Allocator.Error![]const u8 {
         .edited => tr(words.op_edited),
         .compacted => tr(words.op_compacted),
         .reowned => try fill(arena, tr(words.op_reowned), &.{e.via}),
+        .dispatched => if (e.dispatch) |d| blk: {
+            // **A task of one has no seat alias**, so the timeline says
+            // where it actually went -- the line's own target -- rather
+            // than leaving the sentence unfinished (task 3499). It is not
+            // the current owner: that would relabel history on a
+            // reassignment.
+            const who = if (d.seat.len > 0)
+                d.seat
+            else if (d.target.len > 0)
+                d.target
+            else
+                tr(words.unknown);
+            break :blk if (d.sent)
+                try fill(arena, tr(words.op_dispatched), &.{who})
+            else
+                try fill(arena, tr(words.op_dispatched_failed), &.{who});
+        } else tr(words.op_dispatched),
     };
 }
 
@@ -677,12 +939,15 @@ fn str(v: std.json.Value, key: []const u8) []const u8 {
 }
 
 const sample_tasks = [_]Task{
-    .{ .id = 215, .title = "PATCH /api/tasks takes a list of ids", .state = .open, .progress = .working, .owner = "api" },
-    .{ .id = 214, .title = "Multi-select", .state = .open, .progress = .done, .owner = "frontend" },
-    .{ .id = 218, .title = "Optimistic or refetch?", .state = .open, .progress = .queued, .owner = "" },
-    .{ .id = 213, .title = "List and filter", .state = .closed, .progress = .done, .owner = "api" },
-    .{ .id = 212, .title = "Shell and routes", .state = .closed, .progress = .done, .owner = "frontend" },
-    .{ .id = 211, .title = "Dropped", .state = .cancelled, .progress = .queued, .owner = "" },
+    // **`legacy` on purpose**: these predate the stored body, and the old
+    // fallback (the first message naming it) is what the page must draw
+    // for them. The stored-body path has its own test below.
+    .{ .id = 215, .title = "PATCH /api/tasks takes a list of ids", .state = .open, .progress = .working, .owner = "api", .body_source = "legacy" },
+    .{ .id = 214, .title = "Multi-select", .state = .open, .progress = .done, .owner = "frontend", .body_source = "legacy" },
+    .{ .id = 218, .title = "Optimistic or refetch?", .state = .open, .progress = .queued, .owner = "", .body_source = "legacy" },
+    .{ .id = 213, .title = "List and filter", .state = .closed, .progress = .done, .owner = "api", .body_source = "legacy" },
+    .{ .id = 212, .title = "Shell and routes", .state = .closed, .progress = .done, .owner = "frontend", .body_source = "legacy" },
+    .{ .id = 211, .title = "Dropped", .state = .cancelled, .progress = .queued, .owner = "", .body_source = "legacy" },
 };
 
 /// #215's story: made, given, started; 18 minutes of nothing; stuck,
@@ -1126,6 +1391,192 @@ test "2248: a number finds that task, and neither a longer one nor a padded one"
     try testing.expect(!matches(t, "2150"));
     // An empty box is every task, as it was.
     try testing.expect(matches(t, ""));
+}
+
+test "3499: a stored body is drawn as the body, and the task's channel is not the public chat" {
+    const tasks = [_]Task{
+        .{
+            .id = 3499,
+            .title = "任务记录 v2",
+            .state = .open,
+            .progress = .working,
+            .owner = "开发",
+            .body = "这是持久化的任务原文，详情卡要画它，而不是第一条公共消息。",
+            .body_source = "task",
+            .acceptance = "判据能被核对",
+            .creator = "总管",
+            .related = &.{.{ .id = 3500, .title = "双端界面", .state = .open, .progress = .working }},
+        },
+        .{ .id = 3500, .title = "双端界面", .state = .open, .progress = .working, .owner = "UI" },
+    };
+    const events = [_]Event{
+        .{ .at_ms = noon - 30 * minute, .op = .created, .task = 3499, .progress = .queued, .owner = "", .creator = "总管" },
+        .{
+            .at_ms = noon - 20 * minute,
+            .op = .dispatched,
+            .task = 3499,
+            .progress = .queued,
+            .owner = "",
+            .dispatch = .{
+                .seat = "开发",
+                .target = "开发 0x2222",
+                .session = "claude-code s1",
+                .text = "这是真正派下去的指令",
+                .sent = true,
+            },
+        },
+        .{ .at_ms = noon - 19 * minute, .op = .progressed, .task = 3499, .progress = .working, .owner = "开发", .reason = "开工" },
+    };
+    const said = [_]Said{
+        .{ .at_ms = noon - 10 * minute, .who = "总管", .text = "#3499 公共频道里提到的" },
+    };
+    const channel = [_]ChannelLine{
+        .{ .seq = 11, .at_ms = noon - 9 * minute, .who = "开发", .text = "任务频道里的汇报" },
+    };
+    var in = baseIn();
+    in.group = "polter";
+    in.tasks = &tasks;
+    in.events = &events;
+    in.open_task = 3499;
+    in.said = &said;
+    in.channel = &channel;
+    var got = try rendered(in);
+    defer got.deinit();
+
+    // Newest first: find #3499 rather than assuming it is the top row.
+    const row = blk: {
+        for (got.root.object.get("open").?.array.items) |r| {
+            if (r.object.get("id").?.integer == 3499) break :blk r;
+        }
+        return error.TestUnexpectedResult;
+    };
+    const d = row.object.get("detail").?.object;
+    // Stored body, not the first public message.
+    try testing.expectEqualStrings(tasks[0].body, d.get("body").?.string);
+    try testing.expectEqualStrings("task", d.get("body_source").?.string);
+    try testing.expectEqualStrings("判据能被核对", d.get("acceptance").?.string);
+    try testing.expectEqualStrings("总管", d.get("creator").?.string);
+    const rel = d.get("related").?.array.items;
+    try testing.expectEqual(@as(usize, 1), rel.len);
+    try testing.expectEqual(@as(i64, 3500), rel[0].object.get("id").?.integer);
+    // The dispatch card has the text, and the timeline says it happened.
+    const disp = d.get("dispatches").?.array.items;
+    try testing.expectEqual(@as(usize, 1), disp.len);
+    try testing.expectEqualStrings("开发", str(disp[0], "seat"));
+    // The target is the recipient the line recorded, alongside the seat.
+    try testing.expectEqualStrings("开发 0x2222", str(disp[0], "target"));
+    try testing.expectEqualStrings("claude-code s1", str(disp[0], "session"));
+    try testing.expectEqualStrings("这是真正派下去的指令", str(disp[0], "text"));
+    try testing.expect(disp[0].object.get("sent").?.bool);
+    // **The task channel and the public chat are two lists.**
+    const chan = d.get("channel").?.array.items;
+    try testing.expectEqual(@as(usize, 1), chan.len);
+    try testing.expectEqualStrings("任务频道里的汇报", str(chan[0], "text"));
+    const public_said = d.get("said").?.array.items;
+    try testing.expectEqual(@as(usize, 1), public_said.len);
+    try testing.expectEqualStrings("#3499 公共频道里提到的", str(public_said[0], "text"));
+    try testing.expect(d.get("channel_visible").?.bool);
+    try testing.expect(!d.get("channel_more").?.bool);
+}
+
+test "3499: a solo dispatch's recipient is the line's target, not the task's current owner" {
+    // The complaint this is written from: a solo task has no seat alias,
+    // so the page said "Sent to " and the UI reached for the current owner
+    // -- which is a different person the moment the task is reassigned.
+    // The record says which terminal it went to, and that is what is drawn.
+    const tasks = [_]Task{
+        .{ .id = 3499, .title = "换人了", .state = .open, .progress = .working, .owner = "新人", .body = "原文", .body_source = "task" },
+    };
+    const events = [_]Event{
+        .{ .at_ms = noon - 30 * minute, .op = .created, .task = 3499, .progress = .queued, .owner = "", .creator = "总管" },
+        .{
+            .at_ms = noon - 20 * minute,
+            .op = .dispatched,
+            .task = 3499,
+            .progress = .queued,
+            .owner = "",
+            // What the line recorded: the old holder's terminal.
+            .dispatch = .{
+                .seat = "",
+                .target = "旧人 0x2222",
+                .session = "claude-code old",
+                .text = "do it",
+                .sent = true,
+            },
+        },
+    };
+    var in = baseIn();
+    in.group = "polter";
+    in.tasks = &tasks;
+    in.events = &events;
+    in.open_task = 3499;
+    var got = try rendered(in);
+    defer got.deinit();
+
+    const row = got.root.object.get("open").?.array.items[0];
+    const d = row.object.get("detail").?.object;
+    const disp = d.get("dispatches").?.array.items;
+    try testing.expectEqual(@as(usize, 1), disp.len);
+    // **Not "新人".**
+    try testing.expectEqualStrings("旧人 0x2222", str(disp[0], "target"));
+    try testing.expectEqualStrings("claude-code old", str(disp[0], "session"));
+    try testing.expectEqualStrings("", str(disp[0], "seat"));
+    // The timeline names the same recipient; it is not left unfinished.
+    const log = d.get("log").?.array.items;
+    var saw_dispatched = false;
+    for (log) |line| {
+        if (std.mem.eql(u8, str(line, "text"), "Sent it to 旧人 0x2222")) saw_dispatched = true;
+    }
+    try testing.expect(saw_dispatched);
+}
+
+test "3499: a closed task selected by open_task still gets its detail and its conclusion" {
+    // **The page must not only walk the open rows** (task 3499). A close's
+    // conclusion lives on the closed line, and a detail that answered only
+    // for open work would make it unreadable.
+    const tasks = [_]Task{
+        .{ .id = 3499, .title = "关掉的", .state = .closed, .progress = .done, .owner = "开发", .body = "原文", .body_source = "task", .conclusion = "点名测试带基线通过，地板红在具名断言" },
+        .{ .id = 3500, .title = "另一条", .state = .open, .progress = .queued, .owner = "" },
+    };
+    const events = [_]Event{
+        .{ .at_ms = noon - 30 * minute, .op = .created, .task = 3499, .progress = .queued, .owner = "", .creator = "总管" },
+        .{ .at_ms = noon - 2 * minute, .op = .closed, .task = 3499, .progress = .done, .owner = "开发", .conclusion = "点名测试带基线通过，地板红在具名断言" },
+    };
+    var in = baseIn();
+    in.group = "polter";
+    in.tasks = &tasks;
+    in.events = &events;
+    in.open_task = 3499;
+    // `closed` is false: the row is still drawn because it is the one asked
+    // for, and its detail is the answer.
+    in.closed = false;
+    var got = try rendered(in);
+    defer got.deinit();
+
+    const closed = got.root.object.get("closed").?.array.items;
+    try testing.expectEqual(@as(usize, 1), closed.len);
+    try testing.expectEqual(@as(i64, 3499), closed[0].object.get("id").?.integer);
+    const d = closed[0].object.get("detail").?.object;
+    try testing.expectEqualStrings("原文", d.get("body").?.string);
+    // The task carries the conclusion too, so it survives a compaction of
+    // the record; the `closed` line beside it says the same.
+    try testing.expectEqualStrings("点名测试带基线通过，地板红在具名断言", d.get("conclusion").?.string);
+    const log = d.get("log").?.array.items;
+    try testing.expectEqualStrings("Supervisor", str(log[log.len - 1], "who"));
+    try testing.expectEqualStrings(
+        "点名测试带基线通过，地板红在具名断言",
+        log[log.len - 1].object.get("conclusion").?.string,
+    );
+
+    // And `renderDetail` -- what task_detail answers with -- is the same
+    // document.
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const json = try renderDetail(arena.allocator(), in);
+    const one = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json, .{});
+    try testing.expectEqualStrings("原文", one.object.get("body").?.string);
+    const one_log = one.object.get("log").?.array.items;
+    try testing.expectEqualStrings("点名测试带基线通过，地板红在具名断言", one_log[one_log.len - 1].object.get("conclusion").?.string);
 }
 
 test "2614: a legacy task with no squad and no worktree says nothing of either" {

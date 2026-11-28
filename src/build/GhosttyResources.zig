@@ -215,6 +215,22 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
             // with one of them has one row rather than two rows over one
             // binary. Both ship: a person may have either version.
             "opencode-v2",
+            // **The table preview** (task 3498). A page plugin with no
+            // `exec`: it claims `.csv` and `.tsv` **above** `edit-text`,
+            // whose default priority would otherwise keep them as plain
+            // text. Its page reads the ticket through the preview bridge,
+            // decides the encoding with the engine's own `TextDecoder`, and
+            // draws the rows itself; the scanner it uses is the same file
+            // the Node test under `tools/csv-preview/` runs. Read-only: the
+            // manifest declares no `edits`, and the page has no write path.
+            "view-csv",
+            // **The document preview** (task 3498). A page plugin that
+            // claims `.docx`/`.docm` and renders them from their own parts
+            // with the vendored docx-preview and JSZip. It is not claimed
+            // for the old binary `.doc`, which no free JS renderer reads;
+            // that file falls through to whatever the host shows for a file
+            // nothing claims.
+            "view-doc",
             // **The picture preview** (task 3151). A page plugin with no
             // `exec`, like `edit-text`: it claims the image extensions and
             // `image/*`, and its page reads the ticket through the preview
@@ -230,6 +246,14 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
             // vendored marked and highlight.js, and loads nothing the
             // document names.
             "view-markdown",
+            // **The spreadsheet preview** (task 3498). A page plugin that
+            // claims the Excel and OpenDocument workbook extensions and
+            // draws the selected sheet with the vendored SheetJS Community
+            // Edition (Apache-2.0, pinned by sha256 in
+            // `tools/build-view-sheet/`). Values and number formats are
+            // shown; cell styling is not, because it belongs to SheetJS Pro.
+            // Read-only: the manifest declares no `edits`.
+            "view-sheet",
         };
 
         for (shipped) |key| {

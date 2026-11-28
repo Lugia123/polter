@@ -35,6 +35,12 @@ test "HostProjectActs: every request a host writes about projects is one the cor
         try testing.expectEqual(@as(u64, 0xb1), list[0].open.?[0][1]);
         try testing.expectEqual(@as(u64, 0xb2), list[0].open.?[1][0]);
         try testing.expectEqual(@as(?u64, 0xa1), list[0].supervisor);
+        // Task 3491: the panes the supervisor opened, workers and plain
+        // terminals alike.
+        try testing.expectEqual(@as(usize, 2), list[0].opened.len);
+        try testing.expectEqual(@as(u64, 0xb1), list[0].opened[0]);
+        try testing.expectEqual(@as(u64, 0xb2), list[0].opened[1]);
+        try testing.expectEqual(@as(usize, 0), list[1].opened.len);
         try testing.expectEqualStrings("notes \"2\" 写", list[1].name);
         try testing.expect(list[1].group == null);
         try testing.expectEqual(@as(usize, 1), list[1].pages);

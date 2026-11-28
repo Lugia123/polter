@@ -5,7 +5,7 @@ import GhosttyKit
 /// relationship `macos/Sources/Features/Splits/SplitTree.swift` has to the
 /// core's split-tree shape, and `windows/projectfile` has on the Windows
 /// side. **Read `Project.zig`'s module comment before changing anything
-/// here**: the format, its two versions, what a read puts right, and the
+/// here**: the format, its versions, what a read puts right, and the
 /// rules for writing a string and a number are written down there, once.
 /// This file only restates the parts that shape the Swift types.
 ///
@@ -34,7 +34,7 @@ import GhosttyKit
 /// can hand it to a `JSONEncoder`, whose bytes are not the format's.
 struct ProjectFile: Equatable {
     /// The format this build writes, and the latest it reads.
-    static let formatVersion = 3
+    static let formatVersion = 4
 
     let name: String
 
@@ -68,13 +68,25 @@ struct ProjectFile: Equatable {
     /// Absent in files written before snapshots existed.
     let nextScrollback: Int?
 
-    init(name: String, savedAt: Int, group: String?, color: PaneColor, windows: [ProjectWindow], nextScrollback: Int?) {
+    /// The snapshot names of the panes the project's supervisor opened
+    /// (task 3491, `opened_by_supervisor` in `src/Project.zig`): workers
+    /// and plain terminals alike, by the one name a pane keeps for life.
+    /// It is how the control room closes those panes with the supervisor
+    /// after a restart. Empty in a file before format 4, which is "the file
+    /// does not say", never read as "the supervisor opened nothing".
+    let openedBySupervisor: [String]
+
+    init(
+        name: String, savedAt: Int, group: String?, color: PaneColor, windows: [ProjectWindow],
+        nextScrollback: Int?, openedBySupervisor: [String] = []
+    ) {
         self.name = name
         self.savedAt = savedAt
         self.group = group
         self.color = color
         self.windows = windows
         self.nextScrollback = nextScrollback
+        self.openedBySupervisor = openedBySupervisor
     }
 
     /// A project of one window with one tab and no group, the window's
@@ -106,12 +118,16 @@ struct ProjectFile: Equatable {
     /// The same project under another name and time: its windows, its
     /// group, its colour and its counter go with it.
     func with(name: String, savedAt: Int) -> ProjectFile {
-        ProjectFile(name: name, savedAt: savedAt, group: group, color: color, windows: windows, nextScrollback: nextScrollback)
+        ProjectFile(
+            name: name, savedAt: savedAt, group: group, color: color, windows: windows,
+            nextScrollback: nextScrollback, openedBySupervisor: openedBySupervisor)
     }
 
     /// The same project in another colour, and nothing else changed.
     func with(color: PaneColor) -> ProjectFile {
-        ProjectFile(name: name, savedAt: savedAt, group: group, color: color, windows: windows, nextScrollback: nextScrollback)
+        ProjectFile(
+            name: name, savedAt: savedAt, group: group, color: color, windows: windows,
+            nextScrollback: nextScrollback, openedBySupervisor: openedBySupervisor)
     }
 
     /// Every snapshot filename the project refers to, in any window or tab
@@ -327,7 +343,7 @@ enum ProjectFileError: LocalizedError, Equatable, CustomStringConvertible {
 // MARK: - Writing
 
 extension ProjectFile {
-    /// The bytes of this project as a format 3 file -- `emit` in
+    /// The bytes of this project as a format 4 file -- `emit` in
     /// `Project.zig`. **Written by hand rather than through `JSONEncoder`**:
     /// the three implementations have to write the same bytes, and
     /// `JSONEncoder` orders keys its own way, escapes `/`, and prints a
@@ -343,6 +359,14 @@ extension ProjectFile {
         }
         if color != .none { out += ",\"color\":\"\(color.name)\"" }
         if let nextScrollback { out += ",\"next_scrollback\":\(nextScrollback)" }
+        if !openedBySupervisor.isEmpty {
+            out += ",\"opened_by_supervisor\":["
+            for (i, name) in openedBySupervisor.enumerated() {
+                if i > 0 { out += "," }
+                ProjectFileWriting.string(name, into: &out)
+            }
+            out += "]"
+        }
         out += ",\"windows\":["
         for (i, window) in windows.enumerated() {
             if i > 0 { out += "," }
@@ -543,7 +567,8 @@ extension ProjectFile {
                         title: $0.title)
                 })
             },
-            nextScrollback: nextScrollback)
+            nextScrollback: nextScrollback,
+            openedBySupervisor: openedBySupervisor)
     }
 }
 
@@ -642,6 +667,7 @@ enum ProjectFileReading {
             case color
             case windows
             case nextScrollback = "next_scrollback"
+            case openedBySupervisor = "opened_by_supervisor"
         }
 
         init(from decoder: Decoder) throws {
@@ -650,6 +676,23 @@ enum ProjectFileReading {
             let name = try container.decode(String.self, forKey: .name)
             let savedAt = try container.decode(Int.self, forKey: .savedAt)
             let nextScrollback = try container.decodeIfPresent(Int.self, forKey: .nextScrollback)
+            // Task 3491: format 4's list, by the one name a pane keeps for
+            // life. A format 3 file has no such key, and one it does carry
+            // is not this format's -- ignored, as `Project.zig` does. A
+            // name this format does not write, or the same name twice, is
+            // a damaged file.
+            var openedBySupervisor: [String] = []
+            if format >= 4, container.contains(.openedBySupervisor) {
+                openedBySupervisor = try container.decode([String].self, forKey: .openedBySupervisor)
+                var seen: Set<String> = []
+                for name in openedBySupervisor {
+                    guard ProjectScrollback.isSnapshotFilename(name), seen.insert(name).inserted else {
+                        throw DecodingError.dataCorruptedError(
+                            forKey: .openedBySupervisor, in: container,
+                            debugDescription: "a pane name this format does not write, or the same name twice: '\(name)'")
+                    }
+                }
+            }
 
             guard format >= 2 else {
                 // One tab is one window with that tab in it; no `root` is a
@@ -679,7 +722,8 @@ enum ProjectFileReading {
                 group: group.isEmpty ? nil : group,
                 color: color,
                 windows: try container.decode([Window].self, forKey: .windows).map(\.window),
-                nextScrollback: nextScrollback)
+                nextScrollback: nextScrollback,
+                openedBySupervisor: openedBySupervisor)
         }
     }
 
@@ -1095,10 +1139,14 @@ extension ProjectNode {
         _ node: SplitTree<Ghostty.SurfaceView>.Node,
         in tree: SplitTree<Ghostty.SurfaceView>,
         scrollback: (Ghostty.SurfaceView) -> String,
-        who: (Ghostty.SurfaceView) -> (agent: ProjectAgent, bySupervisor: Bool, seat: Bool)
+        who: (Ghostty.SurfaceView, String) -> (agent: ProjectAgent, bySupervisor: Bool, seat: Bool)
     ) -> ProjectNode {
         capturing(node, in: tree) { view in
-            let who = who(view)
+            // The name first: the pane's snapshot name is allocated by
+            // `scrollback`, and a save that keeps the panes the supervisor
+            // opened needs in in the same breath (task 3491).
+            let name = scrollback(view)
+            let who = who(view, name)
             let marks = view.projectMarksToSave
             let title = view.projectTitleToSave
             return .leaf(
@@ -1106,7 +1154,7 @@ extension ProjectNode {
                 title: title.title,
                 titleChosen: title.chosen,
                 history: view.historyFilename ?? "",
-                scrollback: scrollback(view),
+                scrollback: name,
                 bySupervisor: who.bySupervisor,
                 supervisorSeat: who.seat,
                 color: marks.color,

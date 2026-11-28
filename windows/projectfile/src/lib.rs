@@ -18,7 +18,7 @@
 pub use polter_split_tree::Axis;
 
 /// The format this build writes, and the latest it reads.
-pub const FORMAT_VERSION: i64 = 3;
+pub const FORMAT_VERSION: i64 = 4;
 
 /// Who was working in a pane when the project was saved.
 ///
@@ -284,6 +284,16 @@ pub struct Snapshot {
     /// the next save would hand out a number some closed pane still has a
     /// file under, and a new pane would open with that pane's history.
     pub next_scrollback: Option<u64>,
+    /// The snapshot names of the panes this project's supervisor opened
+    /// (format 4, task 3491): workers and plain terminals alike, by the one
+    /// name a pane keeps for life. It is how the control room closes those
+    /// panes with the supervisor after a restart.
+    ///
+    /// **Not `by_supervisor`:** that mark says a pane is a worker's, and a
+    /// pane restored as one is placed with the supervisor's workers (#1498).
+    /// Empty in a format 3 file, which is "the file does not say", never
+    /// read as "the supervisor opened nothing".
+    pub opened_by_supervisor: Vec<String>,
 }
 
 impl Snapshot {
@@ -435,7 +445,7 @@ pub fn direction_from_str(s: &str) -> Option<Axis> {
     }
 }
 
-/// The bytes of `snapshot` as a format 3 file -- `emit` in `Project.zig`,
+/// The bytes of `snapshot` as a format 4 file -- `emit` in `Project.zig`,
 /// which says why this is written out by hand and not handed to a JSON
 /// library.
 pub fn emit(snapshot: &Snapshot) -> Result<String, EmitError> {
@@ -455,6 +465,16 @@ pub fn emit(snapshot: &Snapshot) -> Result<String, EmitError> {
     }
     if let Some(n) = snapshot.next_scrollback {
         out.push_str(&format!(",\"next_scrollback\":{n}"));
+    }
+    if !snapshot.opened_by_supervisor.is_empty() {
+        out.push_str(",\"opened_by_supervisor\":[");
+        for (i, name) in snapshot.opened_by_supervisor.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            string(&mut out, name);
+        }
+        out.push(']');
     }
     out.push_str(",\"windows\":[");
     for (i, window) in snapshot.windows.iter().enumerate() {
@@ -656,6 +676,24 @@ pub fn parse_snapshot(bytes: &[u8]) -> Result<Snapshot, ReadError> {
     // written before the counter existed.
     let next_scrollback = obj.get("next_scrollback").and_then(|n| n.as_u64());
 
+    // Format 4's list (task 3491). A format 3 file has no such key, and one
+    // it does carry is not that format's -- ignored. A name this format
+    // does not write, or the same name twice, is Corrupt.
+    let mut opened_by_supervisor: Vec<String> = Vec::new();
+    if format >= 4 {
+        if let Some(v) = obj.get("opened_by_supervisor") {
+            let list = v.as_array().ok_or(ReadError::Corrupt)?;
+            let mut seen = std::collections::HashSet::new();
+            for item in list {
+                let name = item.as_str().ok_or(ReadError::Corrupt)?;
+                if !is_scrollback_name(name) || !seen.insert(name) {
+                    return Err(ReadError::Corrupt);
+                }
+                opened_by_supervisor.push(name.to_string());
+            }
+        }
+    }
+
     let mut fixups = Fixups::default();
 
     let mut windows = if format == 1 {
@@ -715,7 +753,7 @@ pub fn parse_snapshot(bytes: &[u8]) -> Result<Snapshot, ReadError> {
         }
     };
 
-    Ok(Snapshot { name, saved_at, group, color, windows, next_scrollback })
+    Ok(Snapshot { name, saved_at, group, color, windows, next_scrollback, opened_by_supervisor })
 }
 
 /// A project colour named in a file: a pane colour, but neither `none`

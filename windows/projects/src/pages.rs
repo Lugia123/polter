@@ -46,6 +46,11 @@ pub struct PagesWindow {
 pub struct Pages {
     windows: Vec<PagesWindow>,
     next_id: PageId,
+    /// The snapshot names of the panes the project says its supervisor
+    /// opened (task 3491, the file's `opened_by_supervisor`). Carried with
+    /// the pages so a save that cannot tell -- no supervisor now -- keeps
+    /// the file's marks instead of writing them away.
+    pub(crate) opened_by_supervisor: BTreeSet<String>,
 }
 
 /// One open tab of the project, as a save finds it.
@@ -132,7 +137,8 @@ impl Pages {
                 Some(PagesWindow { frame: window.frame, front, pages })
             })
             .collect();
-        Pages { windows, next_id: next }
+        let opened_by_supervisor = file.opened_by_supervisor.iter().cloned().collect();
+        Pages { windows, next_id: next, opened_by_supervisor }
     }
 
     /// An id for a page that is being added. The page itself arrives with
@@ -165,6 +171,12 @@ impl Pages {
 
     pub fn page(&self, id: PageId) -> Option<&Page> {
         self.windows.iter().flat_map(|w| w.pages.iter()).find(|p| p.id == id)
+    }
+
+    /// The snapshot names of every pane the project says its supervisor
+    /// opened (task 3491), in the order the panes stand in the file.
+    pub fn opened_names(&self) -> Vec<String> {
+        self.scrollback_names().into_iter().filter(|n| self.opened_by_supervisor.contains(n)).collect()
     }
 
     /// Every snapshot name any page refers to, open or not -- what a save
@@ -299,7 +311,11 @@ impl Pages {
             let front = front_in(tab.window, &now, None);
             windows.push(PagesWindow { frame: frames.get(&tab.window).copied(), front, pages: now });
         }
-        Pages { windows, next_id: self.next_id }
+        Pages {
+            windows,
+            next_id: self.next_id,
+            opened_by_supervisor: self.opened_by_supervisor.clone(),
+        }
     }
 
     /// The whole of a save, short of touching the disk: the pages after it
@@ -317,6 +333,7 @@ impl Pages {
         color: PaneColor,
         next_scrollback: Option<u64>,
         screen: &Screen,
+        opened_by_supervisor: &BTreeSet<String>,
     ) -> (Pages, Snapshot) {
         let known = self.known();
         let mut told: Vec<Live> = screen
@@ -330,8 +347,24 @@ impl Pages {
             })
             .collect();
         one_seat(&screen.live, &mut told);
-        let pages = self.updated(&told, &screen.frames, screen.keeping_front);
-        let file = Snapshot { name: name.to_string(), saved_at, group, color, windows: pages.file_windows(), next_scrollback };
+        let mut pages = self.updated(&told, &screen.frames, screen.keeping_front);
+        // What a save saw is added; what the file knew stays -- a save with
+        // no supervisor to compare cannot say "no" -- and a name no page
+        // has any more goes with its page.
+        let mut opened = self.opened_by_supervisor.clone();
+        opened.extend(opened_by_supervisor.iter().cloned());
+        let still: BTreeSet<String> = pages.scrollback_names().into_iter().collect();
+        opened.retain(|n| still.contains(n));
+        pages.opened_by_supervisor = opened;
+        let file = Snapshot {
+            name: name.to_string(),
+            saved_at,
+            group,
+            color,
+            windows: pages.file_windows(),
+            next_scrollback,
+            opened_by_supervisor: pages.scrollback_names().into_iter().filter(|n| pages.opened_by_supervisor.contains(n)).collect(),
+        };
         (pages, file)
     }
 
@@ -551,6 +584,29 @@ pub fn mark_workers(root: &mut SavedNode, terminals: &[Option<String>], supervis
         let Some(terminal) = terminal else { continue };
         if worker_of(terminal).as_deref() == Some(supervisor) {
             leaf.by_supervisor = true;
+        }
+    }
+}
+
+/// The panes of a tree being saved that the project's supervisor opened
+/// (task 3491), by snapshot name: a pane is one when the core says its
+/// terminal was opened by `supervisor` (`who.opened_by`) -- worker or plain
+/// terminal alike. The names go to the file's `opened_by_supervisor`; a
+/// pane nothing says this of is not put in, and a save with no supervisor
+/// adds nothing, leaving the file's list to `keeping_what_the_file_knew`'s
+/// kind of rule (the list is kept by `Pages::saving`).
+pub fn mark_opened(
+    root: &SavedNode,
+    terminals: &[Option<String>],
+    supervisor: Option<&str>,
+    opened_by: &dyn Fn(&str) -> Option<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let Some(supervisor) = supervisor else { return };
+    for (leaf, terminal) in leaves(root).into_iter().zip(terminals) {
+        let Some(terminal) = terminal else { continue };
+        if !leaf.scrollback.is_empty() && opened_by(terminal).as_deref() == Some(supervisor) {
+            out.insert(leaf.scrollback.clone());
         }
     }
 }

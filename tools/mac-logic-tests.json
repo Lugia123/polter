@@ -216,6 +216,7 @@
       "macos/Sources/Features/Preview/PluginWebView.swift",
       "macos/Sources/Features/Preview/PreviewPluginPage.swift",
       "macos/Sources/Features/Preview/PreviewRoutes.swift",
+      "macos/Sources/Features/Preview/PreviewSave.swift",
       "macos/Sources/Features/Preview/PreviewSlot.swift",
       "macos/Sources/Features/Preview/PreviewTicket.swift",
       "macos/Sources/Features/Personas/RoleCliOffer.swift",
@@ -425,6 +426,7 @@
       "macos/Tests/Squads/SquadLibraryTests.swift",
       "macos/Tests/Preview/PreviewPluginPageTests.swift",
       "macos/Tests/Preview/PreviewRoutesTests.swift",
+      "macos/Tests/Preview/PreviewSaveTests.swift",
       "macos/Tests/Preview/PreviewSlotTests.swift",
       "macos/Tests/Preview/PreviewTicketTests.swift"
     ],

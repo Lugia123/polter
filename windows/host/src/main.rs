@@ -3983,16 +3983,27 @@ extern "C" fn cb_action(_app: App, target: Target, action: Action) -> bool {
             };
             match owner {
                 Some(frame) => {
-                    winid::close_requested(frame, winid::CloseVia::CoreCloseWindow);
-                    alogf!(origin, "[action] close_window/quit tag={} -> w{}", action.tag, winid::of(frame));
-                    // **The same terminus as the other three.** This route
-                    // used to call `window_finished` directly, which recorded
-                    // the window as gone and quit without ever destroying it
-                    // -- indistinguishable from correct while there was one
-                    // window and `PostQuitMessage` took the window down
-                    // anyway.
-                    winid::close_window_now(frame);
-                    true
+                    // **The control room's unsaved work is asked about
+                    // first** (task 3492): this action destroys the frame
+                    // without going through the X's `close_all_tabs_of_asking`
+                    // path, so the one pre-check every close entry uses is
+                    // called here too. Cancel declines the action and leaves
+                    // the window, its tabs and the draft untouched.
+                    if tabs::has_control_room_tab(frame) && !crate::control_room::may_close_control_room() {
+                        alogf!(origin, "[action] close_window declined: the control room has unsaved work");
+                        false
+                    } else {
+                        winid::close_requested(frame, winid::CloseVia::CoreCloseWindow);
+                        alogf!(origin, "[action] close_window/quit tag={} -> w{}", action.tag, winid::of(frame));
+                        // **The same terminus as the other three.** This route
+                        // used to call `window_finished` directly, which recorded
+                        // the window as gone and quit without ever destroying it
+                        // -- indistinguishable from correct while there was one
+                        // window and `PostQuitMessage` took the window down
+                        // anyway.
+                        winid::close_window_now(frame);
+                        true
+                    }
                 }
                 None => {
                     // **Refused, not guessed.** Closing "the first window"
@@ -4163,11 +4174,19 @@ extern "C" fn cb_action(_app: App, target: Target, action: Action) -> bool {
             // process-wide: the action is about every window, so naming one
             // would be picking a subject it does not have
             plogf!("[action] close_all_windows (target tag={})", target.tag);
-            // Naming one window here would name the one that happened to ask,
-            // which is not what is being closed.
-            // carries no terminal: its subject is every window there is, and it
-            // goes and asks the window registry for them itself
-            winnav::close_all()
+            // **One question before any window goes** (task 3492): the
+            // control room's unsaved work, asked through the same guard
+            // every other close entry uses. Cancel leaves every window.
+            if !tabs::may_close_all_windows() {
+                plogf!("[action] close_all_windows declined: the control room has unsaved work");
+                false
+            } else {
+                // Naming one window here would name the one that happened to ask,
+                // which is not what is being closed.
+                // carries no terminal: its subject is every window there is, and it
+                // goes and asks the window registry for them itself
+                winnav::close_all()
+            }
         }
 
         // `ghostty_action_goto_window_e`: 0 previous, 1 next.

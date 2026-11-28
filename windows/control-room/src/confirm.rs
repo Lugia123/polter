@@ -43,6 +43,12 @@ pub mod msg {
     pub const CLOSE_SUPERVISOR_MAIN: &str = n_("Close the supervisor terminal of {}?");
     pub const CLOSE_SUPERVISOR_BODY: &str =
         n_("The supervisor that is running will end. The group's record, its tasks and its workers are kept.");
+    pub const CLOSE_SUPERVISOR_BODY_ONE: &str = n_(
+        "The supervisor that is running will end, and the terminal it opened will close with it. The group's record and its tasks are kept.",
+    );
+    pub const CLOSE_SUPERVISOR_BODY_MANY: &str = n_(
+        "The supervisor that is running will end, and the {} terminals it opened will close with it. The group's record and its tasks are kept.",
+    );
     pub const CLOSE_SUPERVISOR: &str = n_("Close Supervisor");
 }
 
@@ -118,10 +124,17 @@ pub fn take_over(question: &str, tr: &dyn Fn(&str) -> String) -> Question {
 /// "Close the supervisor terminal of {group}?" (task 2889), the group row
 /// menu's own one question: **Return cancels**, since what it closes cannot
 /// be brought back, and the button that does it is the destructive one.
-pub fn close_supervisor(name: &str, tr: &dyn Fn(&str) -> String) -> Question {
+/// `also_closes` is how many panes it opened close with it (task 3491); the
+/// sentence says so, because they are not asked about one by one.
+pub fn close_supervisor(name: &str, also_closes: usize, tr: &dyn Fn(&str) -> String) -> Question {
+    let body = match also_closes {
+        0 => tr(msg::CLOSE_SUPERVISOR_BODY),
+        1 => tr(msg::CLOSE_SUPERVISOR_BODY_ONE),
+        n => fill(&tr(msg::CLOSE_SUPERVISOR_BODY_MANY), &n.to_string()),
+    };
     Question {
         main: fill(&tr(msg::CLOSE_SUPERVISOR_MAIN), name),
-        body: tr(msg::CLOSE_SUPERVISOR_BODY),
+        body,
         buttons: vec![tr(msg::CLOSE_SUPERVISOR), tr(msg::CANCEL)],
         default: 1,
         warning: true,
@@ -171,11 +184,23 @@ mod tests {
     /// Return and the button that closes it marked as the destructive one.
     #[test]
     fn closing_the_supervisor_says_no_on_return() {
-        let q = close_supervisor("web-app", &same);
+        let q = close_supervisor("web-app", 0, &same);
         assert_eq!(q.main, "Close the supervisor terminal of web-app?");
         assert_eq!(q.body, msg::CLOSE_SUPERVISOR_BODY);
         assert_eq!(q.buttons, vec!["Close Supervisor", "Cancel"]);
         assert_eq!((q.default, q.warning), (1, true));
+    }
+
+    /// Task 3491: the panes that close with it are named by their number,
+    /// with the one and the many said apart.
+    #[test]
+    fn closing_the_supervisor_says_how_many_panes_go_with_it() {
+        let one = close_supervisor("web-app", 1, &same);
+        assert_eq!(one.body, msg::CLOSE_SUPERVISOR_BODY_ONE);
+        assert!(!one.body.contains("{}"), "the count is filled in");
+        let three = close_supervisor("web-app", 3, &same);
+        assert_eq!(three.body, fill(msg::CLOSE_SUPERVISOR_BODY_MANY, "3"));
+        assert!(!three.body.contains("{}"));
     }
 
     #[test]

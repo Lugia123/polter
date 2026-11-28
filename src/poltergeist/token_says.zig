@@ -876,7 +876,7 @@ test "usage: a task's panel, joined and left, adds up through the same path the 
     // panel that writes it.
     var panel = Tasks.init(testing.allocator, .{});
     defer panel.deinit();
-    const id = try panel.create("build", "ship it", .other);
+    const id = try panel.createLegacy("build", "ship it", .other);
     try panel.join(id, "开发", "worker-dev", 0x11, "codex aaaa1111", 100, true);
     try panel.join(id, "审核", "worker-review", 0x22, "claude-code bbbb2222", 150, false);
     try panel.leave(id, "审核", 300);
@@ -912,7 +912,7 @@ test "usage: a task's panel, joined and left, adds up through the same path the 
     // and no readings -- `Tasks.membersOf`'s implicit member -- and every
     // stretch of it is unknown. Not a panic, and not an empty reply.
     {
-        const solo = try panel.create("build", "alone", .other);
+        const solo = try panel.createLegacy("build", "alone", .other);
         try panel.assign(solo, 0x33);
         const one = try taskTotals(a, panel.get(solo).?, &readings, 400);
         // A task with no squad has no spans at all, so no rows: the usage of

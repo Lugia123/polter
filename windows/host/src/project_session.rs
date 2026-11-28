@@ -96,6 +96,9 @@ struct Found {
     /// Tabs that are no longer anywhere.
     gone: Vec<TabId>,
     terminals: Vec<(PageId, Vec<String>)>,
+    /// The snapshot names of the panes the project's supervisor opened
+    /// (task 3491), for the file's `opened_by_supervisor`.
+    opened: std::collections::BTreeSet<String>,
 }
 
 thread_local! {
@@ -269,6 +272,7 @@ fn screen_of(
     let mut frames = BTreeMap::new();
     let mut gone = Vec::new();
     let mut terminals = Vec::new();
+    let mut opened = std::collections::BTreeSet::new();
     for (tab, page) in bound {
         let Some((frame, index, selected)) = tabs::locate_tab(*tab) else {
             gone.push(*tab);
@@ -282,6 +286,7 @@ fn screen_of(
         let behind: Vec<Option<String>> = panes.iter().map(crate::project_ui::LeafPane::terminal).collect();
         pages::fill_agents(&mut root, &behind, &agent_of);
         pages::mark_workers(&mut root, &behind, supervisor, &worker_of);
+        pages::mark_opened(&mut root, &behind, supervisor, &opened_by, &mut opened);
         pages::mark_seats(&mut root, &behind, group, steward.as_deref());
         terminals.push((*page, behind.into_iter().flatten().collect()));
         let token = frame.0 as isize;
@@ -295,7 +300,7 @@ fn screen_of(
             }
         }
     }
-    (Screen { live, frames, keeping_front }, Found { gone, terminals })
+    (Screen { live, frames, keeping_front }, Found { gone, terminals, opened })
 }
 
 /// What the core's last snapshot says of who is in `terminal` (`who`);
@@ -310,6 +315,12 @@ fn who_of<R>(terminal: &str, f: impl FnOnce(&polter_control_room::snapshot::Who)
 /// The supervisor `terminal` was opened for as a worker (`who.worker_of`).
 fn worker_of(terminal: &str) -> Option<String> {
     who_of(terminal, |w| w.worker_of.clone()).flatten()
+}
+
+/// The terminal whose agent opened `terminal` (`who.opened_by`), worker or
+/// plain terminal alike (task 3491).
+fn opened_by(terminal: &str) -> Option<String> {
+    who_of(terminal, |w| w.opened_by.clone()).flatten()
 }
 
 /// Who is in `terminal`, as a save writes it (task 1800): not known when
@@ -350,7 +361,7 @@ fn save(file: &Path, keeping_front: bool, capture: bool) -> Result<(), String> {
     let in_use = names_in_use(&pages, &snaps);
     let mut alloc = project::Allocator::new(next, in_use.iter().map(String::as_str));
     let (screen, found) = screen_of(&bound, &snaps, &mut alloc, capture, keeping_front, supervisor.as_deref(), group.as_deref());
-    let (after, snapshot) = pages.saving(&name, wall_secs(), group, color, Some(alloc.next), &screen);
+    let (after, snapshot) = pages.saving(&name, wall_secs(), group, color, Some(alloc.next), &screen, &found.opened);
 
     project::write_file(file, &snapshot, WriteKind::Save).map_err(|e| e.to_string())?;
     // After the write, so a failed write leaves the previous save's
@@ -539,7 +550,7 @@ fn save_as_for(file: &Path, chosen: &[(HWND, TabId)], name: String, kind: WriteK
     if screen.live.is_empty() {
         return Err("that tab no longer exists".to_string());
     }
-    let (after, snapshot) = pages.saving(&name, wall_secs(), group.clone(), color, Some(alloc.next), &screen);
+    let (after, snapshot) = pages.saving(&name, wall_secs(), group.clone(), color, Some(alloc.next), &screen, &found.opened);
     project::write_file(file, &snapshot, kind).map_err(|e| e.to_string())?;
     let pruned = project::prune_scrollback_dir(&snaps, &after.scrollback_names());
     // process-wide: a project is tabs of any number of windows
@@ -910,6 +921,7 @@ pub fn take_out(tab: TabId) -> Result<(), String> {
             color: p.color,
             windows: p.pages.file_windows(),
             next_scrollback: p.next_scrollback,
+            opened_by_supervisor: p.pages.opened_names(),
         };
         let keep = p.pages.scrollback_names();
         let none_open = p.tabs.is_empty();

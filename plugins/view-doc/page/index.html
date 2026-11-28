@@ -1,0 +1,413 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Document</title>
+<!--
+  The `view-doc` plugin's preview page (task 3498, batch 1).
+
+  **Read-only, and it says so by what it calls.** The page uses `info`,
+  `read` and `look` -- three of the bridge's eight calls -- and never
+  `propose`, `dirty`, `readRel` or `openPath`. The manifest declares neither
+  `edits` nor `hands_edit_to`.
+
+  **The bytes come from `window.polter`, not from a URL.** `read(offset,
+  length)` answers base64 of a span of the ticket's own file, through the
+  core's `files_resolve`. The two builds under `vendor/` are the official
+  npm tarballs' own files, pinned by sha256 in `tools/build-view-doc/
+  source.json`; neither fetches anything at runtime.
+
+  **A document is untrusted, and the DOM it produces is treated as such.**
+  docx-preview turns the package's relationships into `<img>`/`<a>` nodes,
+  and a crafted `.docx` can name an external target there. So the render
+  happens **into a detached tree**, and before it is attached every element
+  is passed through `sanitize`: `<script>`, `<iframe>`, `<object>`,
+  `<embed>`, `<link>`, `<meta>` are removed; every `on*` attribute is
+  removed; and `src`/`href`/`srcset` survive only when they are a `data:`
+  URL or a `#` anchor. `useBase64URL: true` is what makes the document's own
+  images `data:` URLs in the first place. The page's policy (`img-src 'self'
+  data:`, `connect-src 'none'`) is the second line, not the only one: a
+  removed attribute makes no request at all.
+
+  **Its Blobs are local bytes, not platform reads.** The host's plugin-page
+  content rule list blocks every URL but the page's own schemes, and WebKit
+  applies it to `Blob`/`FileReader` too (`NotReadableError: The I/O read
+  operation failed.`, measured in the app's own WKWebView). `local-blob.js`
+  is loaded before the vendor scripts and replaces those two APIs **in this
+  page only** with a holder for bytes the page already has: an ArrayBuffer
+  or a `data:` URL, never a `blob:` URL and never a request. That is what
+  lets docx-preview's own picture path work without widening the CSP, the
+  host's rule list, or any other plugin. External targets the document
+  names are still stripped and still make no request.
+
+  **Macros do not run.** This is a JavaScript renderer of the document's
+  XML; a `.docm` is read as its parts, and its vbaProject is never executed.
+  What the page cannot promise is Word's own layout: headers, footers and
+  notes are drawn, but tables, columns and fields are as good as HTML can
+  make them, and the page says so rather than claiming Word's own picture.
+
+  **The limit is before the read**, the same shape as the other two: the
+  file is held whole because a zip cannot be parsed from a prefix, so
+  `info.size` is checked against `MAX_BYTES` before the first `read`.
+-->
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; display: flex; flex-direction: column;
+    font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
+    font-size: var(--size-body, 13px);
+    background: var(--well, Canvas); color: var(--text, CanvasText);
+  }
+  header {
+    flex: 0 0 auto; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+    padding: 6px 10px; border-bottom: 1px solid var(--line, rgba(128,128,128,.3));
+    color: var(--text-secondary, inherit);
+  }
+  header .name { color: var(--text, CanvasText); font-weight: 600; }
+  header .meta { font-variant-numeric: tabular-nums; }
+  header .spacer { margin-left: auto; }
+  header .badge {
+    border: 1px solid var(--line, rgba(128,128,128,.4));
+    border-radius: var(--radius-card, 4px); padding: 0 5px;
+    color: var(--text-tertiary, inherit); font-size: .85em;
+  }
+  .hint { color: var(--text-tertiary, inherit); font-size: .85em; }
+
+  main { flex: 1 1 auto; min-height: 0; overflow: auto; }
+
+  .notice {
+    margin: 8px 12px; padding: 8px 10px;
+    border: 1px solid var(--line, rgba(128,128,128,.3));
+    border-radius: var(--radius-card, 4px);
+    background: var(--panel, transparent); color: var(--text-secondary, inherit);
+  }
+  .notice.problem { color: var(--problem, #c0392b); }
+  .empty { padding: 16px 12px; color: var(--text-tertiary, inherit); }
+  body.refused header { display: none; }
+  body.refused main { align-items: center; justify-content: center; }
+  .refusal { padding: 24px; text-align: center; color: var(--text-secondary, inherit); }
+
+  /* docx-preview draws pages with its own classes and inline styles; this
+     container only gives them a readable width and a page-ish gap. */
+  .document { padding: 12px; }
+  .document .docx-wrapper { background: transparent; padding: 0; }
+  .document .docx-wrapper > section.docx {
+    box-shadow: 0 0 0 1px var(--line, rgba(128,128,128,.3));
+    margin-bottom: 14px;
+  }
+  @media (prefers-color-scheme: dark) {
+    /* Excel-like white paper on a dark window is what Word's own PDF does;
+       this page keeps the paper white rather than inverting a document. */
+    .document .docx-wrapper > section.docx { background: #fff; color: #111; }
+  }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <span class="name" id="name">&nbsp;</span>
+  <span class="badge" id="badge"></span>
+  <span class="meta" id="meta"></span>
+  <span class="spacer"></span>
+  <span class="hint" id="hint"></span>
+</header>
+<main>
+  <div class="notice" id="notice" hidden></div>
+  <div class="document" id="document" hidden></div>
+  <div class="empty" id="empty"></div>
+</main>
+
+<script src="local-blob.js"></script>
+<script src="vendor/jszip.min.js"></script>
+<script src="vendor/docx-preview.min.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // The host's own ceiling on one `read` (PreviewRoutes.readMax, both hosts).
+  var READ_MAX = 4 * 1024 * 1024;
+
+  // **Past this the page says so and reads nothing.** A docx is a zip and
+  // cannot be rendered from a prefix, so the whole file is held; this bound
+  // is what keeps that from being an unbounded promise.
+  var MAX_BYTES = 16 * 1024 * 1024;
+
+  var FORBIDDEN = ["script", "iframe", "frame", "frameset", "object", "embed", "link", "meta", "base"];
+  var URL_ATTRS = ["src", "href", "xlink:href", "poster", "data", "action", "formaction"];
+  var SRC_ATTRS = ["srcset", "imagesrcset"];
+
+  var strings = {
+    en: {
+      loading: "Reading the document…",
+      empty: "This file is empty.",
+      notFile: "This is not a file, so there is no document to show here.",
+      tooLarge: "This file is {Size}, which is more than the {Limit} this preview will read.",
+      refused: "The preview could not be shown: {Why}",
+      noBridge: "This page was opened without the preview bridge, so the file cannot be read.",
+      unreadable: "This document could not be read: {Why}",
+      rendered: "layout follows what HTML can show; not a page-for-page copy of Word",
+      pages: "pages",
+      size: "size",
+      macros: "macros are not run"
+    },
+    "zh-Hans": {
+      loading: "正在读取文档…",
+      empty: "这个文件是空的。",
+      notFile: "这不是文件，没有可以显示的文档。",
+      tooLarge: "这个文件有 {Size}，超过预览会读取的 {Limit}。",
+      refused: "没法显示这份预览：{Why}",
+      noBridge: "这个页面没有带着预览桥打开，所以读不到文件。",
+      unreadable: "没法读取这个文档：{Why}",
+      rendered: "版面是 HTML 能显示的样子，不是 Word 的逐页复制",
+      pages: "页",
+      size: "大小",
+      macros: "宏不会执行"
+    }
+  };
+  var lang = (navigator.language || "en").toLowerCase();
+  var L = strings[lang.indexOf("zh") === 0 ? "zh-Hans" : "en"];
+  function say(key, vars) {
+    var s = L[key] || strings.en[key] || key;
+    if (!vars) return s;
+    for (var k in vars) s = s.split("{" + k + "}").join(vars[k]);
+    return s;
+  }
+
+  var el = {
+    name: document.getElementById("name"),
+    badge: document.getElementById("badge"),
+    meta: document.getElementById("meta"),
+    hint: document.getElementById("hint"),
+    notice: document.getElementById("notice"),
+    document: document.getElementById("document"),
+    empty: document.getElementById("empty")
+  };
+
+  function bytes(n) {
+    if (typeof n !== "number" || !isFinite(n)) return "";
+    var units = ["B", "KB", "MB", "GB"], i = 0, v = n;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (i === 0 ? v : v.toFixed(v < 10 ? 1 : 0)) + " " + units[i];
+  }
+
+  function failed(why) {
+    el.document.hidden = true;
+    el.empty.className = "notice problem";
+    el.empty.textContent = say("refused", { Why: String(why) });
+  }
+
+  // ---- Reading -----------------------------------------------------------
+
+  function base64Bytes(b64) {
+    var raw = atob(b64), out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+
+  function join(parts, total) {
+    var out = new Uint8Array(total), at = 0;
+    for (var i = 0; i < parts.length; i++) { out.set(parts[i], at); at += parts[i].length; }
+    return out;
+  }
+
+  async function readAll(size) {
+    var parts = [], pos = 0, total = 0;
+    while (pos < size) {
+      var want = Math.min(READ_MAX, size - pos);
+      var answer = await window.polter.read(pos, want);
+      if (!answer || typeof answer.base64 !== "string") throw "the file could not be read";
+      var chunk = base64Bytes(answer.base64);
+      if (chunk.length === 0) break;
+      parts.push(chunk); total += chunk.length; pos += chunk.length;
+      if (chunk.length < want) break;
+    }
+    return join(parts, total);
+  }
+
+  // ---- Sanitising --------------------------------------------------------
+
+  /// Whether a URL is one this page will keep: the document's own inline
+  /// data, or a place inside the same page. Everything else -- http, https,
+  /// file, javascript, a protocol-relative `//host` -- is removed.
+  function safeURL(value) {
+    var s = String(value == null ? "" : value).trim();
+    if (s === "") return false;
+    var lower = s.toLowerCase();
+    if (lower.indexOf("data:") === 0) return true;
+    if (s.charAt(0) === "#") return true;
+    return false;
+  }
+
+  function sanitize(root) {
+    // The list is taken first: removing a node while walking `querySelectorAll`
+    // would leave the walk holding a stale tree.
+    var forbidden = [];
+    for (var i = 0; i < FORBIDDEN.length; i++) {
+      var found = root.querySelectorAll(FORBIDDEN[i]);
+      for (var j = 0; j < found.length; j++) forbidden.push(found[j]);
+    }
+    for (var k = 0; k < forbidden.length; k++) {
+      if (forbidden[k].parentNode) forbidden[k].parentNode.removeChild(forbidden[k]);
+    }
+
+    var all = root.querySelectorAll("*");
+    for (var n = 0; n < all.length; n++) {
+      var node = all[n];
+      var attrs = [];
+      for (var a = 0; a < node.attributes.length; a++) attrs.push(node.attributes[a].name);
+      for (var b = 0; b < attrs.length; b++) {
+        var name = attrs[b].toLowerCase();
+        var value = node.getAttribute(attrs[b]);
+        if (name.indexOf("on") === 0) {
+          node.removeAttribute(attrs[b]);
+          continue;
+        }
+        var isURL = URL_ATTRS.indexOf(name) >= 0;
+        var isSet = SRC_ATTRS.indexOf(name) >= 0;
+        if ((isURL || isSet) && !safeURL(value)) {
+          node.removeAttribute(attrs[b]);
+        }
+      }
+    }
+    return root;
+  }
+
+  // ---- Rendering ---------------------------------------------------------
+
+  async function render(data) {
+    // **Detached trees**: the document is built where nothing can load, then
+    // sanitised, and only then attached. A page that attached first would
+    // have already made the requests its sanitiser is about to remove.
+    var bodyHost = document.createElement("div");
+    var styleHost = document.createElement("div");
+
+    // **The bytes, not a Blob.** The host's plugin-page content rule list
+    // blocks every URL but its own schemes, and WebKit puts Blob/FileReader
+    // reads on that path: under the rule list, `new Blob([data])` fails with
+    // `NotReadableError: The I/O read operation failed.` (measured in the
+    // app's own WKWebView, 2026-11-27, #3502). JSZip takes an ArrayBuffer or
+    // Uint8Array directly and then never asks FileReader for the zip.
+    //
+    // **Pictures are handled by `local-blob.js`, loaded before the vendor
+    // scripts.** docx-preview creates a Blob per embedded image and reads it
+    // with FileReader; that file is a pure-JS byte holder for exactly those
+    // blobs, so the image becomes a `data:` URL without any `blob:`, any
+    // network request, or any host rule change. The CSP still names data: as
+    // the only image shape and still forbids the network.
+    await docx.renderAsync(data, bodyHost, styleHost, {
+      className: "docx",
+      inWrapper: true,
+      breakPages: true,
+      ignoreWidth: false,
+      ignoreHeight: false,
+      ignoreFonts: false,
+      renderHeaders: true,
+      renderFooters: true,
+      renderFootnotes: true,
+      renderEndnotes: true,
+      renderChanges: false,
+      // **Data URLs, never blob: URLs.** Both hosts' plugin-page policy is
+      // `img-src 'self' data:`; an object URL would be refused by the engine
+      // after this page had already built it.
+      useBase64URL: true
+    });
+
+    sanitize(bodyHost);
+    sanitize(styleHost);
+
+    el.document.textContent = "";
+    while (styleHost.firstChild) el.document.appendChild(styleHost.firstChild);
+    while (bodyHost.firstChild) el.document.appendChild(bodyHost.firstChild);
+  }
+
+  async function applyLook() {
+    if (!window.polter || typeof window.polter.look !== "function") return;
+    try {
+      var look = await window.polter.look();
+      var root = document.documentElement.style;
+      if (look && look.colours) {
+        var c = look.colours;
+        if (c.text) root.setProperty("--text", c.text);
+        if (c.text_secondary) root.setProperty("--text-secondary", c.text_secondary);
+        if (c.text_tertiary) root.setProperty("--text-tertiary", c.text_tertiary);
+        if (c.well) root.setProperty("--well", c.well);
+        if (c.panel) root.setProperty("--panel", c.panel);
+        if (c.line) root.setProperty("--line", c.line);
+        if (c.problem) root.setProperty("--problem", c.problem);
+      }
+      if (look && look.font) {
+        if (look.font.ui) root.setProperty("--font-ui", '"' + look.font.ui + '", system-ui, sans-serif');
+        if (look.font.mono) root.setProperty("--font-mono", '"' + look.font.mono + '", monospace');
+      }
+      if (look && look.size) {
+        var body = look.size.body, min = look.size.min;
+        var size = typeof min === "number" ? Math.max(body || min, min) : body;
+        if (typeof size === "number") root.setProperty("--size-body", size + "px");
+      }
+      if (look && look.radius && typeof look.radius.card === "number") {
+        root.setProperty("--radius-card", look.radius.card + "px");
+      }
+    } catch (e) { /* tokens are a courtesy; the document is the job. */ }
+  }
+
+  async function run() {
+    var polter = window.polter;
+    if (!polter || typeof polter.info !== "function" || typeof polter.read !== "function") {
+      el.empty.className = "notice problem";
+      el.empty.textContent = say("noBridge");
+      return;
+    }
+    if (typeof docx === "undefined" || typeof JSZip === "undefined") {
+      el.empty.className = "notice problem";
+      el.empty.textContent = say("unreadable", { Why: "the document library did not load" });
+      return;
+    }
+    applyLook();
+    el.hint.textContent = say("rendered") + " · " + say("macros");
+    el.empty.textContent = say("loading");
+
+    var info;
+    try { info = await polter.info(); } catch (why) { return failed(why); }
+    if (!info || typeof info !== "object") return failed("the file could not be described");
+    el.name.textContent = info.name || "";
+    if (info.kind !== "file") {
+      document.body.classList.add("refused");
+      el.empty.className = "refusal";
+      el.empty.textContent = say("notFile");
+      return;
+    }
+    el.badge.textContent = (info.name || "").split(".").pop().toUpperCase();
+
+    // **Before the first read.**
+    if (typeof info.size === "number" && info.size > MAX_BYTES) {
+      el.empty.className = "notice";
+      el.empty.textContent = say("tooLarge", { Size: bytes(info.size), Limit: bytes(MAX_BYTES) });
+      el.meta.textContent = bytes(info.size);
+      return;
+    }
+    if (info.size === 0) { el.empty.textContent = say("empty"); return; }
+
+    var data;
+    try { data = await readAll(info.size); } catch (why) { return failed(why); }
+
+    try { await render(data); }
+    catch (why) {
+      el.empty.className = "notice problem";
+      el.empty.textContent = say("unreadable", { Why: String(why && why.message ? why.message : why) });
+      return;
+    }
+
+    el.empty.textContent = "";
+    el.document.hidden = false;
+    el.meta.textContent = (typeof info.size === "number" ? bytes(info.size) : "");
+    var pages = el.document.querySelectorAll("section.docx").length;
+    if (pages > 0) el.meta.textContent += (el.meta.textContent ? " · " : "") + pages + " " + say("pages");
+  }
+
+  run();
+})();
+</script>
+</body>
+</html>

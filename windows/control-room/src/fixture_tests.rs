@@ -782,6 +782,41 @@ fn a_rows_supervisor_is_the_one_the_core_named() {
     assert!(matches!(snapshot::decode(&without), Err(DecodeError::Field(f)) if f.ends_with(".steward")));
 }
 
+/// Task 3491: the panes that close with a supervisor are the core's, and a
+/// core before it said so leaves the row saying none.
+#[test]
+fn a_rows_panes_that_close_with_its_supervisor_are_the_cores() {
+    let s = snapshot::decode(FIXTURE).unwrap();
+    let l = List::from_snapshot(&s);
+    assert_eq!(l.row("web-app").unwrap().also_closes, vec!["0x00000000000000b1".to_string()]);
+    // A supervisor with no panes of its own, and one with none to start:
+    // empty, which closes it alone.
+    assert!(l.row("notes").unwrap().also_closes.is_empty());
+    assert!(l.row("billing").unwrap().also_closes.is_empty());
+
+    let block = "        \"also_closes\": [\n          \"0x00000000000000b1\"\n        ],\n";
+    assert_eq!(FIXTURE.matches(block).count(), 2);
+    let old = FIXTURE.replace(block, "");
+    let s = snapshot::decode(&old).unwrap();
+    let web = s.groups.iter().find(|g| g.name == "web-app").unwrap();
+    assert!(web.supervisor.as_ref().unwrap().also_closes.is_empty());
+    assert!(List::from_snapshot(&s).row("web-app").unwrap().also_closes.is_empty());
+}
+
+/// Task 3491: after the question is answered, what closes is what the
+/// question named **and** the core still says is the supervisor's -- the
+/// order of the question's list kept, and nothing added.
+#[test]
+fn what_closes_after_yes_is_what_the_question_named_and_the_core_still_says() {
+    use crate::list::still_closing;
+    let named = ["a".to_string(), "b".to_string(), "c".to_string()];
+    assert_eq!(still_closing(&named, &["c".to_string(), "b".to_string()]), vec!["b".to_string(), "c".to_string()]);
+    // Handed over, held, shielded or gone while the box was up: not closed.
+    assert_eq!(still_closing(&named, &[]), Vec::<String>::new());
+    // A pane that appeared after the question was asked is not closed on it.
+    assert_eq!(still_closing(&named, &["d".to_string()]), Vec::<String>::new());
+}
+
 // -- the selection's life -----------------------------------------------------------
 
 #[test]
@@ -980,6 +1015,7 @@ fn who_the_core_says_is_in_a_terminal_is_read_as_one_of_three_and_never_guessed(
             cli: Some("claude-code".into()),
             session: Some("s".into()),
             worker_of: Some("0x00000000000000a1".into()),
+            opened_by: Some("0x00000000000000a1".into()),
         }
     );
     assert_eq!(who("0x00000000000000a2").role.as_deref(), Some(""));
@@ -996,7 +1032,7 @@ fn who_the_core_says_is_in_a_terminal_is_read_as_one_of_three_and_never_guessed(
     assert!(snapshot::decode(&odd).is_err());
 
     // A core from before it said this: nothing, not a made-up "unknown".
-    let block = "      \"who\": {\n        \"is\": \"none\",\n        \"role\": null,\n        \"cli\": null,\n        \"launcher\": null,\n        \"launcher_name\": null,\n        \"session\": null,\n        \"worker_of\": null\n      },\n";
+    let block = "      \"who\": {\n        \"is\": \"none\",\n        \"role\": null,\n        \"cli\": null,\n        \"launcher\": null,\n        \"launcher_name\": null,\n        \"session\": null,\n        \"worker_of\": null,\n        \"opened_by\": null\n      },\n";
     assert!(FIXTURE.contains(block), "the fixture no longer writes the block this test cuts");
     let before = snapshot::decode(&FIXTURE.replacen(block, "", 1)).unwrap();
     assert_eq!(before.terminals.iter().find(|t| t.id == "0x00000000000000c2").unwrap().who, None);

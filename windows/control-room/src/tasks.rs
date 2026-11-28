@@ -51,9 +51,164 @@ pub struct Head {
 pub enum LogLine {
     /// `at` and `who` are null on a line that has none -- the one that says
     /// what came before was merged has no who (API.md §2.0): not drawn.
-    Event { at: Option<String>, who: Option<String>, text: String, last: bool },
+    ///
+    /// `reason`, `conclusion` and `sent` are the record v2 additions
+    /// (`task-records-v2-contract.md` §4.4): the reason a progress report
+    /// gave, the conclusion a close gave, and whether a dispatch line's
+    /// send reached the terminal. **None when the line has none**, which is
+    /// also what an old answer gives -- so an old core draws as it did.
+    Event {
+        at: Option<String>,
+        who: Option<String>,
+        text: String,
+        last: bool,
+        reason: Option<String>,
+        conclusion: Option<String>,
+        sent: Option<bool>,
+    },
     /// "隔了 18 分钟": more than ten minutes between two events.
     Gap { text: String },
+}
+
+/// A task related to this one (`related` in the record v2 contract §4.3):
+/// a number, its title and the state word the core sends. The page draws a
+/// chip and, pressed, opens that task -- it is a way of looking, never a
+/// dependency the panel works out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Related {
+    pub id: u64,
+    pub title: String,
+    pub state: String,
+}
+
+/// One dispatch from the record (`dispatches`, §4.3): who sent what to
+/// which seat, and whether it reached the terminal. `why` is "" on success,
+/// otherwise the refusal's own word.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dispatch {
+    pub at: String,
+    pub who: String,
+    pub seat: String,
+    /// The terminal the dispatch actually went to, as the core recorded it
+    /// then (#3500, contract `dispatches[].target`). **Empty for a record
+    /// from before the key**: the host says "unknown" rather than working
+    /// out a recipient from the task's current owner or the sender.
+    pub target: String,
+    pub text: String,
+    pub sent: bool,
+    pub why: String,
+}
+
+/// One message of the task's own channel (§4.3): the channel is the task's
+/// number, and `said` beside this is the public channel only.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelLine {
+    pub seq: u64,
+    pub at: String,
+    pub who: String,
+    pub text: String,
+}
+
+/// One answer's page of a task channel (#3500): what the host merges into
+/// the pages it already has.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelPage {
+    /// The core's three readings (§4.3). `None` is an answer from before
+    /// the key existed; `false` is "not yours to see" and carries no
+    /// messages, which is not the same as an empty channel.
+    pub visible: Option<bool>,
+    /// Oldest first, as the core sends it.
+    pub entries: Vec<ChannelLine>,
+    /// Whether there is older still, for the page just asked for.
+    pub more: bool,
+}
+
+/// The open task's channel, every page read so far -- the Windows host's
+/// `TaskPage` and the macOS host's feed both hold one.
+///
+/// **The order is the core's; nothing sorts here.** A page is oldest first,
+/// an older page goes in front of everything already read, and a newest
+/// page fills in at the end. Duplicates at a page boundary are dropped by
+/// `seq` -- the core may hand the same message twice when a page lands on
+/// it.
+///
+/// **A page for another task is dropped**: an answer may arrive after the
+/// person opened a different task, and merging it into the new one's
+/// history would show two tasks' messages as one. `reset` is the caller
+/// saying which task is open now.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ChannelPages {
+    /// The task these pages belong to; none before anything was read.
+    pub task: Option<u64>,
+    pub entries: Vec<ChannelLine>,
+    /// Whether the page draws its "older" control.
+    pub more: bool,
+    /// An older page said there is nothing older.
+    no_more: bool,
+    /// An older page has been read: from then on `more` is `!no_more`,
+    /// not the newest page's own answer.
+    older_loaded: bool,
+}
+
+impl ChannelPages {
+    /// The task open now: a different one starts with no pages.
+    pub fn reset(&mut self, task: Option<u64>) {
+        if self.task == task {
+            return;
+        }
+        self.task = task;
+        self.entries.clear();
+        self.more = false;
+        self.no_more = false;
+        self.older_loaded = false;
+    }
+
+    /// Keep `page`, read for `task`. `older` says the page was asked for
+    /// with `channel_before`; a page for another task, or one from a core
+    /// before this key existed, changes nothing.
+    pub fn merge(&mut self, task: Option<u64>, page: ChannelPage, older: bool) {
+        if task != self.task {
+            return;
+        }
+        match page.visible {
+            Some(true) => {}
+            // Not yours to see: the messages are empty, and there is no
+            // "older" to ask for. The page still says why (the host draws
+            // its own sentence).
+            Some(false) => {
+                self.entries.clear();
+                self.more = false;
+                // Not "the history ended": the history was never readable.
+                // If access comes back, the first new page starts afresh.
+                self.no_more = false;
+                self.older_loaded = false;
+                return;
+            }
+            // A core before `channel_visible`: nothing to merge.
+            None => return,
+        }
+        if older {
+            self.older_loaded = true;
+            if !page.more {
+                self.no_more = true;
+            }
+            // Oldest first, in front: the page first, then what is already
+            // here that it did not repeat.
+            let mut merged = page.entries;
+            let have: std::collections::HashSet<u64> = merged.iter().map(|m| m.seq).collect();
+            merged.extend(self.entries.iter().filter(|e| !have.contains(&e.seq)).cloned());
+            self.entries = merged;
+        } else {
+            // A newest page fills in at the end; what is already here stays
+            // (a boundary message appears on both pages).
+            for e in page.entries {
+                if !self.entries.iter().any(|c| c.seq == e.seq) {
+                    self.entries.push(e);
+                }
+            }
+        }
+        self.more = if self.older_loaded { !self.no_more } else { page.more };
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,8 +289,36 @@ pub struct TokensDetail {
 /// What the open task shows under its line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Detail {
+    /// Whether the answer carries the record v2 keys at all. **Not from
+    /// the contract**: it is this build reading the answer. A core before
+    /// record v2 sends none of them, and the page is drawn exactly as it
+    /// was -- while a v2 core says `body_source:"legacy"` for an old task
+    /// and that task *does* get the new sections, each saying what its
+    /// record does not have (§4.3, §4.5).
+    pub record_v2: bool,
     pub body_title: String,
     pub body: String,
+    /// `"task"` -- the body is the task's own stored text -- or
+    /// `"legacy"` -- an old task, whose body is the compatible display the
+    /// core builds (the first public message that named it, else its
+    /// title). **The core says which**; the host never compares body with
+    /// title to guess.
+    pub body_source: String,
+    pub acceptance_title: String,
+    pub acceptance: String,
+    /// The creator's display name; "" for an old task.
+    pub creator: String,
+    pub related: Vec<Related>,
+    pub dispatch_title: String,
+    pub dispatches: Vec<Dispatch>,
+    pub channel_title: String,
+    pub channel: Vec<ChannelLine>,
+    /// `Some(false)` is the core saying "you cannot see this task's
+    /// channel" -- which is not the same as an empty channel. **None is
+    /// an answer from a core before this key existed**: the section is not
+    /// drawn, rather than being called invisible.
+    pub channel_visible: Option<bool>,
+    pub channel_more: bool,
     pub log_title: String,
     pub log: Vec<LogLine>,
     pub said_title: String,
@@ -236,10 +419,22 @@ impl Tasks {
 /// box (API.md §2.2; #2083: **the core filters**, asked at every change).
 /// `selected` is the one the arrow keys are on: what Enter's hint speaks of,
 /// "fold" for the open one and "open" for another.
-pub fn request(group: &str, open_task: Option<u64>, closed: bool, filter: Option<&str>, selected: Option<u64>) -> String {
+pub fn request(
+    group: &str,
+    open_task: Option<u64>,
+    closed: bool,
+    filter: Option<&str>,
+    selected: Option<u64>,
+    channel_before: Option<u64>,
+    channel_limit: Option<u64>,
+) -> String {
     let open = open_task.map_or(String::new(), |n| format!(r#","open_task":{n}"#)) + &selected.map_or(String::new(), |n| format!(r#","selected":{n}"#));
     let typed = filter.map_or(String::new(), |f| format!(r#","filter":{}"#, json::quote(f)));
-    format!(r#"{{"page":"tasks","group":{}{},"closed":{}{}}}"#, json::quote(group), open, closed, typed)
+    // §4.1: the channel page's cursor and size. Both are only sent while
+    // paging an open task's channel; an ordinary ask leaves them out.
+    let page = channel_before.map_or(String::new(), |n| format!(r#","channel_before":{n}"#))
+        + &channel_limit.map_or(String::new(), |n| format!(r#","channel_limit":{n}"#));
+    format!(r#"{{"page":"tasks","group":{}{},"closed":{}{}{}}}"#, json::quote(group), open, closed, typed, page)
 }
 
 fn hint(r: &mut Reader, v: &Value, path: &str) -> Hint {
@@ -267,6 +462,33 @@ fn optional_object<'a>(r: &mut Reader, v: &'a Value, path: &str, key: &str) -> O
     }
 }
 
+// The record v2 keys (§4.5: always written by the core; but an answer from
+// a core older than this build has none of them, and **that is compatible,
+// not an error** -- an absent key reads as its empty value and is not put
+// in `missing`). A key that is there and of another kind is still said.
+
+fn added_text(r: &mut Reader, v: &Value, path: &str, key: &str) -> String {
+    match v.get(key) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::Str(s)) => s.clone(),
+        Some(_) => {
+            r.miss(join(path, key));
+            String::new()
+        }
+    }
+}
+
+fn added_bool(r: &mut Reader, v: &Value, path: &str, key: &str) -> Option<bool> {
+    match v.get(key) {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => {
+            r.miss(join(path, key));
+            None
+        }
+    }
+}
+
 fn detail(r: &mut Reader, v: &Value, path: &str) -> Detail {
     let lp = join(path, "log");
     let log = r.list(v, path, "log").iter().enumerate().filter_map(|(i, l)| {
@@ -277,6 +499,11 @@ fn detail(r: &mut Reader, v: &Value, path: &str) -> Detail {
                 who: r.nullable_text(l, &p, "who"),
                 text: r.text(l, &p, "text"),
                 last: r.boolean(l, &p, "last").unwrap_or(false),
+                // §4.4: optional on every line, absent on an old answer.
+                // "" and none are the same fact here: nothing to draw.
+                reason: Some(added_text(r, l, &p, "reason")).filter(|s| !s.is_empty()),
+                conclusion: Some(added_text(r, l, &p, "conclusion")).filter(|s| !s.is_empty()),
+                sent: added_bool(r, l, &p, "sent"),
             }),
             Some(Value::Str(e)) if e == "gap" => {
                 // The core writes every key on every line (API.md §2.0): a
@@ -355,9 +582,89 @@ fn detail(r: &mut Reader, v: &Value, path: &str) -> Detail {
         None => None,
     };
 
+    // Record v2 (§4.3). Absent on an older answer, and read as the legacy
+    // reading: the core before this key existed gave the same compatible
+    // body it still gives for an old task.
+    // `body_source` is the key that says the answer is a record v2 one
+    // (§4.5: every new key is written). **Absent is an older core**, and
+    // then none of the new keys are read at all: the page keeps the shape
+    // it had, and nothing is called "not saved" by a core that never said
+    // it would save it. Present-but-not-words is a v2 answer this build
+    // cannot read, and is said.
+    let record_v2 = match v.get("body_source") {
+        None | Some(Value::Null) => false,
+        Some(Value::Str(_)) => true,
+        Some(_) => {
+            r.miss(join(path, "body_source"));
+            false
+        }
+    };
+    let body_source = if !record_v2 {
+        "legacy".to_string()
+    } else {
+        match r.text(v, path, "body_source").as_str() {
+            "task" => "task".to_string(),
+            "legacy" => "legacy".to_string(),
+            _ => {
+                r.miss(join(path, "body_source"));
+                "legacy".to_string()
+            }
+        }
+    };
+    let rp = join(path, "related");
+    let related = if record_v2 {
+        r.list(v, path, "related").iter().enumerate().filter_map(|(i, x)| {
+            let p = at(&rp, i);
+            Some(Related { id: r.int(x, &p, "id")?, title: r.text(x, &p, "title"), state: r.text(x, &p, "state") })
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    let dp = join(path, "dispatches");
+    let dispatches = if record_v2 {
+        r.list(v, path, "dispatches").iter().enumerate().map(|(i, x)| {
+            let p = at(&dp, i);
+            Dispatch {
+                at: r.text(x, &p, "at"),
+                who: r.text(x, &p, "who"),
+                seat: r.text(x, &p, "seat"),
+                target: added_text(r, x, &p, "target"),
+                text: r.text(x, &p, "text"),
+                sent: r.boolean(x, &p, "sent").unwrap_or(false),
+                why: r.text(x, &p, "why"),
+            }
+        }).collect()
+    } else {
+        Vec::new()
+    };
+    let cp = join(path, "channel");
+    let channel = if record_v2 {
+        r.list(v, path, "channel").iter().enumerate().filter_map(|(i, x)| {
+            let p = at(&cp, i);
+            Some(ChannelLine { seq: r.int(x, &p, "seq")?, at: r.text(x, &p, "at"), who: r.text(x, &p, "who"), text: r.text(x, &p, "text") })
+        }).collect()
+    } else {
+        Vec::new()
+    };
+
     Detail {
+        record_v2,
         body_title: r.text(v, path, "body_title"),
         body: r.text(v, path, "body"),
+        body_source,
+        acceptance_title: if record_v2 { r.text(v, path, "acceptance_title") } else { String::new() },
+        acceptance: if record_v2 { r.text(v, path, "acceptance") } else { String::new() },
+        creator: if record_v2 { r.text(v, path, "creator") } else { String::new() },
+        related,
+        dispatch_title: if record_v2 { r.text(v, path, "dispatch_title") } else { String::new() },
+        dispatches,
+        channel_title: if record_v2 { r.text(v, path, "channel_title") } else { String::new() },
+        channel,
+        // Three readings (§4.3): true, false, and **none** for an answer
+        // that predates the key. `false` means "not yours to see", which is
+        // not "no messages".
+        channel_visible: if record_v2 { r.boolean(v, path, "channel_visible") } else { None },
+        channel_more: if record_v2 { r.boolean(v, path, "channel_more").unwrap_or(false) } else { false },
         log_title: r.text(v, path, "log_title"),
         log,
         said_title: r.text(v, path, "said_title"),
@@ -485,6 +792,11 @@ pub(crate) mod tests {
     pub(crate) const SQUAD: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tasks-squad.json"));
     pub(crate) const FILTER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tasks-filter.json"));
     pub(crate) const NOMATCH: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tasks-nomatch.json"));
+    /// Record v2 (#3499): every key of `task-records-v2-contract.md` §4.3.
+    pub(crate) const V2: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tasks-v2.json"));
+    /// A task from before record v2, as a v2 core answers for it: the
+    /// compatible body, and each section saying what is not recorded.
+    pub(crate) const V2_LEGACY: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/tasks-v2-legacy.json"));
     /// The core's own answers (#2083, 0x1c0de's `polter-artifacts/2083/examples`,
     /// made by TaskPage.zig on fbec483e3 + core-task-page-words.patch).
     pub(crate) const CORE: [&str; 4] = [
@@ -495,9 +807,21 @@ pub(crate) mod tests {
     ];
 
     /// The keys the host does not read, and why.
-    const UNREAD: [(&str, &str); 2] = [
+    const UNREAD: [(&str, &str); 7] = [
         ("later", "a key put in the nulls fixture for no build to know (`make-nulls-fixtures.py`)"),
         ("page", "the request's own word, which the answer repeats"),
+        // Record v2 (§4.5): **absent is an older core**, which is read as
+        // the page before the key existed -- compatible, not missing.
+        // Every other new key is read, and said when it is gone.
+        ("body_source", "absent is an answer from before record v2"),
+        // §4.4: these three are optional on every line, so absent is a
+        // line with none, not a key the answer lost.
+        ("reason", "optional on a log line (§4.4)"),
+        ("conclusion", "optional on a log line (§4.4)"),
+        ("sent", "optional on a log line (§4.4)"),
+        // #3500: dispatches recorded before the key have no terminal; the
+        // page says unknown rather than inventing one.
+        ("target", "absent on a dispatch from before `target`"),
     ];
 
     /// Every key of every fixture taken away, and put to a kind it is not
@@ -510,7 +834,7 @@ pub(crate) mod tests {
         let unread = |p: &str| p.split('.').any(|part| UNREAD.iter().any(|(k, _)| part.split('[').next() == Some(*k)));
         let measure = |s: &str, _: &crate::scene::Style| s.chars().count() as f64 * 7.0;
         let (mut checked, mut unsaid) = (0, Vec::<String>::new());
-        for fixture in [OPEN, CLOSED, NULLS, FILTER, NOMATCH].into_iter().chain(CORE) {
+        for fixture in [OPEN, CLOSED, NULLS, FILTER, NOMATCH, V2, V2_LEGACY].into_iter().chain(CORE) {
             let v = json::parse(fixture).unwrap();
             // Whole, nothing is missing: what is said below is the edit's.
             assert_eq!(decode_value(&v).unwrap().missing, Vec::<String>::new());
@@ -594,12 +918,17 @@ pub(crate) mod tests {
 
     #[test]
     fn the_request_says_the_open_task_only_when_there_is_one() {
-        assert_eq!(request("g", Some(215), false, None, Some(218)), r#"{"page":"tasks","group":"g","open_task":215,"selected":218,"closed":false}"#);
-        assert_eq!(request("web-app", Some(215), false, None, None), r#"{"page":"tasks","group":"web-app","open_task":215,"closed":false}"#);
-        assert_eq!(request("a\"b", None, true, None, None), r#"{"page":"tasks","group":"a\"b","closed":true}"#);
+        assert_eq!(request("g", Some(215), false, None, Some(218), None, None), r#"{"page":"tasks","group":"g","open_task":215,"selected":218,"closed":false}"#);
+        assert_eq!(request("web-app", Some(215), false, None, None, None, None), r#"{"page":"tasks","group":"web-app","open_task":215,"closed":false}"#);
+        assert_eq!(request("a\"b", None, true, None, None, None, None), r#"{"page":"tasks","group":"a\"b","closed":true}"#);
         // #2083: the filter box's words, "" while it is empty.
-        assert_eq!(request("g", None, false, Some(""), None), r#"{"page":"tasks","group":"g","closed":false,"filter":""}"#);
-        assert_eq!(request("g", None, false, Some("批\"量"), None), r#"{"page":"tasks","group":"g","closed":false,"filter":"批\"量"}"#);
+        assert_eq!(request("g", None, false, Some(""), None, None, None), r#"{"page":"tasks","group":"g","closed":false,"filter":""}"#);
+        assert_eq!(request("g", None, false, Some("批\"量"), None, None, None), r#"{"page":"tasks","group":"g","closed":false,"filter":"批\"量"}"#);
+        // §4.1: the channel page's cursor and size, only while paging.
+        assert_eq!(
+            request("g", Some(3500), false, None, Some(3500), Some(4098), Some(30)),
+            r#"{"page":"tasks","group":"g","open_task":3500,"selected":3500,"closed":false,"channel_before":4098,"channel_limit":30}"#
+        );
     }
 
     /// #2083: the closed tasks' line and its key, the strip's right-hand
@@ -810,5 +1139,178 @@ pub(crate) mod tests {
         let d = t.open.iter().find_map(|x| x.detail.as_ref()).unwrap();
         assert_eq!(d.squad.as_ref().map(|s| s.seats.len()), Some(0));
         assert!(t.missing.iter().any(|m| m.ends_with("squad.seats")), "{:?}", t.missing);
+    }
+
+    /// #3500: record v2's keys, read whole (`task-records-v2-contract.md`
+    /// §4.3). `said` is the public channel and `channel` the task's own;
+    /// they are two lists all the way through.
+    #[test]
+    fn record_v2_is_one_answer_with_the_task_channel_and_the_public_mentions_apart() {
+        let t = decode(V2).unwrap();
+        assert!(t.missing.is_empty(), "{:?}", t.missing);
+        let d = t.open.iter().find(|x| x.id == 3500).and_then(|x| x.detail.as_ref()).expect("the open one");
+        assert!(d.record_v2);
+        assert_eq!(d.body_source, "task");
+        assert!(d.body.contains("真实任务原文"));
+        assert_eq!(d.acceptance, "双端都能打开详情；旧任务不出现伪造的原文；频道能往前翻页。");
+        assert_eq!(d.creator, "总管");
+        assert_eq!(d.related.iter().map(|r| (r.id, r.state.as_str())).collect::<Vec<_>>(), [(3499, "open"), (3480, "closed")]);
+        assert_eq!(d.dispatches.len(), 4);
+        assert!(d.dispatches[0].sent && d.dispatches[0].why.is_empty());
+        assert!(!d.dispatches[1].sent && d.dispatches[1].why == "NoAgent");
+        assert_eq!(d.dispatches[1].seat, "测试");
+        // A single-person dispatch has no seat (§3.3): the host names the
+        // owner as the recipient, and the core's line is kept for the pair
+        // to be read by the page.
+        assert!(d.dispatches[2].seat.is_empty() && d.dispatches[2].sent);
+        // The actual terminal travelled with the record: target is what
+        // the page names, and the last dispatch (from before the key) has
+        // none -- unknown, never the current owner.
+        assert_eq!(d.dispatches[0].target, "0x361a");
+        assert_eq!(d.dispatches[1].target, "0x9999");
+        assert_eq!(d.dispatches[2].target, "0xabc1");
+        assert!(d.dispatches[3].target.is_empty() && d.dispatches[3].seat.is_empty());
+        // The channel is the task's own: only its two messages, in seq
+        // order; the public mention is in `said` and nowhere else.
+        assert_eq!(d.channel.iter().map(|c| c.seq).collect::<Vec<_>>(), [4101, 4102]);
+        assert_eq!(d.channel_visible, Some(true));
+        assert!(d.channel_more);
+        assert_eq!(d.said.len(), 1);
+        assert!(d.said[0].text.contains("#3500"));
+        assert!(!d.channel.iter().any(|c| c.text == d.said[0].text));
+        // §4.4: the reason a progress line gave and whether a dispatch
+        // line reached the terminal.
+        let events: Vec<_> = d.log.iter().filter_map(|l| match l {
+            LogLine::Event { reason, sent, .. } => Some((reason.clone(), *sent)),
+            _ => None,
+        }).collect();
+        assert!(events.iter().any(|(r, _)| r.as_deref() == Some("等 3499 冻结契约")));
+        assert_eq!(events.iter().filter(|(_, s)| *s == Some(false)).count(), 1);
+    }
+
+    /// #3500: the same answer with `channel_visible` false is "not yours",
+    /// not "empty", and not none.
+    #[test]
+    fn a_channel_that_is_not_yours_is_a_third_reading() {
+        let t = decode(&V2.replacen("\"channel_visible\": true", "\"channel_visible\": false", 1)).unwrap();
+        let d = t.open.iter().find_map(|x| x.detail.as_ref()).unwrap();
+        assert_eq!(d.channel_visible, Some(false));
+        assert!(t.missing.is_empty());
+    }
+
+    /// #3500: an old task as a v2 core answers for it -- the body is the
+    /// compatible display, and the new sections have nothing recorded. Its
+    /// channel is still the real one from the log.
+    #[test]
+    fn a_v2_legacy_task_says_what_is_not_recorded_and_keeps_its_real_channel() {
+        let t = decode(V2_LEGACY).unwrap();
+        assert!(t.missing.is_empty(), "{:?}", t.missing);
+        let d = t.closed.iter().find_map(|x| x.detail.as_ref()).expect("the closed one");
+        assert!(d.record_v2);
+        assert_eq!(d.body_source, "legacy");
+        assert_eq!(d.acceptance, "");
+        assert!(d.creator.is_empty() && d.dispatches.is_empty() && d.related.is_empty());
+        assert_eq!(d.channel.len(), 2);
+        assert_eq!(d.channel_visible, Some(true));
+        assert!(!d.channel_more);
+    }
+
+    /// #3500: an answer from a core before record v2 carries none of the
+    /// keys, and that is compatibility, not absence -- the page keeps its
+    /// old shape and nothing is said to be missing.
+    #[test]
+    fn a_core_before_record_v2_is_read_as_the_old_page() {
+        let t = decode(OPEN).unwrap();
+        assert!(t.missing.is_empty(), "{:?}", t.missing);
+        let d = t.open.iter().find_map(|x| x.detail.as_ref()).unwrap();
+        assert!(!d.record_v2);
+        assert_eq!(d.channel_visible, None);
+        assert!(d.acceptance.is_empty() && d.dispatches.is_empty() && d.channel.is_empty());
+    }
+
+    // ------------------------------------------------- channel pages
+    // (#3500: the host's merge order, with no host in the test -- the same
+    // cases as the mac host's `ChannelPages` tests.)
+
+    fn line(seq: u64) -> ChannelLine {
+        ChannelLine { seq, at: String::new(), who: String::new(), text: format!("m{seq}") }
+    }
+
+    fn page(seqs: &[u64], more: bool) -> ChannelPage {
+        ChannelPage { visible: Some(true), entries: seqs.iter().copied().map(line).collect(), more }
+    }
+
+    fn seqs(p: &ChannelPages) -> Vec<u64> {
+        p.entries.iter().map(|e| e.seq).collect()
+    }
+
+    /// A page boundary repeats a message on both pages; it is kept once,
+    /// and an older page goes in front of what was already read.
+    #[test]
+    fn a_channel_page_boundary_is_kept_once_and_an_older_page_goes_in_front() {
+        let mut p = ChannelPages::default();
+        p.reset(Some(7));
+        p.merge(Some(7), page(&[5, 6, 7], true), false);
+        assert_eq!(seqs(&p), [5, 6, 7]);
+        assert!(p.more);
+        // Older: [3, 4, 5] -- 5 is on both pages. It goes in front once.
+        p.merge(Some(7), page(&[3, 4, 5], true), true);
+        assert_eq!(seqs(&p), [3, 4, 5, 6, 7]);
+        assert!(p.more);
+        // The oldest page: nothing older. `more` goes false and stays so.
+        p.merge(Some(7), page(&[1, 2, 3], false), true);
+        assert_eq!(seqs(&p), [1, 2, 3, 4, 5, 6, 7]);
+        assert!(!p.more);
+        // A later newest-page answer says there is more; the end already
+        // found is not undone.
+        p.merge(Some(7), page(&[6, 7, 8], true), false);
+        assert_eq!(seqs(&p), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(!p.more);
+    }
+
+    /// New messages arriving between two newest-page reads are added at the
+    /// end; the ones already read are not repeated.
+    #[test]
+    fn new_messages_are_added_at_the_end_of_the_channel() {
+        let mut p = ChannelPages::default();
+        p.reset(Some(7));
+        p.merge(Some(7), page(&[1, 2, 3], false), false);
+        p.merge(Some(7), page(&[2, 3, 4], true), false);
+        assert_eq!(seqs(&p), [1, 2, 3, 4]);
+        assert!(p.more, "the newest page says there is older");
+    }
+
+    /// The person opens another task while a page is on its way: the page
+    /// belongs to the old task and is dropped. A page for the new task
+    /// starts from nothing.
+    #[test]
+    fn a_page_for_a_task_no_longer_open_is_dropped() {
+        let mut p = ChannelPages::default();
+        p.reset(Some(7));
+        p.merge(Some(7), page(&[1, 2, 3], false), false);
+        p.reset(Some(8));
+        assert!(p.entries.is_empty() && !p.more);
+        // The stale answer for 7.
+        p.merge(Some(7), page(&[4, 5], true), true);
+        assert!(p.entries.is_empty(), "stale page merged: {:?}", seqs(&p));
+        // The answer for 8 is kept.
+        p.merge(Some(8), page(&[9, 10], false), false);
+        assert_eq!(seqs(&p), [9, 10]);
+    }
+
+    /// A channel the person may not see is empty with no older control --
+    /// not the same as an empty channel they may see.
+    #[test]
+    fn a_channel_that_is_not_yours_is_empty_with_no_older_control() {
+        let mut p = ChannelPages::default();
+        p.reset(Some(7));
+        p.merge(Some(7), page(&[1, 2], true), false);
+        p.merge(Some(7), ChannelPage { visible: Some(false), entries: Vec::new(), more: false }, false);
+        assert!(p.entries.is_empty() && !p.more);
+        // If access comes back, the first visible page starts afresh rather
+        // than being read as "the history ended".
+        p.merge(Some(7), page(&[0], true), true);
+        assert_eq!(seqs(&p), [0]);
+        assert!(p.more);
     }
 }

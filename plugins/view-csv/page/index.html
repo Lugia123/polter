@@ -1,0 +1,1261 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Table</title>
+<!--
+  The `view-csv` plugin's preview page (task 3498: batch 1 read-only, batch 2
+  cell editing).
+
+  **It shows through `info`/`read`/`look`; when the core allows editing it
+  saves through `propose`/`confirmSave` and marks the tab with `dirty`.**
+  Those are the whole of its reach: it never calls `readRel`, `openPath` or
+  `watch`, never writes bytes, and has no second save path. `edits: true` in
+  the manifest is what lets the core bind the capability; the page still
+  requires `info.can_edit` and `info.editable` before it offers a cell.
+
+  **The bytes come from `window.polter`, not from a URL.** `read(offset,
+  length)` answers base64 of a span of the ticket's own file, and every byte
+  of it went through the core's `files_resolve(token, rel)`, which judges the
+  path against the ticket's scope. This page never builds a path and never
+  fetches one: no `fetch`, no `XMLHttpRequest`, no `<img src>` at a local
+  path. `connect-src 'none'` would stop a request; not making one is why that
+  policy is a second line rather than the only one.
+
+  **Every cell is text.** A value out of the file reaches the DOM through
+  `textContent`, never `innerHTML`: a cell containing `<img src=x>` is
+  characters on the screen, not markup, and there is no second way into the
+  document. That is the same rule `view-markdown` applies to raw HTML.
+
+  **What is decoded is a choice, and the page says whose it is.** A BOM or
+  valid UTF-8 is detected and named; anything else is shown as *unknown* and
+  decoded as windows-1252 until the person picks a label, because guessing
+  GB18030 against Big5 is how a file is both shown wrong and later ruined.
+  The picker is the override, and re-decoding uses the same bytes.
+
+  **The limits are before the read, not after it.** `info.size` is checked
+  against `MAX_BYTES` before a single byte is asked for; a page that read
+  first and complained later would already have spent the memory it is
+  warning about. Reads are chunked at the host's own 4 MiB ceiling, and the
+  number of rows the table will hold and columns it will draw are bounded.
+
+  The lossless scanner is `scan.js` and the editable-scope/save rules are
+  `save-model.js`, both shared with the Node tests under
+  `tools/csv-preview/`; this page only draws their records and calls the
+  bridge. **A save text keeps every untouched record's own bytes in its own
+  order** (`serializeLF`), and a file where the record endings and a quoted
+  field's newlines disagree is refused before any of that: the core's
+  `eolOf` counts every `\n`, quotes included, and this page reads the same
+  text the same way.
+-->
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; display: flex; flex-direction: column;
+    font-family: var(--font-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif);
+    font-size: var(--size-body, 13px);
+    background: var(--well, Canvas); color: var(--text, CanvasText);
+  }
+  header {
+    flex: 0 0 auto; display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+    padding: 6px 10px; border-bottom: 1px solid var(--line, rgba(128,128,128,.3));
+    color: var(--text-secondary, inherit);
+  }
+  header .name { color: var(--text, CanvasText); font-weight: 600; }
+  header .meta { font-variant-numeric: tabular-nums; }
+  header .spacer { margin-left: auto; }
+  header .badge {
+    border: 1px solid var(--line, rgba(128,128,128,.4));
+    border-radius: var(--radius-card, 4px); padding: 0 5px;
+    color: var(--text-tertiary, inherit); font-size: .85em;
+  }
+  header button, header select, header input {
+    font: inherit; font-size: .85em; color: var(--text-secondary, inherit);
+    background: transparent; border: 1px solid var(--line, rgba(128,128,128,.4));
+    border-radius: var(--radius-card, 4px); padding: 1px 7px; cursor: pointer;
+  }
+  header input[type="search"] { cursor: text; width: 12em; }
+  header button.on { color: var(--text, CanvasText); border-color: var(--text-secondary, rgba(128,128,128,.7)); }
+  header button:disabled { opacity: .45; cursor: default; }
+  header .dirty-mark { color: var(--problem, #c0392b); font-size: .85em; }
+  header .edit-note { color: var(--text-tertiary, inherit); font-size: .85em; }
+
+  main { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
+
+  .notice {
+    flex: 0 0 auto;
+    margin: 10px 12px; padding: 8px 10px;
+    border: 1px solid var(--line, rgba(128,128,128,.3));
+    border-radius: var(--radius-card, 4px);
+    background: var(--panel, transparent); color: var(--text-secondary, inherit);
+  }
+  .notice.problem { color: var(--problem, #c0392b); }
+  .empty { padding: 16px 12px; color: var(--text-tertiary, inherit); }
+  body.refused header { display: none; }
+  body.refused main { align-items: center; justify-content: center; }
+  .refusal { padding: 24px; text-align: center; color: var(--text-secondary, inherit); }
+
+  /* The scroll container is the whole grid; the head is sticky inside it so
+     the two scroll together horizontally and stay put vertically. */
+  .grid {
+    flex: 1 1 auto; min-height: 0; overflow: auto; position: relative;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: .92em; line-height: 1.5;
+    contain: strict;
+  }
+  .row { display: flex; height: 22px; }
+  .grid-head {
+    position: sticky; top: 0; z-index: 3;
+    background: var(--panel, rgba(128,128,128,.12));
+    border-bottom: 1px solid var(--line, rgba(128,128,128,.4));
+  }
+  .cell {
+    flex: 0 0 auto; width: 140px; min-width: 140px; padding: 0 6px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    border-right: 1px solid var(--line, rgba(128,128,128,.18));
+    border-bottom: 1px solid var(--line, rgba(128,128,128,.1));
+  }
+  .grid-head .cell { cursor: pointer; user-select: none; color: var(--text); font-weight: 600; }
+  .grid-head .cell .arrow { color: var(--accent, #3b82f6); }
+  .rownum {
+    flex: 0 0 auto; width: 56px; min-width: 56px; padding: 0 6px;
+    position: sticky; left: 0; z-index: 2;
+    background: var(--panel, rgba(128,128,128,.12)); color: var(--text-tertiary, inherit);
+    text-align: right; overflow: hidden; white-space: nowrap;
+    border-right: 1px solid var(--line, rgba(128,128,128,.3));
+    border-bottom: 1px solid var(--line, rgba(128,128,128,.1));
+  }
+  .grid-head .rownum { z-index: 4; cursor: default; }
+  /* A cell that may be edited says so on hover; one carrying an unsaved
+     change keeps saying so. Neither changes the text's colour, because the
+     value is the person's data, not a status. */
+  .cell.editable { cursor: text; }
+  .cell.editable:hover { background: var(--panel, rgba(128,128,128,.18)); }
+  .cell.dirty { box-shadow: inset 0 0 0 1px var(--accent, #3b82f6); }
+  .cell-edit {
+    width: 100%; height: 100%; margin: 0; padding: 0 4px; border: 0;
+    font: inherit; color: var(--text, CanvasText);
+    background: var(--well, Canvas); outline: 1px solid var(--accent, #3b82f6);
+  }
+  .body { position: relative; }
+  .rows { position: absolute; top: 0; left: 0; }
+  .source-note {
+    flex: 0 0 auto; padding: 6px 12px;
+    border-bottom: 1px solid var(--line, rgba(128,128,128,.25));
+    color: var(--text-tertiary, inherit); font-size: .85em;
+  }
+  .source {
+    flex: 1 1 auto; min-height: 0; overflow: auto; margin: 0; padding: 10px 12px;
+    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    font-size: .92em; white-space: pre; color: var(--text);
+  }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body data-view="table">
+<header>
+  <span class="name" id="name">&nbsp;</span>
+  <span class="badge" id="badge"></span>
+  <span class="meta" id="meta"></span>
+  <span class="dirty-mark" id="dirty-mark" hidden></span>
+  <span class="edit-note" id="edit-note" hidden></span>
+  <span class="spacer"></span>
+  <button id="edit-toggle" type="button" hidden>编辑</button>
+  <button id="save" type="button" hidden disabled>保存</button>
+  <button id="discard" type="button" hidden disabled>撤销</button>
+  <label class="meta" id="encoding-label" for="encoding">编码</label>
+  <select id="encoding" title="按哪个编码读取这些字节">
+    <option value="auto">自动</option>
+    <option value="utf-8">UTF-8</option>
+    <option value="utf-16le">UTF-16LE</option>
+    <option value="utf-16be">UTF-16BE</option>
+    <option value="gb18030">GB18030</option>
+    <option value="gbk">GBK</option>
+    <option value="big5">Big5</option>
+    <option value="shift_jis">Shift_JIS</option>
+    <option value="euc-kr">EUC-KR</option>
+    <option value="windows-1252">windows-1252</option>
+  </select>
+  <input type="search" id="filter" placeholder="筛选行" title="只显示任一单元格包含这段文字的行">
+  <button id="source-toggle" type="button" title="在表格与逐字源文本之间切换">源文本</button>
+</header>
+<main>
+  <div class="notice" id="notice" hidden></div>
+  <div class="grid" id="grid" hidden>
+    <div class="grid-head row" id="head"></div>
+    <div class="body" id="body">
+      <div class="rows" id="rows"></div>
+    </div>
+  </div>
+  <div class="source-note" id="source-note" hidden></div>
+  <pre class="source" id="source" hidden></pre>
+  <div class="empty" id="empty"></div>
+</main>
+
+<script src="scan.js"></script>
+<script src="save-model.js"></script>
+<script src="render-queue.js"></script>
+<script>
+(function () {
+  "use strict";
+
+  // The host's own ceiling on one `read` (PreviewRoutes.readMax, both hosts).
+  // Asking for more only comes back short, so the page asks in these bites.
+  var READ_MAX = 4 * 1024 * 1024;
+
+  // **Past this the page says so and reads nothing.** The bytes are held
+  // whole before they can be scanned, and a table is not worth a web view
+  // that has to swap. Chosen for this first shard; the tester's readings on
+  // 1/10/50 MB are what may move it, not a guess here.
+  var MAX_BYTES = 16 * 1024 * 1024;
+
+  // The table's own bounds. A 16 MiB file can hold far more rows than a
+  // preview can usefully draw or sort in a keystroke; what is kept is the
+  // first ROW_CAP and the page says so. Columns beyond COL_CAP are not drawn
+  // (the data is still in the scanner's records).
+  var ROW_CAP = 200000;
+  var COL_CAP = 200;
+
+  var ROW_H = 22;
+  var OVERSCAN = 8;
+  var COL_W = 140;
+  var NUM_W = 56;
+
+  var labels = {
+    "utf-8": "UTF-8",
+    "utf-16le": "UTF-16LE",
+    "utf-16be": "UTF-16BE",
+    "gb18030": "GB18030",
+    "gbk": "GBK",
+    "big5": "Big5",
+    "shift_jis": "Shift_JIS",
+    "euc-kr": "EUC-KR",
+    "windows-1252": "windows-1252"
+  };
+
+  var delimiterNames = {
+    en: { ",": "comma", ";": "semicolon", "\t": "tab", "|": "vertical bar" },
+    zh: { ",": "逗号", ";": "分号", "\t": "制表符", "|": "竖线" }
+  };
+
+  var strings = {
+    en: {
+      loading: "Reading the table…",
+      rows: "rows",
+      cols: "columns",
+      size: "size",
+      empty: "This file is empty.",
+      notFile: "This is not a file, so there is no table to show here.",
+      tooLarge: "This file is {Size}, which is more than the {Limit} this preview will read.",
+      refused: "The preview could not be shown: {Why}",
+      noBridge: "This page was opened without the preview bridge, so the file cannot be read.",
+      notCsv: "This file could not be read as a table: {Why}",
+      unknownEncoding: "The encoding is not one this page can identify; it is shown as windows-1252. Choose the right one above before trusting the characters.",
+      fellBack: "That encoding could not be used; the file is shown as windows-1252 instead.",
+      detected: "encoding {Label}",
+      unknownLabel: "unknown",
+      delimiter: "delimiter {D}",
+      source: "source",
+      table: "table",
+      filtered: "filtered {Shown} / {Total} rows",
+      rowCap: "only the first {Cap} rows are loaded; the rest are not shown.",
+      colCap: "only the first {Cap} columns are drawn; the rest are not shown.",
+      noRows: "There is no data row here.",
+      filter: "filter rows",
+      encoding: "encoding",
+      encodingTitle: "which encoding these bytes are read as",
+      filterTitle: "show only rows where some cell contains this text",
+      sourceTitle: "switch between the table and its exact source text",
+
+      edit: "edit",
+      doneEditing: "done",
+      save: "save",
+      saving: "saving…",
+      discard: "discard",
+      discardAgain: "discard? click again",
+      unsaved: "unsaved",
+      discarded: "Changes discarded.",
+      saveFirst: "There are unsaved changes; save or discard them before changing the encoding.",
+      saved: "Saved.",
+      cancelled: "Save cancelled; nothing was written.",
+      saveFailed: "The save did not happen: {Why}",
+      saveReadOnly: "This file is read-only; the save did not run and nothing was written.",
+      saveNotEditable: "This file can no longer be edited: {Why} Nothing was written.",
+      noSaveBridge: "This host has no save bridge yet, so the table cannot be saved.",
+      noDraft: "There is nothing to save.",
+      blockedConflicts: "The file changed on disk and one place was changed on both sides; nothing was written.",
+      blockedDiskChanged: "The file changed on disk after it was opened; nothing was written. Open it again to see the new version.",
+      blockedVersion: "The file moved to another version; nothing was written. Try saving again.",
+      changedAgain: "The file changed again between the question and the write; nothing was written.",
+      savedReloadFailed: "The file was written, but reading it back failed; reopen the preview to see the saved version.",
+      readOnly: "Read-only: {Why}",
+      "reason-no-file": "it is not a file",
+      "reason-no-capability": "this preview has no edit permission",
+      "reason-mixed-eol": "its lines do not all end the same way",
+      "reason-too-big": "it is over 1 MB, more than the editor takes",
+      "reason-binary": "it is not text",
+      "reason-not_whole": "it is too long to be read whole before editing",
+      "reason-not_utf8": "it is not UTF-8; saving would change its encoding",
+      "reason-not-utf8": "it is not UTF-8; saving would change its encoding",
+      "reason-container": "it is a document format that is not safe to edit as text",
+      "reason-not-editable": "the core will not edit it",
+      "reason-no-version": "there is no version to save against",
+      "reason-read_only": "the file is read-only (no write permission)",
+      editHint: "Click a cell to edit; Enter keeps it, Esc cancels.",
+      sourceDraft: "This is the file as it was opened; the unsaved draft is not shown here."
+    },
+    "zh-Hans": {
+      loading: "正在读取表格…",
+      rows: "行",
+      cols: "列",
+      size: "大小",
+      empty: "这个文件是空的。",
+      notFile: "这不是文件，没有可以显示的表格。",
+      tooLarge: "这个文件有 {Size}，超过预览会读取的 {Limit}。",
+      refused: "没法显示这份预览：{Why}",
+      noBridge: "这个页面没有带着预览桥打开，所以读不到文件。",
+      notCsv: "没法把这个文件读成表格：{Why}",
+      unknownEncoding: "认不出这个文件用的是什么编码，现在按 windows-1252 显示。在信任这些字之前，请在上面选对编码。",
+      fellBack: "那个编码用不了；文件改按 windows-1252 显示。",
+      detected: "编码 {Label}",
+      unknownLabel: "未知",
+      delimiter: "分隔符 {D}",
+      source: "源文本",
+      table: "表格",
+      filtered: "筛选 {Shown} / {Total} 行",
+      rowCap: "只装载了前 {Cap} 行；其余没有显示。",
+      colCap: "只画了前 {Cap} 列；其余没有显示。",
+      noRows: "这里没有数据行。",
+      filter: "筛选行",
+      encoding: "编码",
+      encodingTitle: "按哪个编码读取这些字节",
+      filterTitle: "只显示任一单元格包含这段文字的行",
+      sourceTitle: "在表格与逐字源文本之间切换",
+
+      edit: "编辑",
+      doneEditing: "完成",
+      save: "保存",
+      saving: "正在保存…",
+      discard: "撤销",
+      discardAgain: "再点一次撤销",
+      unsaved: "有未保存的改动",
+      discarded: "改动已撤销。",
+      saveFirst: "还有未保存的改动；先保存或撤销，再换编码。",
+      saved: "已保存。",
+      cancelled: "已取消保存，没有写入。",
+      saveFailed: "没有保存：{Why}",
+      saveReadOnly: "这个文件是只读的；保存没有进行，没有写入任何字节。",
+      saveNotEditable: "这个文件现在不能编辑：{Why} 没有写入任何字节。",
+      noSaveBridge: "这个宿主还没有保存桥，表格没法保存。",
+      noDraft: "没有可保存的改动。",
+      blockedConflicts: "文件在磁盘上变了，而且有一处两边都改了；没有写入。",
+      blockedDiskChanged: "打开之后文件在磁盘上变了；没有写入。重新打开可以看到新版本。",
+      blockedVersion: "文件的版本已经变了；没有写入。请再试一次保存。",
+      changedAgain: "在询问和写入之间文件又变了；没有写入。",
+      savedReloadFailed: "文件已经写入，但重新读回来失败了；重新打开预览可以看到保存后的版本。",
+      readOnly: "只读：{Why}",
+      "reason-no-file": "这不是文件",
+      "reason-no-capability": "这个预览没有编辑权限",
+      "reason-mixed-eol": "各行行尾不统一",
+      "reason-too-big": "超过 1 MB，编辑器不接收",
+      "reason-binary": "这不是文本",
+      "reason-not_whole": "太长，必须在编辑前整份读取",
+      "reason-not_utf8": "不是 UTF-8；保存会改变编码",
+      "reason-not-utf8": "不是 UTF-8；保存会改变编码",
+      "reason-container": "这是文档容器格式，不能当文本编辑",
+      "reason-not-editable": "核不认为它可以编辑",
+      "reason-no-version": "没有可保存的版本号",
+      "reason-read_only": "文件是只读的（没有写权限）",
+      editHint: "点击单元格编辑；Enter 提交，Esc 取消。",
+      sourceDraft: "这里是打开时的文件内容；未保存的草稿不在这里显示。"
+    }
+  };
+  var lang = (navigator.language || "en").toLowerCase();
+  var chinese = lang.indexOf("zh") === 0;
+  var L = strings[chinese ? "zh-Hans" : "en"];
+  function delimiterName(d) {
+    var names = delimiterNames[chinese ? "zh" : "en"];
+    return names[d] || d;
+  }
+  function say(key, vars) {
+    var s = L[key] || strings.en[key] || key;
+    if (!vars) return s;
+    for (var k in vars) s = s.split("{" + k + "}").join(vars[k]);
+    return s;
+  }
+
+  var el = {
+    name: document.getElementById("name"),
+    badge: document.getElementById("badge"),
+    meta: document.getElementById("meta"),
+    encoding: document.getElementById("encoding"),
+    filter: document.getElementById("filter"),
+    sourceToggle: document.getElementById("source-toggle"),
+    editToggle: document.getElementById("edit-toggle"),
+    save: document.getElementById("save"),
+    discard: document.getElementById("discard"),
+    dirtyMark: document.getElementById("dirty-mark"),
+    editNote: document.getElementById("edit-note"),
+    notice: document.getElementById("notice"),
+    grid: document.getElementById("grid"),
+    head: document.getElementById("head"),
+    body: document.getElementById("body"),
+    rows: document.getElementById("rows"),
+    source: document.getElementById("source"),
+    sourceNote: document.getElementById("source-note"),
+    empty: document.getElementById("empty")
+  };
+
+  // The page's own chrome is translated too, not just the sentences that
+  // depend on a file: a Chinese window with an untranslated picker in it is
+  // the same defect this repository has fixed elsewhere.
+  document.getElementById("encoding-label").textContent = say("encoding");
+  el.encoding.title = say("encodingTitle");
+  el.filter.placeholder = say("filter");
+  el.filter.title = say("filterTitle");
+  el.sourceToggle.title = say("sourceTitle");
+  el.sourceToggle.textContent = say("source");
+
+  var state = {
+    info: null,
+    bytes: null,
+    bom: false,
+    encoding: "utf-8",
+    certain: true,
+    text: "",
+    model: null,
+    delimiter: ",",
+    values: [],        // [{ values: [...], line: n }]
+    view: [],          // indices into state.values
+    sortCol: -1,
+    sortDir: 1,
+    filter: "",
+
+    // The save side (task 3498, second shard). `scope` is null only when
+    // the core's capability, the file's own editability and every page-side
+    // rule agree; anything else is a word the header shows.
+    scope: "no-file",
+    dirty: false,
+    saving: false,
+    editing: false,
+    edit: null,          // {vi, col, input, original, cell}
+    discardArmed: false,
+    discardTimer: null
+  };
+
+  function bytes(n) {
+    if (typeof n !== "number" || !isFinite(n)) return "";
+    var units = ["B", "KB", "MB", "GB"], i = 0, v = n;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return (i === 0 ? v : v.toFixed(v < 10 ? 1 : 0)) + " " + units[i];
+  }
+
+  function failed(why) {
+    el.grid.hidden = true;
+    el.source.hidden = true;
+    el.empty.className = "notice problem";
+    el.empty.textContent = say("refused", { Why: String(why) });
+  }
+
+  function notice(text, problem) {
+    if (!text) { el.notice.hidden = true; el.notice.textContent = ""; return; }
+    el.notice.hidden = false;
+    el.notice.className = "notice" + (problem ? " problem" : "");
+    el.notice.textContent = text;
+  }
+
+  // ---- Reading -----------------------------------------------------------
+
+  function base64Bytes(b64) {
+    var raw = atob(b64), out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+
+  function join(parts, total) {
+    var out = new Uint8Array(total), at = 0;
+    for (var i = 0; i < parts.length; i++) { out.set(parts[i], at); at += parts[i].length; }
+    return out;
+  }
+
+  async function readAll(size) {
+    var parts = [], pos = 0, total = 0;
+    while (pos < size) {
+      var want = Math.min(READ_MAX, size - pos);
+      var answer = await window.polter.read(pos, want);
+      if (!answer || typeof answer.base64 !== "string") throw "the file could not be read";
+      var chunk = base64Bytes(answer.base64);
+      if (chunk.length === 0) break;
+      parts.push(chunk); total += chunk.length; pos += chunk.length;
+      if (chunk.length < want) break;
+    }
+    return join(parts, total);
+  }
+
+  // ---- Decoding ----------------------------------------------------------
+
+  function decode(bytes, label) {
+    return new TextDecoder(label, { fatal: false }).decode(bytes);
+  }
+
+  // **Detection is in `scan.js`, not here**, so the "do not guess" rule is
+  // the same function the Node test measures. This page only decodes and
+  // renders what it says.
+  function detectEncoding(bytes) {
+    return window.PolterCSV.detectEncoding(bytes);
+  }
+
+  function extensionOf(name) {
+    var s = String(name || "");
+    var dot = s.lastIndexOf(".");
+    return dot > 0 ? s.slice(dot).toLowerCase() : "";
+  }
+
+  // ---- The model ---------------------------------------------------------
+
+  /// Re-decode the same bytes and rebuild the table's view of them. The
+  /// scanner's model is kept so the save path has the same records the page
+  /// showed; `recordIndex` is the bridge between a row on screen and the
+  /// record a cell edit belongs to, whatever the current sort or filter is.
+  function loadText(label) {
+    var b = state.bytes;
+    var text;
+    try { text = decode(b, label); }
+    catch (e) {
+      state.encoding = "windows-1252";
+      state.certain = false;
+      text = decode(b, "windows-1252");
+      notice(say("fellBack"), true);
+    }
+    state.text = text;
+    var delimiter = window.PolterCSV.delimiterFor(text, extensionOf(state.info.name));
+    state.delimiter = delimiter;
+    state.model = window.PolterCSV.parse(text, delimiter);
+
+    var declared = window.PolterCSV.declaredDelimiter(text);
+    var records = state.model.records;
+    var start = declared ? 1 : 0;    // `sep=` is the file's metadata line
+
+    var values = [];
+    var cap = Math.min(records.length - start, ROW_CAP);
+    for (var r = 0; r < cap; r++) {
+      values.push({
+        values: window.PolterCSV.values(records[start + r]),
+        line: start + r + 1,
+        recordIndex: start + r
+      });
+    }
+    state.values = values;
+    state.sortCol = -1;
+    state.sortDir = 1;
+    state.filter = "";
+    el.filter.value = "";
+    state.view = values.map(function (_, i) { return i; });
+
+    // A fresh reading of the file is a fresh draft: no edit is in flight,
+    // nothing is dirty, and the discard armour is off.
+    state.editing = false;
+    state.edit = null;
+    state.dirty = false;
+    // `state.saving` is not reset here: a reload can happen inside a save
+    // (`afterWritten`), and clearing the single-flight flag there would open
+    // a second save before the first had returned.
+    state.discardArmed = false;
+    if (state.discardTimer) { clearTimeout(state.discardTimer); state.discardTimer = null; }
+
+    var extra = [];
+    if (records.length - start > ROW_CAP) extra.push(say("rowCap", { Cap: ROW_CAP }));
+    var width = window.PolterCSV.columnCount(records);
+    if (width > COL_CAP) extra.push(say("colCap", { Cap: COL_CAP }));
+    if (declared) extra.push(say("delimiter", { D: delimiterName(declared) }));
+
+    var detected = state.certain
+      ? say("detected", { Label: labels[label] || label })
+      : say("unknownEncoding");
+    el.badge.textContent = extensionOf(state.info.name).replace(".", "").toUpperCase() || "CSV";
+    el.encoding.value = state.certain ? label : "auto";
+    var extras = [detected].concat(extra);
+    notice(extras.join("  "), !state.certain);
+
+    el.source.textContent = text;
+    updateScope();
+    drawHead();
+    applyFilter();
+  }
+
+  // ---- Whether this file may be edited -----------------------------------
+
+  /// The detection shape `save-model.js` judges: what was decoded, and
+  /// whether that was a fact.
+  function detection() {
+    return { label: state.encoding, bom: state.bom, certain: state.certain };
+  }
+
+  /// Recompute the editable scope and put the page's chrome where it says.
+  ///
+  /// **`__polterSave` exists only when this answers null.** The host's seam
+  /// treats a missing function as "not saved", which is exactly right for a
+  /// file this page will not edit: nothing was proposed and nothing must
+  /// leave. Defining it on a mixed-EOL file and returning false would be the
+  /// same answer, but it would also put a function there that a later change
+  /// could make write.
+  function updateScope() {
+    var SAVE = window.PolterCSVSave;
+    state.scope = SAVE
+      ? SAVE.editableScope(state.info, detection(), state.model, state.text)
+      : "not-editable";
+    try {
+      if (state.scope === null) window.__polterSave = runSave;
+      else delete window.__polterSave;
+    } catch (e) { window.__polterSave = undefined; }
+    showEditNote();
+    syncToolbar();
+  }
+
+  function showEditNote() {
+    if (state.scope === null) {
+      el.editNote.hidden = true;
+      el.editNote.textContent = "";
+      return;
+    }
+    el.editNote.hidden = false;
+    el.editNote.textContent = say("readOnly", { Why: say("reason-" + state.scope) });
+    el.editNote.title = say("editHint");
+  }
+
+  function syncToolbar() {
+    // An empty table has no cell to edit; the file is still open, but this
+    // slice only changes cells, it does not add rows.
+    var editable = state.scope === null && state.values.length > 0;
+    el.editToggle.hidden = !editable;
+    el.save.hidden = !editable;
+    // **Discard stays reachable while there is a draft**, even if the core
+    // has since stopped allowing edits: otherwise a file that became binary
+    // or mixed under an open draft would trap the person in a tab the host
+    // may not leave.
+    el.discard.hidden = !(editable || state.dirty);
+    el.editToggle.textContent = say(state.editing ? "doneEditing" : "edit");
+    el.save.textContent = say(state.saving ? "saving" : "save");
+    el.editToggle.disabled = state.saving;
+    el.save.disabled = !editable || !state.dirty || state.saving;
+    el.discard.disabled = (!editable && !state.dirty) || state.saving;
+    el.discard.textContent = say(state.discardArmed ? "discardAgain" : "discard");
+    el.dirtyMark.hidden = !state.dirty;
+    if (state.dirty) el.dirtyMark.textContent = say("unsaved");
+  }
+
+  /// Tell the host whether this tab holds a draft. **Only the page knows**
+  /// what was changed; the host keeps the flag so a leave can ask.
+  function setDirty(flag) {
+    var next = !!flag;
+    if (state.dirty === next) { syncToolbar(); return; }
+    state.dirty = next;
+    try { if (window.polter && typeof polter.dirty === "function") polter.dirty(next); }
+    catch (e) { /* the host may not keep it; the page still knows */ }
+    syncToolbar();
+  }
+
+  function hasChanges() {
+    return window.PolterCSVSave ? window.PolterCSVSave.hasChanges(state.model) : false;
+  }
+
+  // ---- Editing cells -----------------------------------------------------
+  //
+  // **The edit addresses a model record, not a row on screen.** The table
+  // may be sorted or filtered; `values[view[vi]].recordIndex` is the original
+  // record, so a sort can never reorder the file, and an edit made after a
+  // sort lands where the person saw it.
+
+  function toggleEditing() {
+    if (state.scope !== null || state.values.length === 0 || state.saving) return;
+    if (state.edit) commitEdit();
+    state.editing = !state.editing;
+    syncToolbar();
+    drawWindow(true);
+  }
+
+  function startEdit(vi, col, cell) {
+    if (!state.editing || state.scope !== null || state.saving) return;
+    if (state.edit) commitEdit();
+    var item = state.values[state.view[vi]];
+    if (!item) return;
+    var value = col < item.values.length && item.values[col] != null ? item.values[col] : "";
+    var input = document.createElement("input");
+    input.type = "text";
+    input.className = "cell-edit";
+    input.value = value;
+    cell.textContent = "";
+    cell.appendChild(input);
+    state.edit = { vi: vi, col: col, input: input, original: value, cell: cell };
+    input.addEventListener("keydown", function (e) {
+      if (e.key === "Enter") { e.preventDefault(); commitEdit(); }
+      else if (e.key === "Escape") { e.preventDefault(); cancelEdit(); }
+    });
+    input.addEventListener("blur", function () {
+      if (state.edit && state.edit.input === input) commitEdit();
+    });
+    input.focus();
+    try { input.select(); } catch (e) { /* an engine may refuse select on a detached input */ }
+  }
+
+  function cancelEdit() {
+    if (!state.edit) return;
+    state.edit = null;
+    drawWindow(true);
+  }
+
+  /// Keep what was typed. **An unchanged value writes nothing** -- not even a
+  /// dirty flag -- because the model's `setField` says whether it changed.
+  function commitEdit() {
+    var edit = state.edit;
+    if (!edit) return;
+    state.edit = null;
+    var value = edit.input ? edit.input.value : edit.original;
+    if (value !== edit.original) {
+      var item = state.values[state.view[edit.vi]];
+      if (item && window.PolterCSV.setField(state.model, item.recordIndex, edit.col, value)) {
+        item.values[edit.col] = value;
+        setDirty(hasChanges());
+      }
+    }
+    drawWindow(true);
+  }
+
+  function discardChanges() {
+    // Deliberately not gated on `scope`: a draft is discardable even after
+    // the core stopped allowing edits, which is the one way out of that tab.
+    if (!state.dirty && !state.discardArmed) return;
+    if (!state.discardArmed) {
+      // Two clicks, like the text editor's discard: one mis-click on a
+      // button beside Save must not throw a draft away.
+      state.discardArmed = true;
+      syncToolbar();
+      state.discardTimer = setTimeout(function () {
+        state.discardArmed = false;
+        state.discardTimer = null;
+        syncToolbar();
+      }, 4000);
+      return;
+    }
+    if (state.discardTimer) { clearTimeout(state.discardTimer); state.discardTimer = null; }
+    state.discardArmed = false;
+    state.editing = false;
+    state.edit = null;
+    setDirty(false);
+    loadText(state.encoding);
+    notice(say("discarded"), false);
+  }
+
+  // ---- Saving ------------------------------------------------------------
+  //
+  // **The only path.** A save asks the core what it would write
+  // (`propose`), refuses to ask the person about a conflict or a disk that
+  // moved (`saveBlocked`), and asks the host to confirm and commit
+  // (`confirmSave`). The page never hands over bytes to be written and has
+  // no way to: the bridge has no write call.
+  //
+  // `window.__polterSave` is the host's leave-before-save seam (task 3493).
+  // Its one meaning: true only when `confirmSave` said `written`.
+
+  async function runSave() {
+    if (state.saving) return false;
+    if (state.scope !== null) return false;
+    if (state.edit) commitEdit();
+    if (!hasChanges()) {
+      // The host thought this tab was dirty and the page knows it is not.
+      // Tell it so and answer false; a caller that retries once finds it
+      // clean.
+      setDirty(false);
+      return false;
+    }
+    var polter = window.polter;
+    if (!polter || typeof polter.propose !== "function" || typeof polter.confirmSave !== "function") {
+      notice(say("noSaveBridge"), true);
+      return false;
+    }
+    state.saving = true;
+    syncToolbar();
+    try {
+      return await proposeAndConfirm();
+    } finally {
+      state.saving = false;
+      syncToolbar();
+    }
+  }
+
+  async function proposeAndConfirm() {
+    var polter = window.polter;
+    var text = window.PolterCSV.serializeLF(state.model);
+    var proposal;
+    try {
+      proposal = await polter.propose(text, state.info.version || "");
+    } catch (why) {
+      notice(say("saveFailed", { Why: String(why) }), true);
+      await refreshInfo();
+      return false;
+    }
+    // **The core's "no" has its own word, and read-only is one of them.**
+    // A file whose permission says no (`0444`, Windows' read-only attribute)
+    // is a refusal to write, never a conflict and never a success; the page
+    // says why and keeps the draft. A ticket that is not an editor answers
+    // `refused: "read_only"`; a file whose bit changed answers
+    // `status:"failed", failure:"read_only"`.
+    var failure = window.PolterCSVSave.proposalFailure(proposal);
+    if (failure) {
+      if (failure === "read_only") {
+        notice(say("saveReadOnly"), true);
+      } else if (failure === "not_editable") {
+        notice(say("saveNotEditable", { Why: proposal && proposal.why ? String(proposal.why) : "" }), true);
+      } else {
+        var why = proposal && (proposal.why || proposal.failure || proposal.refused);
+        notice(say("saveFailed", { Why: why ? String(why) : "refused" }), true);
+      }
+      await refreshInfo();
+      return false;
+    }
+
+    // **A conflict or a moved disk is refused before the question.** The
+    // host refuses it too; doing it here is what keeps a dialog that offers
+    // Write from appearing over text the person has not seen.
+    var summary = window.PolterCSVSave.proposalSummary(proposal);
+    var blocked = window.PolterCSVSave.saveBlocked(summary);
+    if (blocked) {
+      notice(say(blocked === "conflicts" ? "blockedConflicts" : "blockedDiskChanged"), true);
+      await refreshInfo();
+      return false;
+    }
+    if (!proposal.proposal_id) {
+      notice(say("saveFailed", { Why: "no proposal id" }), true);
+      return false;
+    }
+
+    var answer;
+    try {
+      answer = await polter.confirmSave(proposal.proposal_id);
+    } catch (why) {
+      notice(say("saveFailed", { Why: String(why) }), true);
+      await refreshInfo();
+      return false;
+    }
+    // **Only `written` is a success.** A read-only commit answer is named
+    // here and returns false; no path through this function can turn a
+    // refusal into "saved".
+    switch (window.PolterCSVSave.confirmOutcome(answer)) {
+      case "written":
+        await afterWritten();
+        return true;
+      case "cancelled":
+        notice(say("cancelled"), false);
+        return false;
+      case "changed":
+        notice(say("changedAgain"), true);
+        await refreshInfo();
+        return false;
+      case "read_only":
+        notice(say("saveReadOnly"), true);
+        await refreshInfo();
+        return false;
+      case "not_editable":
+        notice(say("saveNotEditable", { Why: answer && answer.why ? String(answer.why) : "" }), true);
+        await refreshInfo();
+        return false;
+      case "blocked": {
+        var reason = answer && answer.why;
+        notice(reason === "conflicts" ? say("blockedConflicts")
+          : reason === "disk_changed" ? say("blockedDiskChanged")
+          : say("blockedVersion"), true);
+        await refreshInfo();
+        return false;
+      }
+      default:
+        notice(say("saveFailed", {
+          Why: String((answer && (answer.why || answer.failure)) || "refused")
+        }), true);
+        await refreshInfo();
+        return false;
+    }
+  }
+
+  /// The core wrote the file. Re-read it so every raw span is the disk's
+  /// again (the core may have put a BOM, CRLF or a final newline back), and
+  /// clear the draft.
+  async function afterWritten() {
+    setDirty(false);
+    try {
+      var fresh = await window.polter.info();
+      if (fresh && typeof fresh === "object") state.info = Object.assign({}, state.info, fresh);
+      var size = typeof state.info.size === "number" ? state.info.size : state.bytes.length;
+      var data = await readAll(size);
+      state.bytes = data;
+      var d = detectEncoding(data);
+      state.encoding = d.label;
+      state.bom = d.bom;
+      state.certain = d.certain;
+      loadText(state.encoding);
+      notice(say("saved"), false);
+    } catch (e) {
+      // The write is done; only the read-back failed. Keep the draft's
+      // values but mark them clean: they are what the file now holds.
+      markClean();
+      state.editing = false;
+      setDirty(false);
+      syncToolbar();
+      drawWindow(true);
+      notice(say("savedReloadFailed"), true);
+    }
+  }
+
+  function markClean() {
+    if (!state.model || !state.model.records) return;
+    for (var r = 0; r < state.model.records.length; r++) {
+      var record = state.model.records[r];
+      record.dirty = false;
+      for (var c = 0; c < (record.fields || []).length; c++) record.fields[c].dirty = false;
+    }
+  }
+
+  /// Ask the core what the file is now, without touching the draft. A
+  /// failed save may have left the base on another version; the next Save
+  /// must compare against the new one.
+  async function refreshInfo() {
+    try {
+      var fresh = await window.polter.info();
+      if (fresh && typeof fresh === "object") {
+        state.info = Object.assign({}, state.info, fresh);
+        updateScope();
+      }
+    } catch (e) { /* the draft stays; the next Save will say what failed */ }
+  }
+
+  // ---- Drawing -----------------------------------------------------------
+
+  function columnName(i) {
+    var s = "";
+    i += 1;
+    while (i > 0) {
+      var m = (i - 1) % 26;
+      s = String.fromCharCode(65 + m) + s;
+      i = Math.floor((i - 1) / 26);
+    }
+    return s;
+  }
+
+  function columnCount() {
+    var width = 0;
+    for (var i = 0; i < state.values.length; i++) {
+      if (state.values[i].values.length > width) width = state.values[i].values.length;
+    }
+    return Math.min(width, COL_CAP);
+  }
+
+  function drawHead() {
+    var count = columnCount();
+    el.head.textContent = "";
+    var num = document.createElement("div");
+    num.className = "rownum";
+    el.head.appendChild(num);
+    for (var c = 0; c < count; c++) {
+      var cell = document.createElement("div");
+      cell.className = "cell";
+      cell.dataset.col = String(c);
+      var label = columnName(c);
+      if (state.sortCol === c) label += state.sortDir > 0 ? " ▲" : " ▼";
+      cell.textContent = label;
+      cell.title = "按这一列排序";
+      cell.addEventListener("click", (function (col) {
+        return function () { sortBy(col); };
+      })(c));
+      el.head.appendChild(cell);
+    }
+  }
+
+  function sortBy(col) {
+    // The edit being typed belongs to the row it was started on; commit it
+    // under the current view before the view changes under it.
+    if (state.edit) commitEdit();
+    if (state.sortCol === col) state.sortDir = -state.sortDir;
+    else { state.sortCol = col; state.sortDir = 1; }
+    applyFilter();
+  }
+
+  function numeric(s) {
+    if (s === "" || s == null) return null;
+    var v = Number(s);
+    return isFinite(v) ? v : null;
+  }
+
+  function compare(a, b) {
+    var x = a.values[state.sortCol], y = b.values[state.sortCol];
+    var nx = numeric(x), ny = numeric(y);
+    if (nx !== null && ny !== null) return (nx - ny) * state.sortDir;
+    return String(x == null ? "" : x).localeCompare(String(y == null ? "" : y)) * state.sortDir;
+  }
+
+  function applyFilter() {
+    var needle = state.filter.trim().toLowerCase();
+    var list = [];
+    for (var i = 0; i < state.values.length; i++) {
+      if (needle) {
+        var row = state.values[i].values, hit = false;
+        for (var c = 0; c < row.length && !hit; c++) {
+          if (String(row[c] == null ? "" : row[c]).toLowerCase().indexOf(needle) >= 0) hit = true;
+        }
+        if (!hit) continue;
+      }
+      list.push(i);
+    }
+    if (state.sortCol >= 0) {
+      var values = state.values;
+      list.sort(function (a, b) { return compare(values[a], values[b]); });
+    }
+    state.view = list;
+    drawHead();
+    drawWindow(true);
+    updateMeta();
+  }
+
+  function updateMeta() {
+    var cols = columnCount();
+    var parts = [];
+    if (state.info && typeof state.info.size === "number") parts.push(bytes(state.info.size));
+    parts.push(state.values.length + " " + say("rows") + " × " + cols + " " + say("cols"));
+    if (state.filter.trim() || state.sortCol >= 0) {
+      parts.push(say("filtered", { Shown: state.view.length, Total: state.values.length }));
+    }
+    el.meta.textContent = parts.join(" · ");
+  }
+
+  function drawWindow(force) {
+    // A row about to be rebuilt is not a place an input can stay: commit
+    // whatever was being typed first, so a scroll or a sort cannot lose it.
+    if (state.edit) commitEdit();
+    // **Forced paints are synchronous.** The header is drawn synchronously
+    // and the body must not be the one thing waiting for a frame a hidden
+    // web view never gets (task 3498, #3502); only scrolling coalesces.
+    renderQueue.request(!!force);
+  }
+
+  // The page's one painter. `render-queue.js` is the rule about **when**;
+  // this is what happens when it says now.
+  var renderQueue = (window.PolterCSVRender || {
+    create: function () {
+      return {
+        request: function (force) {
+          if (force) render();
+          else requestAnimationFrame(function () { render(); });
+        }
+      };
+    }
+  }).create({
+    raf: function (cb) { requestAnimationFrame(cb); },
+    render: render
+  });
+
+  function render() {
+    var cols = columnCount();
+    var total = state.view.length;
+    var bodyH = total * ROW_H;
+    el.body.style.height = bodyH + "px";
+
+    var headH = ROW_H;
+    var viewport = el.grid.clientHeight - headH;
+    var scrollTop = el.grid.scrollTop;
+    var first = Math.max(0, Math.floor(scrollTop / ROW_H) - OVERSCAN);
+    var visible = Math.ceil(Math.max(0, viewport) / ROW_H) + OVERSCAN * 2;
+    var last = Math.min(total, first + visible);
+
+    el.rows.style.transform = "translateY(" + (first * ROW_H) + "px)";
+    el.rows.textContent = "";
+    for (var r = first; r < last; r++) {
+      var vi = r;
+      var item = state.values[state.view[vi]];
+      var record = state.model && state.model.records[item.recordIndex];
+      var row = document.createElement("div");
+      row.className = "row";
+      var num = document.createElement("div");
+      num.className = "rownum";
+      num.textContent = String(item.line);
+      row.appendChild(num);
+      for (var c = 0; c < cols; c++) {
+        var cell = document.createElement("div");
+        cell.className = "cell";
+        var value = c < item.values.length && item.values[c] != null ? item.values[c] : "";
+        cell.textContent = value;
+        if (value) cell.title = value;
+        var field = record && record.fields ? record.fields[c] : null;
+        if (field && field.dirty) cell.classList.add("dirty");
+        if (state.editing) {
+          cell.classList.add("editable");
+          cell.addEventListener("click", (function (viewIndex, col, element) {
+            return function () { startEdit(viewIndex, col, element); };
+          })(vi, c, cell));
+        }
+        row.appendChild(cell);
+      }
+      el.rows.appendChild(row);
+    }
+    if (total === 0) {
+      el.rows.textContent = "";
+    }
+  }
+
+  function showSource(on) {
+    document.body.dataset.view = on ? "source" : "table";
+    el.grid.hidden = on;
+    el.source.hidden = !on;
+    // The source pane is the file **as it was opened**, not the draft. A
+    // dirty draft would otherwise look like it had been written into the
+    // text above it, so the pane says which one it is.
+    el.sourceNote.hidden = !(on && state.dirty);
+    el.sourceNote.textContent = say("sourceDraft");
+    el.sourceToggle.classList.toggle("on", on);
+    el.sourceToggle.textContent = say(on ? "table" : "source");
+    if (!on) drawWindow(true);
+  }
+
+  // ---- Wiring ------------------------------------------------------------
+
+  el.grid.addEventListener("scroll", function () { drawWindow(false); });
+  window.addEventListener("resize", function () { drawWindow(true); });
+  // A view that was occluded while it loaded had no frames to paint with;
+  // when it comes back, draw once now rather than waiting for a scroll.
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) drawWindow(true);
+  });
+  // Filtering walks every loaded row; a keystroke that does it twice (once
+  // per character of a paste) is what makes a large file feel stuck. One
+  // short settle is enough for a person and cheap for the table.
+  var filterTimer = null;
+  el.filter.addEventListener("input", function () {
+    if (filterTimer) clearTimeout(filterTimer);
+    filterTimer = setTimeout(function () {
+      state.filter = el.filter.value;
+      applyFilter();
+    }, 120);
+  });
+  el.encoding.addEventListener("change", function () {
+    // **A different encoding would decode the draft's bytes another way and
+    // throw the draft away.** Refuse the change while there is one, rather
+    // than silently discarding it.
+    if (state.dirty) {
+      el.encoding.value = state.encoding;
+      notice(say("saveFirst"), true);
+      return;
+    }
+    var choice = el.encoding.value;
+    if (choice === "auto") {
+      var d = detectEncoding(state.bytes);
+      state.encoding = d.label; state.bom = d.bom; state.certain = d.certain;
+      notice(d.certain ? say("detected", { Label: labels[d.label] || d.label }) : say("unknownEncoding"), !d.certain);
+    } else {
+      state.encoding = choice; state.bom = false; state.certain = true;
+      notice(say("detected", { Label: labels[choice] || choice }), false);
+    }
+    loadText(state.encoding);
+  });
+  el.sourceToggle.addEventListener("click", function () {
+    if (state.edit) commitEdit();
+    showSource(document.body.dataset.view !== "source");
+  });
+  el.editToggle.addEventListener("click", toggleEditing);
+  el.save.addEventListener("click", function () { runSave(); });
+  el.discard.addEventListener("click", discardChanges);
+
+  async function applyLook() {
+    if (!window.polter || typeof window.polter.look !== "function") return;
+    try {
+      var look = await window.polter.look();
+      var root = document.documentElement.style;
+      if (look && look.colours) {
+        var c = look.colours;
+        if (c.text) root.setProperty("--text", c.text);
+        if (c.text_secondary) root.setProperty("--text-secondary", c.text_secondary);
+        if (c.text_tertiary) root.setProperty("--text-tertiary", c.text_tertiary);
+        if (c.well) root.setProperty("--well", c.well);
+        if (c.panel) root.setProperty("--panel", c.panel);
+        if (c.line) root.setProperty("--line", c.line);
+        if (c.problem) root.setProperty("--problem", c.problem);
+      }
+      if (look && look.font) {
+        if (look.font.ui) root.setProperty("--font-ui", '"' + look.font.ui + '", system-ui, sans-serif');
+        if (look.font.mono) root.setProperty("--font-mono", '"' + look.font.mono + '", monospace');
+      }
+      if (look && look.size) {
+        var body = look.size.body, min = look.size.min;
+        var size = typeof min === "number" ? Math.max(body || min, min) : body;
+        if (typeof size === "number") root.setProperty("--size-body", size + "px");
+      }
+      if (look && look.radius && typeof look.radius.card === "number") {
+        root.setProperty("--radius-card", look.radius.card + "px");
+      }
+    } catch (e) { /* tokens are a courtesy; the table is the job. */ }
+  }
+
+  async function run() {
+    var polter = window.polter;
+    if (!polter || typeof polter.info !== "function" || typeof polter.read !== "function") {
+      el.empty.className = "notice problem";
+      el.empty.textContent = say("noBridge");
+      return;
+    }
+    applyLook();
+    el.empty.textContent = say("loading");
+
+    var info;
+    try { info = await polter.info(); } catch (why) { return failed(why); }
+    if (!info || typeof info !== "object") return failed("the file could not be described");
+    state.info = info;
+    el.name.textContent = info.name || "";
+    if (info.kind !== "file") {
+      document.body.classList.add("refused");
+      el.empty.className = "refusal";
+      el.empty.textContent = say("notFile");
+      return;
+    }
+
+    // **Before the first read**: the sentence is about the read that would
+    // otherwise already have happened.
+    if (typeof info.size === "number" && info.size > MAX_BYTES) {
+      el.empty.className = "notice";
+      el.empty.textContent = say("tooLarge", { Size: bytes(info.size), Limit: bytes(MAX_BYTES) });
+      updateMeta();
+      return;
+    }
+    if (info.size === 0) { el.empty.textContent = say("empty"); updateMeta(); return; }
+
+    var data;
+    try { data = await readAll(info.size); } catch (why) { return failed(why); }
+    state.bytes = data;
+
+    var detected = detectEncoding(data);
+    state.encoding = detected.label;
+    state.bom = detected.bom;
+    state.certain = detected.certain;
+    el.encoding.value = detected.certain ? detected.label : "auto";
+
+    try { loadText(state.encoding); }
+    catch (why) {
+      el.empty.className = "notice problem";
+      el.empty.textContent = say("notCsv", { Why: String(why) });
+      return;
+    }
+
+    if (state.values.length === 0) {
+      el.empty.textContent = say("noRows");
+      el.grid.hidden = true;
+      return;
+    }
+    el.empty.textContent = "";
+    el.grid.hidden = false;
+    updateMeta();
+    drawWindow(true);
+    showSource(false);
+  }
+
+  run();
+})();
+</script>
+</body>
+</html>

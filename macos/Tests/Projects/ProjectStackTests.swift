@@ -63,7 +63,7 @@ struct ProjectStackTests {
         let file = Self.project(try Self.capture(try Self.stackedTree(t), t))
         let bytes = try file.encoded()
         let text = try #require(String(bytes: bytes, encoding: .utf8))
-        #expect(text.hasPrefix(#"{"format":3,"#))
+        #expect(text.hasPrefix(#"{"format":4,"#))
         // The stack as `Project.zig`'s module comment spells it.
         #expect(text.contains(
             #"{"kind":"stack","shown":1,"members":[{"kind":"leaf","cwd":"/2","title":"t2","scrollback":"2.snap","agent":{"kind":"none"}},"#

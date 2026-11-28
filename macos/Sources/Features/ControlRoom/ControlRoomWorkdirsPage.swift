@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// The working-directories page: the v3 three-column shape (task 2643,
@@ -93,6 +94,10 @@ struct ControlRoomWorkdirsPage: View {
     /// file could not be opened. Said on the page, in the core's own words
     /// where the core gave any.
     @State private var refusal: String?
+    /// Which registration of the leave guard is this page's (task 3492):
+    /// the model holds one, and a page that goes must not clear the one the
+    /// page that replaced it just set.
+    @State private var leaveToken = UUID()
 
     /// **The width the person dragged the left column to.** The column is
     /// drawn at `Split.drawn(wanted: asked, container:)` -- this squeezed
@@ -224,6 +229,7 @@ struct ControlRoomWorkdirsPage: View {
         .onAppear {
             model.refreshWorkdirs()
             readOpenDirectories()
+            registerLeaveGuard()
             // **A walk stopped by leaving the page is carried on when it
             // comes back**, under a new generation: `onDisappear` ticked the
             // one it was running under, so the round in flight wrote nothing
@@ -310,7 +316,65 @@ struct ControlRoomWorkdirsPage: View {
         // queue will run later, and a page nobody is looking at must not go
         // on reading directories -- nor write its results back over the
         // search the next visit starts.
-        .onDisappear { generation &+= 1 }
+        .onDisappear {
+            generation &+= 1
+            clearLeaveGuard()
+        }
+    }
+
+    /// **The group and the page can change under this page, and either
+    /// destroys its one live page** (task 3492). The guard the tab strip
+    /// uses is registered with the model, which calls it before it changes
+    /// either; the group is read at the moment of the ask and not captured,
+    /// because this page's identity survives a change of group.
+    private func registerLeaveGuard() {
+        let token = UUID()
+        leaveToken = token
+        model.workdirsLeaveOwner = token
+        model.workdirsBeforeLeave = { [weak model] leave, stay in
+            guard let model else { return true }
+            let key = PreviewSlot.workdirsKey(group: model.selection ?? "")
+            let tabs = ghostty.previewStore.workbench(key)
+            guard let current = tabs.current, current.dirty else { return true }
+            askDraftSheet { answer in
+                switch answer {
+                case .cancel:
+                    stay()
+                case .save:
+                    // **A save answers later**, and only its success on the
+                    // very page/ticket that was asked about lets the move
+                    // go (task 3492). A cancel, a failure, or a page that
+                    // changed underneath keeps this page.
+                    let token = ghostty.previewStore.state(key).token
+                    var answered = false
+                    saveCurrent { saved in
+                        guard !answered else { return }
+                        answered = true
+                        guard saved,
+                              ghostty.previewStore.workbench(key).selected == current.id,
+                              ghostty.previewStore.state(key).token == token
+                        else { return stay() }
+                        var updated = ghostty.previewStore.workbench(key)
+                        updated.setDirty(current.id, false)
+                        ghostty.previewStore.setWorkbench(key, updated)
+                        leave()
+                    }
+                case .discard:
+                    var updated = ghostty.previewStore.workbench(key)
+                    _ = updated.answered(current.id, .discard)
+                    ghostty.previewStore.setWorkbench(key, updated)
+                    leave()
+                }
+            }
+            return false
+        }
+    }
+
+    private func clearLeaveGuard() {
+        if model.workdirsLeaveOwner == leaveToken {
+            model.workdirsBeforeLeave = nil
+            model.workdirsLeaveOwner = nil
+        }
     }
 
     /// **The page's box, laid out from the numbers it was handed.**
@@ -936,6 +1000,11 @@ struct ControlRoomWorkdirsPage: View {
                 Button {
                     tree.select(dir.id)
                     tree.toggle(dir.id)
+                    // **Opening a root asks again after a failed read**: a
+                    // failure is not an answer (task 3492). A level that
+                    // came back stays, so a directory that is really empty
+                    // is not re-read on every click.
+                    if tree.isOpen(dir.id) { levels.retry(dir.path) }
                     readOpenDirectories()
                 } label: {
                     rootRow(dir, open: open, over: over)
@@ -947,9 +1016,44 @@ struct ControlRoomWorkdirsPage: View {
                 )
             }
 
-            if open { tree(for: dir) }
+            if open {
+                if !dir.readable {
+                    // **The row exists and says why it has no files** (task
+                    // 3492). Without this an unreadable root was an open,
+                    // childless row: exactly what a broken tree looks like.
+                    rootReasonRow(dir)
+                } else {
+                    // A readable root whose read failed keeps the core's own
+                    // sentence -- the one `tree(for:)` can only draw for a
+                    // child directory.
+                    if let why = levels.refusal(dir.path) { refusalRow(why, depth: 1) }
+                    tree(for: dir)
+                }
+            }
         }
         .padding(.top, first ? 0 : (open ? Tile.rootOpenGap : Tile.rootGap))
+    }
+
+    /// The sentence under a root the core says may not be read. **The core's
+    /// tag, in the page's words** -- `too_wide` is the only reason today
+    /// (`Workdirs.Why`), and a tag this page has not heard of is shown as it
+    /// arrived rather than turned into "empty".
+    private func rootReasonRow(_ dir: ControlRoomWorkdirs.Dir) -> some View {
+        Text(reasonWords(dir))
+            .font(.system(size: Tile.wordsSize))
+            .foregroundStyle(theme.textTertiary.color)
+            .lineLimit(2)
+            .padding(.leading, Tile.rootPadX + Tile.treeIndent)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: Tile.treeRowHeight)
+    }
+
+    private func reasonWords(_ dir: ControlRoomWorkdirs.Dir) -> String {
+        switch dir.why {
+        case "too_wide": return Tile.tooWide
+        case .some(let why) where !why.isEmpty: return why
+        default: return Tile.tooWide
+        }
     }
 
     /// A root: 48pt, two lines -- the name with who is in it, over the path
@@ -1366,7 +1470,6 @@ struct ControlRoomWorkdirsPage: View {
         VStack(spacing: 0) {
             workHead
             workBody
-            workFoot
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -1409,13 +1512,27 @@ struct ControlRoomWorkdirsPage: View {
         let current = workbench.selected == file.id
         return HStack(spacing: CGFloat(Look.StackTab.gap)) {
             Button { select(file) } label: {
-                Text(file.title())
-                    .font(PaneStackStripView.nameFont(current: current).swiftUI)
-                    .foregroundStyle(current ? theme.text.color : theme.textSecondary.color)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+                HStack(spacing: 4) {
+                    if file.pinned {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(theme.textSecondary.color)
+                            .accessibilityHidden(true)
+                    }
+                    Text(file.title())
+                        .font(PaneStackStripView.nameFont(current: current).swiftUI)
+                        .foregroundStyle(current ? theme.text.color : theme.textSecondary.color)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                    if file.dirty {
+                        Circle()
+                            .fill(theme.textSecondary.color)
+                            .frame(width: 5, height: 5)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(file.path)
@@ -1435,6 +1552,46 @@ struct ControlRoomWorkdirsPage: View {
             }
         }
         .help(file.path)
+        .contextMenu { workTabMenu(file) }
+    }
+
+    /// The file tab's own menu (task 3492): the closing four, pin, and the
+    /// two ways to take the file somewhere else. **Drawn with the system's
+    /// own menu, the way a pane's tab is** (`polterPaneMenu`): the rows,
+    /// their order and their symbols are Polter's, the drawing is the app's.
+    ///
+    /// **Close Others and Close to the Right leave pinned tabs open**;
+    /// Close All closes them. The unsaved tabs are a different matter: none
+    /// of the bulk closes takes one, and the single Close asks first
+    /// (`leaveAllowed`), so nothing here can throw text away without a word.
+    @ViewBuilder
+    private func workTabMenu(_ file: PreviewSlot.Workbench.File) -> some View {
+        Button { close(file) } label: {
+            Label(Tile.closeTab, systemImage: "xmark")
+        }
+        Button { closeOthers(file) } label: {
+            Label(Tile.closeOthers, systemImage: "xmark.square")
+        }
+        .disabled(workbench.files.count < 2)
+        Button { closeRight(file) } label: {
+            Label(Tile.closeRight, systemImage: "arrow.right.to.line")
+        }
+        .disabled(workbench.files.last?.id == file.id)
+        Button { closeAllTabs() } label: {
+            Label(Tile.closeAll, systemImage: "rectangle.stack.badge.minus")
+        }
+        Divider()
+        Button { togglePin(file) } label: {
+            Label(file.pinned ? Tile.unpinTab : Tile.pinTab,
+                  systemImage: file.pinned ? "pin.slash" : "pin")
+        }
+        Divider()
+        Button { copyPath(file) } label: {
+            Label(Tile.copyPath, systemImage: "doc.on.doc")
+        }
+        Button { reveal(file) } label: {
+            Label(Tile.showInFinder, systemImage: "folder")
+        }
     }
 
     /// Where the file's lines go, and -- with none picked -- the one thing
@@ -1448,6 +1605,7 @@ struct ControlRoomWorkdirsPage: View {
     @ViewBuilder
     private var workBody: some View {
         let state = ghostty.previewStore.state(cell)
+        let dirtyOf = workbench.selected
         if !state.token.isEmpty {
             // **One body for every shell** (task 3153). The pane, this page
             // and the chat's sidebar draw a ticket through `PreviewBody`, so
@@ -1456,7 +1614,13 @@ struct ControlRoomWorkdirsPage: View {
             // (task 2574 put the "not built here yet" sentence on both
             // shells); task 2793 built the view and taught the pane, and
             // this page kept the old words -- one plugin, two faces.
-            PreviewBody(token: state.token, presentation: state.presentation)
+            //
+            // The page's `dirty` answer is kept on the tab it belongs to
+            // (task 3492), so a close can refuse to throw the text away.
+            // **The tab is fixed here**: a page that says it as it is being
+            // replaced must not mark the tab that replaced it.
+            PreviewBody(token: state.token, presentation: state.presentation,
+                        onDirty: { dirty in markDirty(dirty, for: dirtyOf) })
         } else {
             VStack(spacing: 0) {
                 Spacer(minLength: 0)
@@ -1474,22 +1638,18 @@ struct ControlRoomWorkdirsPage: View {
         }
     }
 
-    /// The foot: 32pt, what is in the pane and what the bars beside the
-    /// lines mean (`files.css`, `.foot`).
-    private var workFoot: some View {
-        HStack(spacing: Tile.footGap) {
-            Spacer(minLength: 0)
-            Text(Tile.theirsLegend)
-                .font(.system(size: Tile.wordsSize))
-                .foregroundStyle(theme.textSecondary.color)
-                .lineLimit(1)
-                .truncationMode(.tail)
-        }
-        .padding(.horizontal, Tile.headPadX)
-        .frame(height: Tile.footHeight)
-        .overlay(alignment: .top) {
-            Rectangle().fill(theme.line.color).frame(height: CGFloat(Look.Line.hairline))
-        }
+    /// The page's own word about unsaved changes, kept on the tab it belongs
+    /// to (task 3492). **No row of its own any more**: the legend that used
+    /// to sit here is the page's footer's, on the same line as the position,
+    /// the encoding and the zoom.
+    private func markDirty(_ dirty: Bool, for fileID: String?) {
+        // Only the page in the one live slot is the selected tab's; a page
+        // being replaced can still say something as it goes, and that says
+        // nothing about the tab that replaced it.
+        guard let fileID, workbench.selected == fileID else { return }
+        var tabs = workbench
+        tabs.setDirty(fileID, dirty)
+        ghostty.previewStore.setWorkbench(cell, tabs)
     }
 
     // MARK: - Asking the core
@@ -1515,6 +1675,13 @@ struct ControlRoomWorkdirsPage: View {
     private func readOpenDirectories() {
         guard ready, let answer = model.workdirs else { return }
         for dir in dirs where tree.isOpen(dir.id) {
+            // **The core lists `/`, the home directory and above but says
+            // nothing in them may be read** (`Workdirs.Why.too_wide`). A
+            // ticket for one is refused, and a refusal is not a level, so
+            // `nodes` drew an open root with no rows and no sentence. The
+            // root draws the core's reason; nothing is asked here (task
+            // 3492, the Windows real-machine blocker's mac half).
+            guard dir.readable else { continue }
             guard !levels.hasAsked(dir.path) else { continue }
             read(dir.path, rel: "", workdirId: dir.id)
         }
@@ -1600,7 +1767,15 @@ struct ControlRoomWorkdirsPage: View {
     /// and is put in the workbench -- **this page's own cell, for the group
     /// in front** (task 2775), so the chat page's sidebar keeps its own file.
     private func open(_ node: Node) {
-        guard let dir = dirs.first(where: { ControlRoomWorkdirs.contains($0.path, node.path) }) else {
+        // **The model's one answer, not a second one here** (task 3492): a
+        // file nested inside two roots belongs to the **most specific
+        // readable** one (`directory(holding:in:)`). `dirs.first(where:
+        // contains)` looks the same and is not: with an unreadable HOME row
+        // before a readable `~/t3502-work` row it picked HOME, and the
+        // ticket was refused with `too_wide` ("this working directory is
+        // one that is not read from") for a file the child row may read.
+        guard let answer = model.workdirs,
+              let dir = ControlRoomWorkdirs.directory(holding: node.path, in: answer) else {
             refusal = ControlRoomWorkdirs.noDirectory
             return
         }
@@ -1610,6 +1785,13 @@ struct ControlRoomWorkdirsPage: View {
     private func select(_ file: PreviewSlot.Workbench.File) {
         // Clicking the current tab keeps its scroll position and its ticket.
         if workbench.selected == file.id && !ghostty.previewStore.state(cell).token.isEmpty { return }
+        // **The one live slot is replaced, so the draft in it is destroyed
+        // with the page**: a tab with unsaved text is asked about first and
+        // only an explicit Discard lets it go (task 3492).
+        leaveAllowed(for: workbench.selected) { selectNow(file) }
+    }
+
+    private func selectNow(_ file: PreviewSlot.Workbench.File) {
         var tabs = workbench
         tabs.open(file)
         ghostty.previewStore.setWorkbench(cell, tabs)
@@ -1629,10 +1811,12 @@ struct ControlRoomWorkdirsPage: View {
         _ = PreviewTicket.close(source, token: oldToken)
     }
 
-    private func close(_ file: PreviewSlot.Workbench.File) {
-        var tabs = workbench
-        let previous = tabs.selected
-        tabs.close(file.id)
+    /// Put `tabs` in the store, and -- when the selected tab changed -- give
+    /// the old ticket back and open the new one. **One place**, so closing a
+    /// tab with its x and closing four of them from the menu cannot disagree
+    /// about what a selection change does.
+    private func apply(_ tabs: PreviewSlot.Workbench) {
+        let previous = workbench.selected
         ghostty.previewStore.setWorkbench(cell, tabs)
         guard previous != tabs.selected else { return }
         let oldToken = ghostty.previewStore.state(cell).token
@@ -1640,6 +1824,119 @@ struct ControlRoomWorkdirsPage: View {
         _ = PreviewTicket.close(source, token: oldToken)
         refusal = nil
         if let next = tabs.current { select(next) }
+    }
+
+    /// Close one tab -- the x on it, or the menu's first row. **The same
+    /// leave-before guard a switch uses** (task 3492).
+    private func close(_ file: PreviewSlot.Workbench.File) {
+        leaveAllowed(for: file.id) { closeNow(file) }
+    }
+
+    /// The close the answer said yes to.
+    private func closeNow(_ file: PreviewSlot.Workbench.File) {
+        var tabs = workbench
+        guard tabs.close(file.id, force: true) else { return }
+        apply(tabs)
+    }
+
+    /// **The one leave-before guard** (task 3492): if `path` has unsaved
+    /// text, ask Save / Discard / Cancel -- **Cancel is the default** -- and
+    /// only an explicit Discard clears the flag and lets `then` run. Save is
+    /// 3493's seam (`saveCurrent`); until it exists the page stays.
+    ///
+    /// Used by the tab's ×, a click on another tab or another file, and by
+    /// the model's `workdirsBeforeLeave` when the group or the page changes
+    /// -- every way the one live page can be destroyed.
+    private func leaveAllowed(for path: String?, then: @escaping () -> Void) {
+        guard let path, workbench.unsaved(path) else { return then() }
+        askDraftSheet { answer in
+            switch answer {
+            case .cancel:
+                break
+            case .save:
+                // The same rule as the model's guard: only a save that
+                // finished on this page and this ticket lets it go.
+                let token = ghostty.previewStore.state(cell).token
+                var answered = false
+                saveCurrent { saved in
+                    guard !answered else { return }
+                    answered = true
+                    guard saved,
+                          workbench.selected == path,
+                          ghostty.previewStore.state(cell).token == token
+                    else { return }
+                    var tabs = workbench
+                    tabs.setDirty(path, false)
+                    ghostty.previewStore.setWorkbench(cell, tabs)
+                    then()
+                }
+            case .discard:
+                var tabs = workbench
+                _ = tabs.answered(path, .discard)
+                ghostty.previewStore.setWorkbench(cell, tabs)
+                then()
+            }
+        }
+    }
+
+    /// **3493's seam** (task 3492): saving the file in the editor.
+    ///
+    /// Contract, agreed with the guard: **call `done` exactly once, on the
+    /// main thread**, with `true` only when this page's own bytes were
+    /// saved **and the ticket it was opened under is still the one
+    /// showing**. The guard re-checks the selected tab and the ticket before
+    /// it leaves, so a save that landed on a page that has since been
+    /// replaced closes nothing. Not built here: it says so and calls
+    /// `done(false)`; the page stays.
+    private func saveCurrent(_ done: @escaping (Bool) -> Void) {
+        // **The page saves, not this view** (task 3493). The text lives in
+        // the web view, and its own Save runs the core's `propose` and this
+        // host's native confirmation. `PreviewBridge.savePage` answers true
+        // only when the page said so **and** this bridge saw the core's
+        // `written` itself; every other outcome is false. The caller
+        // (`leaveAllowed`) re-checks the tab and ticket before it leaves and
+        // is the one that clears the tab's dirty.
+        let state = ghostty.previewStore.state(cell)
+        guard !state.token.isEmpty,
+              let bridge = PreviewBridge.liveBridge(forToken: state.token)
+        else {
+            done(false)
+            return
+        }
+        bridge.savePage(done)
+    }
+
+    private func closeOthers(_ file: PreviewSlot.Workbench.File) {
+        var tabs = workbench
+        tabs.closeOthers(than: file.id)
+        apply(tabs)
+    }
+
+    private func closeRight(_ file: PreviewSlot.Workbench.File) {
+        var tabs = workbench
+        tabs.closeToRight(of: file.id)
+        apply(tabs)
+    }
+
+    private func closeAllTabs() {
+        var tabs = workbench
+        tabs.closeAll()
+        apply(tabs)
+    }
+
+    private func togglePin(_ file: PreviewSlot.Workbench.File) {
+        var tabs = workbench
+        tabs.setPinned(file.id, !file.pinned)
+        ghostty.previewStore.setWorkbench(cell, tabs)
+    }
+
+    private func copyPath(_ file: PreviewSlot.Workbench.File) {
+        NSPasteboard.general.clearContents()
+        _ = NSPasteboard.general.setString(file.path, forType: .string)
+    }
+
+    private func reveal(_ file: PreviewSlot.Workbench.File) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file.path)])
     }
 
     private func open(_ hit: Search.Hit) {
@@ -2033,14 +2330,16 @@ private enum Tile {
     static let searchTabGap: CGFloat = 2
     static let searchStatusHeight: CGFloat = 28
 
-    // `files.css`: `.fh { height: 40px; padding: 0 8px 0 16px }`, and
-    // `.foot { height: 32px; padding: 0 16px; gap: 16px }`.
+    // `files.css`: `.fh { height: 40px; padding: 0 8px 0 16px }`.
+    //
+    // ⚠️ **There is no foot row here any more** (task 3492). The legend the
+    // design puts in `.foot` is the preview page's footer's now, on the same
+    // line as the position, the encoding and the zoom (`edit-text`'s
+    // `index.html`): two rows said the same bottom twice.
     static let workHeadHeight: CGFloat = 40
     static let headPadX: CGFloat = 16
     static let headPadRightX: CGFloat = 8
     static let headGap: CGFloat = 8
-    static let footHeight: CGFloat = 32
-    static let footGap: CGFloat = 16
 
     // The state a part of the design is in while nothing sends it data.
     static let emptyGlyph = "doc.text"
@@ -2062,6 +2361,9 @@ private enum Tile {
     /// answered for *yet* is not a group with no directories, and the two
     /// read the same if they share a sentence.
     static let rootsWaiting = String(localized: "Reading the working directories…", comment: "工作目录页：自己的那组工作目录还没回来时的那一行")
+    /// The core's `Workdirs.Why.too_wide` in the page's words (task 3492):
+    /// `/`, the home directory and the one above are listed and not read.
+    static let tooWide = String(localized: "This directory is too wide to read from.", comment: "工作目录页：不可读的根（/、home、上一级）下的一句")
     static let collapseAll = String(localized: "Collapse all", comment: "工作目录页：把所有根收起来的那条链接")
     /// The two refresh buttons' tooltips (task 2699), which are the design's
     /// own two words: 刷新文件 over the explorer's tree and 刷新搜索 over the
@@ -2075,10 +2377,26 @@ private enum Tile {
     static let refreshSearch = String(localized: "Refresh search", comment: "工作目录页：搜索面板一侧刷新的提示")
     static let workbench = String(localized: "Workbench", comment: "工作目录页：右栏顶栏左侧，没有选中文件时的面包屑")
     static let pickFile = String(localized: "Pick a file to see its code and its changes", comment: "工作目录页：右栏代码区为空时的提示")
-    /// The legend for the bar beside a changed line. **No `{agent}` in it**,
-    /// deliberately: the design writes 你打开以后 frontend 改过的行, and who
-    /// changed a line is `PreviewSlot`'s to say.
-    static let theirsLegend = String(localized: "The bars at the left mark lines changed after you opened this file", comment: "工作目录页：右栏底栏右侧，差异竖条的图例")
+
+    // The file tab's menu (task 3492). The closing four, pin, and the two
+    // ways to take the file somewhere else -- the rows a common IDE offers,
+    // under Polter's words.
+    static let closeTab = String(localized: "Close Tab", comment: "工作目录页：文件标签右键菜单，关闭这一个标签")
+    static let closeOthers = String(localized: "Close Others", comment: "工作目录页：文件标签右键菜单，关闭其他标签（固定的和未保存的保留）")
+    static let closeRight = String(localized: "Close to the Right", comment: "工作目录页：文件标签右键菜单，关闭右侧的标签（固定的和未保存的保留）")
+    static let closeAll = String(localized: "Close All", comment: "工作目录页：文件标签右键菜单，关闭全部标签（未保存的保留）")
+    static let pinTab = String(localized: "Pin", comment: "工作目录页：文件标签右键菜单，把这个标签固定在最前")
+    static let unpinTab = String(localized: "Unpin", comment: "工作目录页：文件标签右键菜单，解除这个标签的固定")
+    static let copyPath = String(localized: "Copy Path", comment: "工作目录页：文件标签右键菜单，复制文件的完整路径")
+    static let showInFinder = String(localized: "Show in Finder", comment: "工作目录页：文件标签右键菜单，在访达里选中这个文件")
+    static let unsavedTitle = String(localized: "This file has unsaved changes.", comment: "工作目录页：离开有未保存内容的文件标签时的问句")
+    static let unsavedBody = String(localized: "If you close it or switch away, the changes will be lost.", comment: "工作目录页：离开有未保存内容的文件标签时的说明")
+    static let discardChanges = String(localized: "Discard Changes", comment: "工作目录页：离开有未保存内容的文件标签时，确认放弃")
+    /// The other two answers (task 3492), and the sentence for the seam that
+    /// is 3493's until saving exists.
+    static let save = String(localized: "Save", comment: "工作目录页：有未保存内容的文件，询问里的保存")
+    static let cancel = String(localized: "Cancel", comment: "工作目录页：有未保存内容的文件，询问里的取消（默认）")
+    static let savingNotYet = String(localized: "Saving from this preview is not built yet, so nothing was discarded.", comment: "工作目录页：暂时不能保存时的提示")
 
     // The search panel's own words (task 2670 S5).
     static let tabContent = String(localized: "Search in files", comment: "工作目录页：搜索面板的模式页签，本轮置灰")
@@ -2087,4 +2405,51 @@ private enum Tile {
     static let searchIdle = String(localized: "Type a name to look for a file", comment: "工作目录页：搜索框还没输入时的那一行")
     static let stillLooking = String(localized: "Still looking", comment: "工作目录页：搜索还没走完、暂时没有结果时的那一行")
     static let noSuchName = String(localized: "No file by that name", comment: "工作目录页：搜索走完且一个都没找到时的那一行")
+}
+
+/// The three-way question about unsaved text (task 3492): **Cancel is the
+/// first button -- rightmost, and what Return and Escape press** -- Discard
+/// is marked destructive, and Save is 3493's seam. A sheet on the window and
+/// never `runModal`: a modal closing changes the window's occlusion, which
+/// the control room's lending reads as the supervisor going out of sight
+/// (`ControlRoomGroupAlerts` says why).
+@MainActor
+private func askDraftSheet(_ completion: @escaping (PreviewSlot.Workbench.Draft) -> Void) {
+    let alert = NSAlert()
+    alert.messageText = Tile.unsavedTitle
+    alert.informativeText = Tile.unsavedBody
+    alert.alertStyle = .warning
+    alert.addButton(withTitle: Tile.cancel)
+    alert.addButton(withTitle: Tile.discardChanges)
+    alert.addButton(withTitle: Tile.save)
+    alert.buttons[1].hasDestructiveAction = true
+    guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return completion(.cancel) }
+    var monitor: Any?
+    monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        guard event.window === alert.window,
+              LogManagementAlert.isEscape(keyCode: event.keyCode, flags: event.modifierFlags) else { return event }
+        alert.buttons[0].performClick(nil)
+        return nil
+    }
+    alert.beginSheetModal(for: window) { response in
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        switch response {
+        case .alertFirstButtonReturn: completion(.cancel)
+        case .alertSecondButtonReturn: completion(.discard)
+        case .alertThirdButtonReturn: completion(.save)
+        default: completion(.cancel)
+        }
+    }
+}
+
+/// 3493's save is not here yet; say so rather than let the page be replaced
+/// with the draft still unreachable.
+@MainActor
+private func saySavingNotBuilt() {
+    let alert = NSAlert()
+    alert.messageText = Tile.savingNotYet
+    alert.alertStyle = .informational
+    alert.addButton(withTitle: String(localized: "OK", comment: "工作目录页：暂时不能保存的提示上的按钮"))
+    guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
+    alert.beginSheetModal(for: window)
 }

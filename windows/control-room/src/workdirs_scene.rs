@@ -42,7 +42,7 @@
 use crate::layout::Rect;
 use crate::look::{font, radius, Rgba, Theme};
 use crate::scene::{self, Align, Face, Item, Part, Piece, Side, Style};
-use crate::workdirs::{Failure, Page};
+use crate::workdirs::{Failure, Page, Tabs};
 
 /// What the page says itself. **The macOS host's words, word for word**
 /// (`ControlRoomWorkdirsPage`'s `Tile`), so that one translation serves
@@ -80,6 +80,19 @@ pub mod msg {
     /// A file the core would not open a ticket for, with no sentence of its
     /// own.
     pub const NOT_OPENED: &str = "This file cannot be previewed.";
+
+    /// **Why an open root has no rows**: the core lists the root, the home
+    /// directory and above, and says they may not be read
+    /// (`Workdirs.Why.too_wide`). Before this sentence the row was open,
+    /// childless and silent -- drawn exactly like a tree that had lost its
+    /// files (task 3492 diagnosis).
+    pub const TOO_WIDE: &str = "This directory is too wide to read from.";
+
+    // The workbench tab's menu and its unsaved question are the **host's**
+    // (task 3492): `control_room.rs` calls `tr("…")` with literals, because
+    // `xgettext` runs with `--keyword=tr` and only a literal reaches `po/`.
+    // This page keeps no copy of those words -- the workdirs page's own
+    // words remain plain/English, as `msg`'s header says.
 }
 
 /// Sizes, in points, from the design (`files4.css` / `files3.css` /
@@ -131,6 +144,28 @@ pub mod tile {
     /// `.wdr`'s bar: `.fh { height: 40px; padding: 0 8px 0 16px }`.
     pub const WORK_HEAD: f64 = 40.0;
     pub const WORK_PAD_X: f64 = 16.0;
+
+    // The workbench's tabs (task 3492). **A fixed width**, as the macOS
+    // host's `StackTab.minWidth * 2` is: a path is elided in the middle, the
+    // tab is not re-flowed around it. The strip is a window onto the list
+    // (`View::tab_start`), moved by the wheel, so a fourth tab is reached
+    // rather than drawn off the edge.
+    pub const WORK_TAB_WIDTH: f64 = 160.0;
+    pub const WORK_TAB_HEIGHT: f64 = 28.0;
+    pub const WORK_TAB_GAP: f64 = 4.0;
+    pub const WORK_TAB_INSET: f64 = 8.0;
+    pub const WORK_TAB_PAD_X: f64 = 8.0;
+    /// The × on a tab, and the box it is drawn in.
+    pub const WORK_TAB_CLOSE: f64 = 16.0;
+    /// The pinned mark's box, and the unsaved dot's diameter.
+    pub const WORK_TAB_MARK: f64 = 10.0;
+    pub const WORK_TAB_DOT: f64 = 6.0;
+    /// The characters of a path a tab has room for, before the middle
+    /// ellipsis; the paint still cuts at the edge, so this only keeps a
+    /// label from being handed a string the renderer must shorten. The tab
+    /// is 160 wide with ~122 left for the path after the paddings and the ×,
+    /// and the body font is ~7 points a character.
+    pub const WORK_TAB_CHARS: usize = 18;
 }
 
 /// How wide the left column is (`Split` on the macOS host): what a drag may
@@ -196,6 +231,30 @@ pub struct RowAt {
     pub second: Option<String>,
 }
 
+/// What a press on a workbench tab is on: the tab itself, or the × at its
+/// right end (task 3492).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabWhat {
+    Body,
+    Close,
+}
+
+/// One workbench tab as the last paint drew it, with the ×'s own box so the
+/// press and the drawing cannot come apart.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TabAt {
+    /// The file's real path: the tab's key, and the same key its tree row
+    /// has.
+    pub key: String,
+    pub rect: Rect,
+    pub close: Rect,
+    pub pinned: bool,
+    pub dirty: bool,
+    pub selected: bool,
+    /// The label as it is drawn (already elided in the middle).
+    pub text: String,
+}
+
 /// Where everything on the page is, as the last paint drew it -- what the
 /// pointer is measured against and where a press goes.
 #[derive(Debug, Clone, PartialEq)]
@@ -217,6 +276,17 @@ pub struct Layout {
     pub rows: Vec<RowAt>,
     /// How tall every row is, all of it, before scrolling.
     pub content_height: f64,
+    /// The tabs this paint drew, in order. **A window onto the list**, not
+    /// all of it (`tab_start`).
+    pub tabs: Vec<TabAt>,
+    /// The strip's room: a press there may be a tab, and the wheel there
+    /// scrolls the tabs and not the tree.
+    pub strip: Rect,
+    /// The first tab drawn, as the paint clamped it.
+    pub tab_start: usize,
+    /// How many tabs fit, and how many there are.
+    pub tab_capacity: usize,
+    pub tab_count: usize,
 }
 
 impl Layout {
@@ -256,6 +326,27 @@ impl Layout {
             scroll
         };
         to.max(0.0).min(self.max_scroll())
+    }
+
+    /// The last first-tab index that still shows a full strip.
+    pub fn tab_max_start(&self) -> usize {
+        self.tab_count.saturating_sub(self.tab_capacity.max(1))
+    }
+
+    /// The first-tab index that puts the tab at `index` in sight, by as
+    /// little as it takes -- the rule `follow` uses for a row.
+    pub fn follow_tab(&self, index: usize, start: usize) -> usize {
+        follow_tab_index(index, start, self.tab_count, self.tab_capacity)
+    }
+
+    /// The tab under a page point, and whether it is the ×. **What is drawn
+    /// and what is hit are one list**; a point between tabs is not a tab.
+    pub fn tab_at(&self, x: f64, y: f64) -> Option<(&TabAt, TabWhat)> {
+        let t = self.tabs.iter().find(|t| {
+            x >= t.rect.x && x < t.rect.x + t.rect.w && y >= t.rect.y && y < t.rect.y + t.rect.h
+        })?;
+        let on_close = x >= t.close.x && x < t.close.x + t.close.w;
+        Some((t, if on_close { TabWhat::Close } else { TabWhat::Body }))
     }
 }
 
@@ -330,13 +421,18 @@ impl At {
 }
 
 /// What the page is told besides the answer: where the pointer is, how far
-/// the tree is scrolled, and what the workbench is showing.
+/// the tree is scrolled, and what the workbench has open.
 pub struct View<'a> {
     pub page: &'a Page,
     pub hover: Option<&'a str>,
     pub scroll: f64,
-    /// The file the workbench is showing: its name, as the file is called.
-    pub open_name: Option<&'a str>,
+    /// **The workbench's files, and which one is in front** (task 3492).
+    /// The host keeps this list; the scene draws its window and says where
+    /// each tab and its × are.
+    pub tabs: &'a Tabs,
+    /// The first tab drawn (the strip is a window; the wheel moves it).
+    /// Clamped by [`build`] to the last index that still fills the strip.
+    pub tab_start: usize,
     /// Why the last file pressed could not be shown, in the core's words
     /// where it gave any.
     pub open_said: Option<&'a str>,
@@ -396,6 +492,21 @@ pub fn build(view: &View, theme: &Theme, width: f64, height: f64, tr: &dyn Fn(&s
         w: workbench.w,
         h: (workbench.h - work_head.h).max(0.0),
     };
+    // The tabs' room, and the window of them this width holds (task 3492).
+    let strip = Rect {
+        x: work_head.x + tile::WORK_TAB_INSET,
+        y: work_head.y,
+        w: (work_head.w - 2.0 * tile::WORK_TAB_INSET).max(0.0),
+        h: work_head.h,
+    };
+    let tab_count = view.tabs.files().len();
+    let tab_capacity = if strip.w <= 0.0 {
+        0
+    } else {
+        (((strip.w + tile::WORK_TAB_GAP) / (tile::WORK_TAB_WIDTH + tile::WORK_TAB_GAP)).floor() as usize).max(1)
+    };
+    let tab_start = view.tab_start.min(tab_count.saturating_sub(tab_capacity));
+    let (tabs, tab_items) = lay_tabs(view, &work_head, &strip, tab_start, tab_capacity, theme);
 
     let mut items = Vec::new();
     // The three grounds, left to right. The activity bar's own is the look
@@ -415,7 +526,24 @@ pub fn build(view: &View, theme: &Theme, width: f64, height: f64, tr: &dyn Fn(&s
 
     // The tree.
     let (rows, content_height) = lay_rows(view, &viewport, tr);
-    let layout = Layout { width, height, actbar, side, workbench, header, viewport, work_head, body, rows, content_height };
+    let layout = Layout {
+        width,
+        height,
+        actbar,
+        side,
+        workbench,
+        header,
+        viewport,
+        work_head,
+        body,
+        rows,
+        content_height,
+        tabs,
+        strip,
+        tab_start,
+        tab_capacity,
+        tab_count,
+    };
 
     match view.page.answer {
         None => {
@@ -449,19 +577,19 @@ pub fn build(view: &View, theme: &Theme, width: f64, height: f64, tr: &dyn Fn(&s
         }
     }
 
-    // The workbench: its bar, and what is said while there is nothing to
-    // preview.
+    // The workbench: its bar's tabs, and what is said while there is
+    // nothing to preview.
     items.push(fill(Rect { x: work_head.x, y: work_head.y, w: work_head.w, h: line_width() }, theme.line_faint));
-    let title = match view.open_name {
-        Some(name) => name.to_string(),
-        None => tr(msg::WORKBENCH),
-    };
-    items.push(words(
-        Rect { x: work_head.x + tile::WORK_PAD_X, y: work_head.y, w: (work_head.w - 2.0 * tile::WORK_PAD_X).max(0.0), h: work_head.h },
-        &title,
-        path_style(theme.text),
-        Align::Left,
-    ));
+    if view.tabs.files().is_empty() {
+        items.push(words(
+            Rect { x: work_head.x + tile::WORK_PAD_X, y: work_head.y, w: (work_head.w - 2.0 * tile::WORK_PAD_X).max(0.0), h: work_head.h },
+            &tr(msg::WORKBENCH),
+            path_style(theme.text),
+            Align::Left,
+        ));
+    } else {
+        items.extend(tab_items);
+    }
     if let Some(said) = view.open_said {
         items.push(words(
             Rect { x: body.x + tile::WORK_PAD_X, y: body.y, w: (body.w - 2.0 * tile::WORK_PAD_X).max(0.0), h: body.h },
@@ -469,7 +597,7 @@ pub fn build(view: &View, theme: &Theme, width: f64, height: f64, tr: &dyn Fn(&s
             body_style(theme.text_secondary),
             Align::Centre,
         ));
-    } else if view.open_name.is_none() {
+    } else if view.tabs.files().is_empty() {
         items.push(words(
             Rect { x: body.x + tile::WORK_PAD_X, y: body.y, w: (body.w - 2.0 * tile::WORK_PAD_X).max(0.0), h: body.h },
             &tr(msg::PICK),
@@ -478,6 +606,128 @@ pub fn build(view: &View, theme: &Theme, width: f64, height: f64, tr: &dyn Fn(&s
         ));
     }
     (items, layout)
+}
+
+/// The tabs this width holds, from `start`, and what they are drawn as.
+///
+/// **Every tab is the same width** (the macOS host's strip is
+/// `StackTab.minWidth * 2`): the path is elided in the middle, and the
+/// strip is a window that the wheel moves. The selected tab has the
+/// terminal's own ground, a pinned tab carries the host's pin mark, and a
+/// tab with unsaved changes a dot -- the two things a close must not
+/// throw away (task 3492).
+fn lay_tabs(
+    view: &View,
+    work_head: &Rect,
+    strip: &Rect,
+    start: usize,
+    capacity: usize,
+    theme: &Theme,
+) -> (Vec<TabAt>, Vec<Item>) {
+    let mut tabs = Vec::new();
+    let mut items = Vec::new();
+    if capacity == 0 || view.tabs.files().is_empty() {
+        return (tabs, items);
+    }
+    let selected_index = view.tabs.files().iter().position(|t| view.tabs.is_selected(&t.path));
+    let y = work_head.y + (work_head.h - tile::WORK_TAB_HEIGHT) / 2.0;
+    items.push(Item::Clip { rect: Some(*strip) });
+    for (i, tab) in view.tabs.files().iter().enumerate().skip(start).take(capacity) {
+        let x = strip.x + (i - start) as f64 * (tile::WORK_TAB_WIDTH + tile::WORK_TAB_GAP);
+        let rect = Rect { x, y, w: tile::WORK_TAB_WIDTH, h: tile::WORK_TAB_HEIGHT };
+        let selected = Some(i) == selected_index;
+        if selected {
+            items.push(Item::Round {
+                rect,
+                radius: crate::look::radius::ROW,
+                color: theme.terminal_background,
+                edge: None,
+            });
+        }
+        let close = Rect {
+            x: rect.x + rect.w - tile::WORK_TAB_PAD_X - tile::WORK_TAB_CLOSE,
+            y: rect.y + (rect.h - tile::WORK_TAB_CLOSE) / 2.0,
+            w: tile::WORK_TAB_CLOSE,
+            h: tile::WORK_TAB_CLOSE,
+        };
+        let mut text_left = rect.x + tile::WORK_TAB_PAD_X;
+        let mut text_right = close.x - 6.0;
+        if tab.pinned {
+            let mark = Rect {
+                x: rect.x + tile::WORK_TAB_PAD_X,
+                y: rect.y + (rect.h - tile::WORK_TAB_MARK) / 2.0,
+                w: tile::WORK_TAB_MARK,
+                h: tile::WORK_TAB_MARK,
+            };
+            items.push(Item::Line {
+                rect: mark,
+                parts: vec![Part {
+                    piece: Piece::Mark { mark: crate::glyph::Mark::Pinned, color: theme.text_secondary, size: tile::WORK_TAB_MARK },
+                    side: Side::Lead,
+                    gap: 0.0,
+                }],
+            });
+            text_left += tile::WORK_TAB_MARK + 4.0;
+        }
+        if tab.dirty {
+            let dot = tile::WORK_TAB_DOT;
+            items.push(Item::Round {
+                rect: Rect { x: text_right - dot, y: rect.y + (rect.h - dot) / 2.0, w: dot, h: dot },
+                radius: dot / 2.0,
+                color: theme.text_secondary,
+                edge: None,
+            });
+            text_right -= dot + 4.0;
+        }
+        let ink = if selected { theme.text } else { theme.text_secondary };
+        let label = tab.label(tile::WORK_TAB_CHARS);
+        items.push(words(
+            Rect { x: text_left, y: rect.y, w: (text_right - text_left).max(0.0), h: rect.h },
+            &label,
+            path_style(ink),
+            Align::Left,
+        ));
+        items.push(Item::Text {
+            rect: close,
+            text: "×".to_string(),
+            style: body_style(ink),
+            align: Align::Centre,
+        });
+        tabs.push(TabAt {
+            key: tab.path.clone(),
+            rect,
+            close,
+            pinned: tab.pinned,
+            dirty: tab.dirty,
+            selected,
+            text: label,
+        });
+    }
+    items.push(Item::Clip { rect: None });
+    (tabs, items)
+}
+
+/// The window a strip of `count` tabs, `capacity` at a time, needs so that
+/// `index` is in it.
+///
+/// **The rule is here and not in the host**: opening a tab and closing one
+/// change the count before the next paint, so the host calls this with the
+/// count the model has now -- asking a [`Layout`] built before the change
+/// would move the window by the old count and leave the new tab off the
+/// edge (task 3492).
+pub fn follow_tab_index(index: usize, start: usize, count: usize, capacity: usize) -> usize {
+    let max = count.saturating_sub(capacity.max(1));
+    let start = start.min(max);
+    if capacity == 0 {
+        return start;
+    }
+    if index < start {
+        index
+    } else if index >= start + capacity {
+        (index + 1 - capacity).min(max)
+    } else {
+        start
+    }
 }
 
 /// **One device pixel at 100%**, in points: the hairline this host draws
@@ -503,6 +753,20 @@ fn lay_rows(view: &View, viewport: &Rect, tr: &dyn Fn(&str) -> String) -> (Vec<R
         let open = view.page.tree.is_open(&dir.id);
         push(dir.id.clone(), tile::ROOT_HEIGHT, 0, RowWhat::Root, open, dir.short.clone(), Some(dir.path.clone()));
         if !open {
+            continue;
+        }
+        // **A root the core says may not be read says why** (task 3492,
+        // the real-machine blocker): the core lists `/`, the home directory
+        // and above but marks them `readable:false` with `why:"too_wide"`.
+        // Without this the open row drew no children and no sentence, which
+        // is also what a broken tree looks like.
+        if !dir.readable {
+            let said = match dir.why.as_deref() {
+                Some("too_wide") => tr(msg::TOO_WIDE),
+                Some(why) if !why.is_empty() => why.to_string(),
+                _ => tr(msg::NOT_READ),
+            };
+            push(String::new(), tile::NOTE_ROW, 1, RowWhat::Note, false, said, None);
             continue;
         }
         for node in view.page.rows(dir) {
@@ -664,7 +928,8 @@ mod tests {
     #[test]
     fn the_columns_are_the_designs_and_the_body_is_below_the_workbench_bar() {
         let p = page(&["/w"]);
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: None };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
         let (_, l) = build(&v, &DARK, 1000.0, 600.0, &tr);
         assert_eq!(l.actbar.w, 48.0);
         assert_eq!(l.side.x, 48.0);
@@ -697,7 +962,8 @@ mod tests {
     fn the_rows_are_the_root_and_its_level_in_order() {
         let mut p = page(&["/w"]);
         p.levels.keep("/w", workdirs::read_listing(&listing(&[("sub", true), ("a.txt", false)], 0)).unwrap());
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: None };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
         let (_, l) = build(&v, &DARK, 1000.0, 600.0, &tr);
         assert_eq!(l.rows.len(), 3);
         assert_eq!(l.rows[0].what, RowWhat::Root);
@@ -714,12 +980,40 @@ mod tests {
         assert_eq!(l.content_height, tile::ROOT_HEIGHT + 2.0 * tile::TREE_ROW);
     }
 
+    /// **An open root nobody may read says why** (task 3492): the core
+    /// lists the root, the home directory and above with `readable:false`
+    /// and `why:"too_wide"`. A childless open row with no sentence was the
+    /// real-machine's "the tree lost its files".
+    #[test]
+    fn an_unreadable_root_says_why_instead_of_looking_empty_3492() {
+        let text = format!(
+            "{{\"page\":\"workdirs\",\"group\":\"g\",\"dirs\":[{{\"id\":\"id0\",\"path\":{},\"short\":\"~\",\"kind\":\"terminal\",\"tree_name\":null,\"who\":[],\"also_in\":[],\"readable\":false,\"why\":\"too_wide\",\"editing\":0}}]}}",
+            json::quote("C:\\polter-tests\\t3503\\isoB\\home")
+        );
+        let mut p = Page::new("g");
+        p.set_answer(workdirs::read(&text).unwrap());
+        p.levels.keep("/w", workdirs::read_listing(&listing(&[("must-not-draw", false)], 0)).unwrap());
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
+        let (items, l) = build(&v, &DARK, 1000.0, 600.0, &tr);
+        assert!(items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == msg::TOO_WIDE)));
+        assert_eq!(l.rows.len(), 2, "the root and the sentence under it");
+        assert_eq!(l.rows[0].what, RowWhat::Root);
+        assert!(l.rows[0].open);
+        assert_eq!(l.rows[1].what, RowWhat::Note);
+        assert_eq!(l.rows[1].depth, 1);
+        assert!(!items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == "must-not-draw")));
+        let r = &l.rows[1].rect;
+        assert!(l.row_at(r.x + 2.0, r.y + 2.0).is_none(), "the sentence is not a pressable row");
+    }
+
     #[test]
     fn a_shut_root_draws_itself_and_nothing_under_it() {
         let mut p = page(&["/w"]);
         p.levels.keep("/w", workdirs::read_listing(&listing(&[("a.txt", false)], 0)).unwrap());
         p.tree.toggle("id0");
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: None };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
         let (_, l) = build(&v, &DARK, 1000.0, 600.0, &tr);
         assert_eq!(l.rows.len(), 1);
         assert!(!l.rows[0].open);
@@ -734,7 +1028,8 @@ mod tests {
         p.levels.toggle("/w/sub");
         let f = workdirs::read_listing(r#"{"refused":"access","reason":"unreadable","why":"it could not be looked at"}"#).unwrap_err();
         p.levels.keep_failure("/w/sub", f);
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: None };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
         let (items, l) = build(&v, &DARK, 1000.0, 600.0, &tr);
         assert_eq!(l.rows.len(), 3);
         assert_eq!(l.rows[2].what, RowWhat::Note);
@@ -753,7 +1048,8 @@ mod tests {
     fn a_level_that_was_cut_says_how_many_were_left() {
         let mut p = page(&["/w"]);
         p.levels.keep("/w", workdirs::read_listing(&listing(&[("a", false)], 5)).unwrap());
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: None };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
         let (items, l) = build(&v, &DARK, 1000.0, 600.0, &tr);
         // A file's level is not open, so its `more` is not drawn either.
         assert_eq!(l.rows.len(), 2);
@@ -764,7 +1060,8 @@ mod tests {
     #[test]
     fn a_press_is_measured_against_the_tree_it_was_drawn_in() {
         let p = page(&["/w"]);
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: None };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
         let (_, l) = build(&v, &DARK, 1000.0, 600.0, &tr);
         let r = l.rows[0].rect;
         assert!(l.row_at(r.x + 4.0, r.y + 4.0).is_some());
@@ -782,7 +1079,8 @@ mod tests {
         let many: Vec<(String, bool)> = (0..40).map(|i| (format!("f{i:02}"), false)).collect();
         let refs: Vec<(&str, bool)> = many.iter().map(|(s, d)| (s.as_str(), *d)).collect();
         p.levels.keep("/w", workdirs::read_listing(&listing(&refs, 0)).unwrap());
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: None };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
         let (_, l) = build(&v, &DARK, 1000.0, 300.0, &tr);
         assert!(l.max_scroll() > 0.0);
         let last = l.rows.last().unwrap().key.clone();
@@ -801,13 +1099,15 @@ mod tests {
     fn waiting_for_the_answer_is_not_the_same_as_no_directories() {
         let tr_ = |s: &str| s.to_string();
         let p = Page::new("g");
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: None };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
         let (items, _) = build(&v, &DARK, 1000.0, 600.0, &tr_);
         assert!(items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == msg::WAITING)));
 
         let mut p = Page::new("g");
         p.set_answer(workdirs::read(r#"{"page":"workdirs","group":"g","dirs":[]}"#).unwrap());
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: None };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
         let (items, _) = build(&v, &DARK, 1000.0, 600.0, &tr_);
         assert!(items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == msg::EMPTY)));
         assert!(!items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == msg::WAITING)));
@@ -819,7 +1119,8 @@ mod tests {
     fn a_refused_page_is_not_drawn_as_one_still_waiting() {
         let tr_ = |s: &str| s.to_string();
         let p = Page::new("g");
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: Some("NoSuchGroup") };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: Some("NoSuchGroup") };
         let (items, _) = build(&v, &DARK, 1000.0, 600.0, &tr_);
         assert!(items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == "NoSuchGroup")));
         assert!(!items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == msg::WAITING)));
@@ -828,22 +1129,131 @@ mod tests {
     /// The workbench says where the preview goes and what it is showing; a
     /// file that could not be opened is said, not drawn as an empty one.
     #[test]
-    fn the_workbench_shows_the_file_or_says_why_not() {
+    fn the_workbench_with_no_tabs_says_what_it_is() {
         let p = page(&["/w"]);
         let tr_ = |s: &str| s.to_string();
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: None };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
         let (items, l) = build(&v, &DARK, 1000.0, 600.0, &tr_);
+        assert!(items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == msg::WORKBENCH)));
         assert!(items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == msg::PICK)));
         assert!(l.body.w > 0.0);
+        assert!(l.tabs.is_empty());
+    }
 
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: Some("a.txt"), open_said: None, said: None };
-        let (items, _) = build(&v, &DARK, 1000.0, 600.0, &tr_);
-        assert!(items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == "a.txt")));
+    /// **A tab is drawn where it is hit, and its × is its own box** (task
+    /// 3492): the rule `every_row_is_hit_where_it_is_drawn` holds for the
+    /// strip too, and a point in the gap is no tab.
+    #[test]
+    fn a_tab_is_drawn_where_it_is_hit_3492() {
+        let p = page(&["/w"]);
+        let tr_ = |s: &str| s.to_string();
+        let mut tabs = Tabs::default();
+        tabs.open(workdirs::Tab::new("id0", "/w/a.txt", "a.txt"));
+        tabs.open(workdirs::Tab::new("id0", "/w/b.txt", "b.txt"));
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
+        let (items, l) = build(&v, &DARK, 1000.0, 600.0, &tr_);
+        assert_eq!((l.tab_count, l.tabs.len(), l.tab_capacity), (2, 2, 3));
+        assert!(l.tabs[1].selected, "the last opened tab is in front");
+        assert!(items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == "/w/a.txt")));
+        assert!(items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == "×")));
         assert!(!items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == msg::PICK)));
 
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: Some("a.txt"), open_said: Some("it is not in this working directory"), said: None };
+        let t = &l.tabs[1];
+        let body = (t.rect.x + 10.0, t.rect.y + t.rect.h / 2.0);
+        let (hit, what) = l.tab_at(body.0, body.1).expect("the second tab's body");
+        assert_eq!((hit.key.as_str(), what), ("/w/b.txt", TabWhat::Body));
+        let close = (t.close.x + 2.0, t.close.y + 2.0);
+        let (hit, what) = l.tab_at(close.0, close.1).expect("the second tab's ×");
+        assert_eq!((hit.key.as_str(), what), ("/w/b.txt", TabWhat::Close));
+        // In the gap after it, and below the strip: no tab.
+        assert!(l.tab_at(t.rect.x + t.rect.w + 1.0, t.rect.y + 4.0).is_none());
+        assert!(l.tab_at(t.rect.x + 10.0, t.rect.y + t.rect.h + 1.0).is_none());
+    }
+
+    /// **The strip is a window**: a fixed tab width means a fourth tab is
+    /// reached by moving the window (`tab_start`), not by drawing it off the
+    /// edge; the first index is clamped to the last one that still fills the
+    /// strip.
+    #[test]
+    fn the_strip_is_a_window_moved_to_keep_the_selected_tab_3492() {
+        let p = page(&["/w"]);
+        let tr_ = |s: &str| s.to_string();
+        let mut tabs = Tabs::default();
+        for i in 0..6 {
+            tabs.open(workdirs::Tab::new("id0", &format!("/w/f{i}.txt"), &format!("f{i}.txt")));
+        }
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
+        let (_, l) = build(&v, &DARK, 1000.0, 600.0, &tr_);
+        assert_eq!(l.tab_capacity, 3);
+        assert_eq!(l.tabs.len(), 3);
+        assert_eq!(l.tab_max_start(), 3);
+
+        // The selected sixth tab is off the first window; `follow_tab` moves
+        // the window the least it can.
+        let start = l.follow_tab(5, l.tab_start);
+        assert_eq!(start, 3);
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: start, open_said: None, said: None };
+        let (_, l2) = build(&v, &DARK, 1000.0, 600.0, &tr_);
+        assert_eq!(l2.tabs.first().map(|t| t.key.as_str()), Some("/w/f3.txt"));
+        assert!(l2.tabs.iter().any(|t| t.selected && t.key == "/w/f5.txt"));
+
+        // A start past the end is clamped, and one before it is kept as it is.
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 99, open_said: None, said: None };
+        let (_, l3) = build(&v, &DARK, 1000.0, 600.0, &tr_);
+        assert_eq!(l3.tab_start, 3);
+        assert_eq!(l3.follow_tab(0, 3), 0);
+
+        // **The count is the caller's, not the last paint's** (task 3492):
+        // opening a fourth tab moves the window by four tabs' worth, not by
+        // the three the last paint knew about.
+        assert_eq!(follow_tab_index(3, 0, 4, 3), 1);
+        assert_eq!(follow_tab_index(5, 0, 6, 3), 3);
+    }
+
+    /// **The two marks a close must not throw away**: a pinned tab carries
+    /// the host's pin and a tab with unsaved changes a dot, in the strip the
+    /// press reads (task 3492).
+    #[test]
+    fn a_pinned_tab_and_an_unsaved_one_are_drawn_as_such_3492() {
+        let p = page(&["/w"]);
+        let tr_ = |s: &str| s.to_string();
+        let mut tabs = Tabs::default();
+        tabs.open(workdirs::Tab::new("id0", "/w/a.txt", "a.txt"));
+        tabs.open(workdirs::Tab::new("id0", "/w/b.txt", "b.txt"));
+        tabs.set_pinned("/w/b.txt", true);
+        tabs.set_dirty("/w/a.txt", true);
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
+        let (items, l) = build(&v, &DARK, 1000.0, 600.0, &tr_);
+        // The pinned one stands first and is drawn with the pin mark.
+        assert_eq!(l.tabs[0].key, "/w/b.txt");
+        assert!(l.tabs[0].pinned);
+        assert!(l.tabs[1].dirty);
+        assert!(items.iter().any(|i| matches!(
+            i,
+            Item::Line { parts, .. } if parts.iter().any(|p| matches!(
+                p.piece, Piece::Mark { mark: crate::glyph::Mark::Pinned, .. }))
+        )));
+    }
+
+    #[test]
+    fn a_tab_that_could_not_be_opened_says_why_not_3492() {
+        let p = page(&["/w"]);
+        let tr_ = |s: &str| s.to_string();
+        let mut tabs = Tabs::default();
+        tabs.open(workdirs::Tab::new("id0", "/w/a.txt", "a.txt"));
+        let v = View {
+            page: &p,
+            hover: None,
+            scroll: 0.0,
+            tabs: &tabs,
+            tab_start: 0,
+            open_said: Some("it is not in this working directory"),
+            said: None,
+        };
         let (items, _) = build(&v, &DARK, 1000.0, 600.0, &tr_);
         assert!(items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == "it is not in this working directory")));
+        assert!(!items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == msg::PICK)));
     }
 
     /// **Every row is hit where it is drawn** (task 3164): the centre of the
@@ -858,7 +1268,8 @@ mod tests {
     fn every_row_is_hit_where_it_is_drawn() {
         let mut p = page(&["/w"]);
         p.levels.keep("/w", workdirs::read_listing(&listing(&[("a", false), ("b", false), ("c", false), ("d", false)], 0)).unwrap());
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: None };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
         let (_, l) = build(&v, &DARK, 1000.0, 600.0, &tr);
         assert!(l.rows.len() >= 5, "the tree has a root and its level");
         let at = At::drawn(760, 0, 2.0, Rect { x: 1.0, y: 32.0, w: l.width, h: l.height });
@@ -894,7 +1305,8 @@ mod tests {
     #[test]
     fn a_panel_point_is_read_in_the_pages_own_points() {
         let p = page(&["/w"]);
-        let v = View { page: &p, hover: None, scroll: 0.0, open_name: None, open_said: None, said: None };
+        let tabs = Tabs::default();
+        let v = View { page: &p, hover: None, scroll: 0.0, tabs: &tabs, tab_start: 0, open_said: None, said: None };
         let (_, l) = build(&v, &DARK, 1000.0, 600.0, &tr);
         // The right side in a 1000-wide panel, and the page inside it: the
         // page's origin is their sum (380 + 1, 0 + 32).

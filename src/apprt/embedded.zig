@@ -2218,6 +2218,23 @@ pub const CAPI = struct {
         return copyJsonOut(app.core_app.controlPage(req[0..len], room), buf, cap);
     }
 
+    /// **The size probe is not a second execution** (task 3493). The one
+    /// slot and the decision live in `poltergeist.files.Door`; a probe runs
+    /// `filesExecute` once, and the matching buffer call copies the cached
+    /// answer. The host is synchronous on the app thread, so no other
+    /// request can arrive between the two calls.
+    threadlocal var files_probe: poltergeistpkg.files.Door.Probe = .{};
+
+    const FilesCtx = struct {
+        core: *CoreApp,
+        arena: Allocator,
+    };
+
+    fn filesExecute(ctx: *FilesCtx, request: []const u8) Allocator.Error![]const u8 {
+        const answer = try ctx.core.filesAnswer(ctx.arena, request);
+        return answer orelse "";
+    }
+
     /// The five `files_*` requests, for a **host** (task 2628, #2140 M1/W1;
     /// `src/poltergeist/files/Tickets.zig`). `req` is one JSON request --
     /// the same text the socket carries -- and the answer is the same JSON
@@ -2246,9 +2263,22 @@ pub const CAPI = struct {
         const core = app.core_app;
         var arena: std.heap.ArenaAllocator = .init(core.alloc);
         defer arena.deinit();
-        const answer = core.filesAnswer(arena.allocator(), req[0..len]) catch
-            return copyJsonOut(files_fallback, buf, cap);
-        return copyJsonOut(answer orelse "", buf, cap);
+        var ctx: FilesCtx = .{ .core = core, .arena = arena.allocator() };
+        return poltergeistpkg.files.Door.door(
+            @intFromPtr(app),
+            &files_probe,
+            req[0..len],
+            buf,
+            cap,
+            filesExecute,
+            &ctx,
+        ) catch blk: {
+            // **A failed probe must not hand back a length**: the host would
+            // allocate and call again, and a side-effecting request would run
+            // twice. Zero is this door's "no answer", so the host stops.
+            if (buf == null) break :blk 0;
+            break :blk copyJsonOut(files_fallback, buf, cap);
+        };
     }
 
     /// What a files request that could not be answered at all says. Named
@@ -2343,11 +2373,7 @@ pub const CAPI = struct {
     /// Write `json` into the caller's buffer by the persona buffer rule:
     /// the real length back, one NUL after it when it fits.
     fn copyJsonOut(json: []const u8, buf: ?[*]u8, cap: usize) usize {
-        if (buf) |b| if (json.len + 1 <= cap) {
-            @memcpy(b[0..json.len], json);
-            b[json.len] = 0;
-        };
-        return json.len;
+        return poltergeistpkg.files.Door.copyJsonOut(json, buf, cap);
     }
 
     /// Say why a call failed: the error's name, NUL-terminated, cut to fit.

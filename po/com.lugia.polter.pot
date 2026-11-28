@@ -49,6 +49,7 @@ msgstr ""
 msgid "Reload configuration to show this prompt again"
 msgstr ""
 
+#: windows/host/src/control_room.rs:2019
 #: src/apprt/gtk/ui/1.2/close-confirmation-dialog.blp:7
 #: src/apprt/gtk/ui/1.5/title-dialog.blp:8
 #: src/apprt/gtk/class/application.zig:2242 windows/host/src/logs_ui.rs:648
@@ -209,6 +210,7 @@ msgstr ""
 msgid "New Tab"
 msgstr ""
 
+#: windows/host/src/control_room.rs:2223
 #: src/apprt/gtk/ui/1.2/surface.blp:391 src/apprt/gtk/ui/1.5/window.blp:242
 #: src/input/command.zig:714 windows/host/src/ctxmenu.rs:217
 #: windows/host/src/menu.rs:350 windows/host/src/strip.rs:2311
@@ -1417,6 +1419,7 @@ msgstr ""
 msgid "The page could not be followed any further, so the picture ends here."
 msgstr ""
 
+#: windows/host/src/control_room.rs:2019
 #: src/input/screenshot.zig:126 windows/host/src/control_room.rs:2855
 #: windows/host/src/plugins_ui.rs:521 windows/host/src/roles_ui.rs:2670
 #: windows/host/src/roles_ui.rs:2872 windows/host/src/roles_ui.rs:3317
@@ -3352,6 +3355,7 @@ msgstr ""
 msgid "Edit in Config File…"
 msgstr ""
 
+#: windows/host/src/control_room.rs:2232
 #: windows/host/src/general_ui.rs:703 windows/host/src/general_ui.rs:990
 #: windows/host/src/general_ui.rs:1414 windows/host/src/general_ui.rs:1600
 #: windows/host/src/projects_ui.rs:1646 windows/control-room/src/rowmenu.rs:212
@@ -4949,6 +4953,7 @@ msgstr ""
 msgid "Launch"
 msgstr ""
 
+#: windows/host/src/control_room.rs:2019
 #: windows/host/src/roles_ui.rs:2670 windows/host/src/roles_ui.rs:2872
 msgid "Discard Changes"
 msgstr ""
@@ -6007,13 +6012,26 @@ msgstr ""
 msgid "Close the supervisor terminal of {}?"
 msgstr ""
 
-#: windows/control-room/src/confirm.rs:45
+#: windows/control-room/src/confirm.rs:44
 msgid ""
 "The supervisor that is running will end. The group's record, its tasks and "
 "its workers are kept."
 msgstr ""
 
 #: windows/control-room/src/confirm.rs:46
+msgid ""
+"The supervisor that is running will end, and the terminal it opened will "
+"close with it. The group's record and its tasks are kept."
+msgstr ""
+
+#: windows/control-room/src/confirm.rs:49
+#, rust-format
+msgid ""
+"The supervisor that is running will end, and the {} terminals it opened "
+"will close with it. The group's record and its tasks are kept."
+msgstr ""
+
+#: windows/control-room/src/confirm.rs:52
 msgid "Close Supervisor"
 msgstr ""
 
@@ -6090,10 +6108,12 @@ msgstr ""
 msgid "Add a terminal to this pane"
 msgstr ""
 
+#: windows/host/src/control_room.rs:2224
 #: windows/control-room/src/panestack.rs:29
 msgid "Close Others"
 msgstr ""
 
+#: windows/host/src/control_room.rs:2225
 #: windows/control-room/src/panestack.rs:30
 msgid "Close to the Right"
 msgstr ""
@@ -6621,10 +6641,12 @@ msgstr ""
 msgid "Copy Supervisor's Terminal ID"
 msgstr ""
 
+#: windows/host/src/control_room.rs:2228
 #: windows/control-room/src/rowmenu.rs:214
 msgid "Pin"
 msgstr ""
 
+#: windows/host/src/control_room.rs:2228
 #: windows/control-room/src/rowmenu.rs:215
 msgid "Unpin"
 msgstr ""
@@ -7109,4 +7131,164 @@ msgstr ""
 msgid ""
 "The tab \"{}\" is already a page of the project \"{}\". Take it out of that "
 "project first."
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Not saved"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Not filled in"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "No dispatch yet"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Sent"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Not sent"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "the person is at the keyboard"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "a half-typed line is in the terminal"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "no agent is in the terminal"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "a permission box is on its screen"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "it is not at its prompt"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "the agent is busy"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Related tasks"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Reason"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Conclusion"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "You cannot see this task's channel"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "No messages in this channel yet"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Creator"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Old task: no stored original or acceptance. The text below is what its records have; dispatch history and the close conclusion were not saved."
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Older"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Start of history"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Sent to {}"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Sending to {} failed"
+msgstr ""
+
+#: windows/host/src/preview_page.rs:328
+msgid "Write these changes?"
+msgstr ""
+
+#: windows/host/src/preview_page.rs:335
+msgid "Polter checks the file again before writing."
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Unknown"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Sent to an unknown recipient"
+msgstr ""
+
+#: windows/control-room/src/tasks_scene.rs
+msgid "Sending to an unknown recipient failed"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:264
+msgid "Acceptance"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:265
+msgid "Made by"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:267
+msgid "What was sent"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:268
+msgid "This task's channel"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:269
+msgid "This channel is not yours to read"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:272
+msgid "unknown"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:273
+msgid "Older messages are in the record"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:274
+msgid "Sent it to {1}"
+msgstr ""
+
+#: src/poltergeist/TaskPage.zig:275
+msgid "Could not send it to {1}"
+msgstr ""
+
+#: windows/host/src/control_room.rs:2226
+msgid "Close All"
+msgstr ""
+
+#: windows/host/src/control_room.rs:2231
+msgid "Copy Path"
+msgstr ""
+
+#: windows/host/src/control_room.rs:2026
+msgid "This file has unsaved changes."
+msgstr ""
+
+#: windows/host/src/control_room.rs:2027
+msgid "If you close it or switch away, the changes will be lost."
 msgstr ""

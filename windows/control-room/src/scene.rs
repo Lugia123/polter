@@ -3661,7 +3661,7 @@ mod tests {
 
     fn start_row(state: crate::snapshot::SupervisorState, can_start: bool, failed: crate::snapshot::StartFailure) -> Row {
         let mut row = list().quiet[0].clone();
-        row.start = Some(crate::snapshot::SupervisorStart { state, can_start, failed, terminal: None, asking: false, clis_read: true, role: Some("polter-supervisor".into()), cwd: "/Users/me/work".into(), last: None, hookless: None });
+        row.start = Some(crate::snapshot::SupervisorStart { state, can_start, failed, terminal: None, also_closes: Vec::new(), asking: false, clis_read: true, role: Some("polter-supervisor".into()), cwd: "/Users/me/work".into(), last: None, hookless: None });
         // A group with no project: the fixture's first quiet group is bound
         // to one, and its start would open it ("Open", task 1756).
         row.project = None;

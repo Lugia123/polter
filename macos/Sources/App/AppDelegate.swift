@@ -637,10 +637,52 @@ class AppDelegate: NSObject,
         // After the shutdown check above, so a shutdown is never held up.
         if !SettingsWindowController.shared.mayQuit() { return cancelTermination() }
 
+        // **The working-directories page's unsaved text is asked before a
+        // quit goes on** (task 3492): a quit destroys its one live page like
+        // any other close. The page's guard is the same one a tab, group,
+        // page or window close uses; `.terminateLater` because the question
+        // is a sheet. `stay` answers Cancel (or a save that is not ready)
+        // with a refusal; `leave` carries the quit the rest of the way.
+        //
+        // After the shutdown/update/settings exits above, so a shutdown is
+        // never held up, and before the terminals' question, so a draft is
+        // not lost behind a running-process prompt.
+        if let control = ControlRoomController.shared {
+            control.model.leaveWorkdirs(
+                then: { [weak self] in
+                    DispatchQueue.main.async { self?.continueQuitAfterDraft() }
+                },
+                stay: { [weak self] in
+                    Task { await self?.cancelTerminationLater() }
+                })
+            return .terminateLater
+        }
+
         // If our app says we don't need to confirm, we can exit now.
         if !ghostty.needsConfirmQuit { return .terminateNow }
 
         return terminate()
+    }
+
+    /// The rest of `applicationShouldTerminate` once the working-directories
+    /// page has let go (or there was nothing to ask). **`terminate()` may
+    /// reply itself** when it returns `.terminateLater`; only the other
+    /// answers are replied to here.
+    private func continueQuitAfterDraft() {
+        if !ghostty.needsConfirmQuit {
+            Task { await NSApp.reply(toApplicationShouldTerminate: true) }
+            return
+        }
+        switch terminate() {
+        case .terminateNow:
+            Task { await NSApp.reply(toApplicationShouldTerminate: true) }
+        case .terminateLater:
+            break
+        case .terminateCancel:
+            Task { await cancelTerminationLater() }
+        @unknown default:
+            Task { await cancelTerminationLater() }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

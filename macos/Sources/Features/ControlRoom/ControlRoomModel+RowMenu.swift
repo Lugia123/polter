@@ -61,7 +61,8 @@ enum ControlRoomRowMenuState {
         /// `takeOver(group:question:)`; a test hands in its own.
         var takeOver: ((String, String) -> Void)? = nil
         /// "Close Supervisor…" (task 2889): close the terminal the core
-        /// names, and nothing else; false when no tab holds it any more.
+        /// names, and the panes it says close with it (task 3491); false
+        /// when no tab holds it any more.
         /// Set where the terminal controllers are reachable -- the control
         /// room's own window controller -- because this file may not name
         /// them (task 2634 M2); a test hands in its own.
@@ -480,27 +481,44 @@ extension ControlRoomModel {
 
     // MARK: Closing the supervisor
 
-    /// "Close Supervisor…" (task 2889): the one terminal the group's
-    /// supervisor is in, and nothing else -- not the tab it shares with
-    /// workers, not a supervisor that replaced it. The id was caught when
-    /// the menu was built; the group is asked again before the question and
-    /// again after it, so what is closed is that terminal or nothing.
+    /// "Close Supervisor…" (task 2889): the terminal the group's supervisor
+    /// is in, and the panes it opened and still answers for (task 3491) --
+    /// not the tab around them, and not a terminal somebody else opened or
+    /// the person marked. The ids were caught when the menu was built; the
+    /// group is asked again before the question and again after it, so what
+    /// is closed is that terminal or nothing, and the panes on the row the
+    /// menu caught.
     func closeSupervisor(of row: Row) {
         let group = row.id
         guard let target = row.facts?.steward, currentSteward(of: group) == target else {
             say(ControlRoomGroupWords.supervisorChanged, under: group, delivered: false)
             return
         }
-        effects.ask(ControlRoomGroupAlerts.closeSupervisor(name: group)) { [weak self] yes in
+        // What the question is about, caught with the row: a worker opened
+        // after it was drawn was not named to the person and is not closed
+        // without a word.
+        let alsoCloses = (row.facts?.alsoCloses ?? []).filter { $0 != target }
+        effects.ask(ControlRoomGroupAlerts.closeSupervisor(name: group, alsoCloses: alsoCloses.count)) { [weak self] yes in
             guard let self, yes else { return }
-            // One question, already answered: the close itself runs with
-            // the terminal's own confirmation left off (`closeTerminal`), so
-            // a shared tab loses the leaf and keeps its workers, and a tab
-            // of its own goes with the usual lifecycle.
+            // One question, already answered: the closes themselves run
+            // with each terminal's own confirmation left off
+            // (`closeTerminal`), so a shared tab loses the leaves it was
+            // asked about and keeps the rest, and a tab of its own goes
+            // with the usual lifecycle.
             guard self.currentSteward(of: group) == target,
                   self.effects.closeTerminal?(target) == true else {
                 self.say(ControlRoomGroupWords.supervisorChanged, under: group, delivered: false)
                 return
+            }
+            // **Asked again, before closing any of them** (task 3491): a
+            // pane that is no longer one the core says the supervisor
+            // opened -- it was closed, handed over, held or shielded while
+            // the question was up -- is left where it is. The core's fresh
+            // list is the whole of that answer; this only intersects it
+            // with what the question named.
+            let now = Set(self.currentAlsoCloses(of: group))
+            for id in alsoCloses where now.contains(id) {
+                _ = self.effects.closeTerminal?(id)
             }
         }
     }
@@ -509,5 +527,11 @@ extension ControlRoomModel {
     /// panel holds now; nil when it names none.
     func currentSteward(of group: String) -> String? {
         list?.rows.first { $0.id == group && $0.alone == nil }?.facts?.steward
+    }
+
+    /// The panes the core says close with `group`'s supervisor in the list
+    /// the panel holds now (task 3491); empty when it names none.
+    func currentAlsoCloses(of group: String) -> [String] {
+        list?.rows.first { $0.id == group && $0.alone == nil }?.facts?.alsoCloses ?? []
     }
 }

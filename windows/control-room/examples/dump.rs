@@ -606,7 +606,7 @@ fn main() {
             ("cli-empty", Some(1), "/Users/me/work", true, Some(""), Some("Claude Code"), Some("/srv/other"), false),
             ("never-recorded", None, "/Users/me/work", true, Some("claude-code"), Some("Claude Code"), Some("/srv/other"), false),
         ];
-        let start = |cwd: &str, last| SupervisorStart { state: SupervisorState::Absent, can_start: true, failed: StartFailure::None, terminal: None, asking: false, clis_read: true, role: None, cwd: cwd.to_string(), last, hookless: None };
+        let start = |cwd: &str, last| SupervisorStart { state: SupervisorState::Absent, can_start: true, failed: StartFailure::None, terminal: None, also_closes: Vec::new(), asking: false, clis_read: true, role: None, cwd: cwd.to_string(), last, hookless: None };
         for (name, heard, cwd, is_last, cli, label, picked, can) in cases {
             let s = start(
                 cwd,
@@ -643,7 +643,7 @@ fn main() {
     {
         use polter_control_room::scene::no_supervisor_words;
         use polter_control_room::snapshot::{StartFailure, SupervisorStart, SupervisorState};
-        let start = |state, failed, can_start| SupervisorStart { state, can_start, failed, terminal: None, asking: false, clis_read: true, role: None, cwd: String::new(), last: None, hookless: None };
+        let start = |state, failed, can_start| SupervisorStart { state, can_start, failed, terminal: None, also_closes: Vec::new(), asking: false, clis_read: true, role: None, cwd: String::new(), last: None, hookless: None };
         for failed in StartFailure::ALL {
             println!(
                 "start_says state=failed failed={} says={}",

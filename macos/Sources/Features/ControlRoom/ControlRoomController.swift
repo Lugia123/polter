@@ -148,7 +148,8 @@ final class ControlRoomController: NSWindowController, NSWindowDelegate, TabGrou
         model.onGoToSupervisor = { [weak self] in self?.goToSupervisor() }
         // "Close Supervisor…" (task 2889): the terminal's own tab runs its
         // usual close with no second question -- the row menu asked already
-        // -- so a shared tab loses one leaf and a tab of its own goes.
+        // -- so a shared tab loses one leaf and a tab of its own goes. The
+        // panes it opened are closed the same way, one by one (task 3491).
         model.effects.closeTerminal = { terminal in
             guard let view = ControlRoomLender.surface(for: terminal),
                   let controller = BaseTerminalController.controller(owning: view) else { return false }
@@ -680,7 +681,8 @@ final class ControlRoomController: NSWindowController, NSWindowDelegate, TabGrou
 
     /// "Close All Windows": this one with them.
     static func closeWithAllWindows() {
-        shared?.window?.close()
+        guard let controller = shared else { return }
+        controller.closeRequested { controller.window?.close() }
     }
 
     // MARK: Coming back after a restart
@@ -918,22 +920,41 @@ final class ControlRoomController: NSWindowController, NSWindowDelegate, TabGrou
     /// The system asking this tab's window to close. Never closes here: the
     /// answer comes back through the coordinator once it is known whether
     /// one tab or the whole window is going.
+    ///
+    /// **Closing the whole control room destroys the working-directories
+    /// page's one live page**, so its unsaved text is asked about first
+    /// (task 3492). The question is the page's own (`workdirsBeforeLeave`,
+    /// the same guard a change of tab, group or page uses), and on Discard it
+    /// calls this same close again.
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        tabGroupCloseCoordinator.windowShouldClose(sender) { [weak self] scope in
-            guard let self, let window = self.window else { return }
-            let terminals = (window.tabGroup?.windows ?? [])
-                .compactMap { $0.windowController as? TerminalController }
-            switch ControlRoomRules.closeRequest(
-                wholeWindow: scope == .window,
-                isFirstTab: window.isFirstWindowInTabGroup,
-                terminalTabsBeside: terminals.count
-            ) {
-            case .closeSelf: window.close()
-            case .askATerminalTab: terminals.first?.closeWindow(nil)
-            case .leaveItToTheFirstTab: break
+        closeRequested {
+            self.tabGroupCloseCoordinator.windowShouldClose(sender) { [weak self] scope in
+                guard let self, let window = self.window else { return }
+                let terminals = (window.tabGroup?.windows ?? [])
+                    .compactMap { $0.windowController as? TerminalController }
+                switch ControlRoomRules.closeRequest(
+                    wholeWindow: scope == .window,
+                    isFirstTab: window.isFirstWindowInTabGroup,
+                    terminalTabsBeside: terminals.count
+                ) {
+                case .closeSelf: window.close()
+                case .askATerminalTab: terminals.first?.closeWindow(nil)
+                case .leaveItToTheFirstTab: break
+                }
             }
         }
         return false
+    }
+
+    /// **Every way this whole control room is closed goes through here**
+    /// (task 3492): `close()`, `closeTab()`, `closeWindow()`,
+    /// `closeWithAllWindows()` and the window's own close button all call
+    /// `window.close()` directly, which does not ask `windowShouldClose`.
+    /// The working-directories page's unsaved question is the same guard a
+    /// tab, group or page change uses; `close` runs only when there is
+    /// nothing to lose or after an explicit Discard.
+    private func closeRequested(_ close: @escaping () -> Void) {
+        model.leaveWorkdirs(then: close)
     }
 
     /// "Close" (the key that closes a split or, with one split, its tab)
@@ -944,24 +965,28 @@ final class ControlRoomController: NSWindowController, NSWindowDelegate, TabGrou
 
     /// "Close Tab" (and the key bound to it) while this tab is selected.
     @IBAction func closeTab(_ sender: Any?) {
-        switch ControlRoomRules.closeTab() {
-        case .close: window?.close()
+        closeRequested {
+            switch ControlRoomRules.closeTab() {
+            case .close: self.window?.close()
+            }
         }
     }
 
     /// "Close Window" while this tab is selected.
     @IBAction func closeWindow(_ sender: Any?) {
-        guard let window else { return }
-        let terminals = (window.tabGroup?.windows ?? [])
-            .compactMap { $0.windowController as? TerminalController }
+        closeRequested {
+            guard let window = self.window else { return }
+            let terminals = (window.tabGroup?.windows ?? [])
+                .compactMap { $0.windowController as? TerminalController }
 
-        switch ControlRoomRules.closeWindow(terminalTabsBeside: terminals.count) {
-        case .askATerminalTab:
-            // It asks about every terminal in the group and then closes
-            // every window in it, this one included.
-            terminals.first?.closeWindow(sender)
-        case .close:
-            window.close()
+            switch ControlRoomRules.closeWindow(terminalTabsBeside: terminals.count) {
+            case .askATerminalTab:
+                // It asks about every terminal in the group and then closes
+                // every window in it, this one included.
+                terminals.first?.closeWindow(sender)
+            case .close:
+                window.close()
+            }
         }
     }
 

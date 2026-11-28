@@ -59,6 +59,14 @@ enum PreviewSlot {
             var workdirId: String
             var path: String
             var rel: String
+            /// The tab is pinned: it stands before the unpinned ones, and
+            /// Close Others / Close to the Right leave it open (task 3492).
+            var pinned: Bool = false
+            /// The page says this file has unsaved changes (`PreviewBridge`
+            /// `dirty`). **Kept per tab so a close can refuse to throw the
+            /// text away**; the page that edits it is not this type's
+            /// business (task 3492).
+            var dirty: Bool = false
             var id: String { path }
 
             /// Keep both the root and filename visible, including Unicode paths.
@@ -76,18 +84,136 @@ enum PreviewSlot {
 
         mutating func open(_ file: File) {
             if let index = files.firstIndex(where: { $0.id == file.id }) {
-                files[index] = file
+                // **A tab already open keeps its own state**: the two flags
+                // are the tab's, and a caller that names a path (a click in
+                // the tree) has no opinion about them. Without this, opening
+                // a pinned tab from the tree would quietly unpin it, and
+                // selecting an unsaved tab would forget it was unsaved.
+                var merged = file
+                merged.pinned = files[index].pinned
+                merged.dirty = files[index].dirty
+                files[index] = merged
+            } else if file.pinned {
+                // A pinned tab goes to the end of the pinned run and never
+                // after an unpinned one.
+                let at = files.lastIndex { $0.pinned }.map { $0 + 1 } ?? 0
+                files.insert(file, at: at)
             } else {
                 files.append(file)
             }
             selected = file.id
         }
 
-        mutating func close(_ path: String) {
+        /// Close one tab. **A tab whose page has unsaved changes is not
+        /// closed unless `force` says so**: the caller asks the person first
+        /// (`dirty` is the page's own word for it).
+        @discardableResult
+        mutating func close(_ path: String, force: Bool = false) -> Bool {
+            guard let file = files.first(where: { $0.id == path }) else { return false }
+            guard force || !file.dirty else { return false }
+            remove { $0.id == path }
+            return true
+        }
+
+        /// **Close Others**: every tab but `path`, and every pinned tab
+        /// stays whatever it is (task 3492). Unsaved tabs stay too, unless
+        /// `force`.
+        mutating func closeOthers(than path: String, force: Bool = false) {
+            guard files.contains(where: { $0.id == path }) else { return }
+            remove { $0.id != path && !$0.pinned && (force || !$0.dirty) }
+        }
+
+        /// **Close to the Right**: the tabs after `path`, the pinned ones
+        /// and the unsaved ones kept, unless `force`.
+        mutating func closeToRight(of path: String, force: Bool = false) {
             guard let index = files.firstIndex(where: { $0.id == path }) else { return }
-            files.remove(at: index)
-            guard selected == path else { return }
-            // Prefer the tab to the right; at the end use the left neighbour.
+            let right = Set(files[(index + 1)...].map(\.id))
+            remove { right.contains($0.id) && !$0.pinned && (force || !$0.dirty) }
+        }
+
+        /// **Close All**: every tab, pinned ones included. Unsaved tabs are
+        /// the exception: they stay open unless `force`, because closing
+        /// them is the one thing that would lose text.
+        mutating func closeAll(force: Bool = false) {
+            remove { force || !$0.dirty }
+        }
+
+        /// Pin or unpin one tab. **The order is the rule's**: pinned tabs
+        /// stand first, and pinning puts the tab after the ones already
+        /// pinned; unpinning puts it after the last pinned tab, before the
+        /// unpinned ones.
+        mutating func setPinned(_ path: String, _ pinned: Bool) {
+            guard let index = files.firstIndex(where: { $0.id == path }) else { return }
+            files[index].pinned = pinned
+            let file = files.remove(at: index)
+            let at: Int
+            if pinned {
+                at = files.lastIndex { $0.pinned }.map { $0 + 1 } ?? 0
+            } else {
+                at = files.firstIndex { !$0.pinned } ?? files.count
+            }
+            files.insert(file, at: at)
+        }
+
+        /// The page's answer about unsaved changes, for one tab.
+        mutating func setDirty(_ path: String, _ dirty: Bool) {
+            guard let index = files.firstIndex(where: { $0.id == path }) else { return }
+            files[index].dirty = dirty
+        }
+
+        /// Whether leaving `path` now would throw unsaved text away -- **the
+        /// one reason a switch or a close is not simply done** (task 3492;
+        /// the supervisor's ruling of 2026-11-27).
+        func unsaved(_ path: String) -> Bool {
+            files.first(where: { $0.id == path })?.dirty == true
+        }
+
+        /// Whether any tab has unsaved changes -- what a bulk close leaves
+        /// behind.
+        var anyUnsaved: Bool { files.contains { $0.dirty } }
+
+        /// The answer to "this file has unsaved changes -- save, discard or
+        /// cancel?". **Cancel is the default**: a question about losing text
+        /// must not lose it on Return. Save is not this model's -- 3493's
+        /// editor saves, and the caller performs it and then clears the flag
+        /// with `setDirty`; this model only knows that going on without
+        /// either would throw the draft away.
+        enum Draft: Equatable {
+            case save, discard, cancel
+
+            /// What Return presses when the question is put.
+            static let `default`: Draft = .cancel
+        }
+
+        /// Apply the answer to a question about `path`: **true when the
+        /// caller may go on**. Cancel never may; Save does not either (the
+        /// caller saves first and clears the flag); only Discard clears it
+        /// and lets the tab go.
+        mutating func answered(_ path: String, _ answer: Draft) -> Bool {
+            switch answer {
+            case .cancel, .save:
+                return false
+            case .discard:
+                setDirty(path, false)
+                return true
+            }
+        }
+
+        /// Remove every tab `closes` names. **The selection follows the same
+        /// rule a single close had** (`3175`): the selected tab survives if
+        /// it was not closed; otherwise the tab at its old place is selected,
+        /// or the last one when it was the end; nothing selected stays
+        /// nothing.
+        private mutating func remove(where closes: (File) -> Bool) {
+            guard files.contains(where: closes) else { return }
+            let selectedID = selected
+            let index = selectedID.flatMap { id in files.firstIndex { $0.id == id } }
+            files.removeAll(where: closes)
+            // Still selected: either the selected tab was not closed, or
+            // there was none to begin with (which stays none).
+            guard let index, !files.contains(where: { $0.id == selectedID }) else { return }
+            // Prefer the tab at the old place; at the end use the left
+            // neighbour.
             selected = files.isEmpty ? nil : files[min(index, files.count - 1)].id
         }
     }

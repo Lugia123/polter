@@ -97,7 +97,7 @@ struct Round4Tests {
         let log = t.open.compactMap(\.detail).flatMap(\.log)
         var events = 0
         for line in log {
-            if case let .event(at, who, _, _) = line {
+            if case let .event(at, who, _, _, _, _, _) = line {
                 events += 1
                 #expect(at == nil); #expect(who == nil)
             }

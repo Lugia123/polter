@@ -1,0 +1,55 @@
+# 第一批预览冻结清单（任务 #3498）
+
+- 冻结日期：2026-11-27
+- 树：worktree `wt-3498`，HEAD `6164ea8261402ecfca82a39f8b08ea735940af01`
+- 状态：**未 commit / 未 add**（提交由总管统一做）。本清单列出这一批的全部文件，
+  总管提交时按这份清单核对，不会把别人的改动卷进来。
+- 重跑：
+  ```sh
+  node --test tools/csv-preview/scan.test.cjs
+  node --test --test-name-pattern=zz-nothing-matches tools/csv-preview/scan.test.cjs
+  python3 tools/the-preview-pages-are-read-only.py
+  python3 tools/every-shipped-plugin-string-has-chinese.py
+  python3 tools/the-files-a-plugin-names-can-be-started.py
+  node tools/build-view-sheet/fetch.mjs
+  node tools/build-view-doc/fetch.mjs
+  zig fmt --check src/build/GhosttyResources.zig
+  ```
+
+共 33 个文件。sha256：
+
+```
+9beb777527fae97d876880a42f9ec8c5d6ae7b2613c85a4164439902a9141d24  plugins/view-csv/i18n/zh-Hans.json
+73e66a0f81a882a443b3a40f46654db231a35b3216701418e9b4f697ac32cf30  plugins/view-csv/page/index.html
+bdb8a874af7f2c564f5473c49eae564dc87e5110dc5c54ddb1e90f2802755a78  plugins/view-csv/page/scan.js
+7b8c2d90da9c71acc5e91421f4823b960f26373b98a70027e43f7ae9f285119f  plugins/view-csv/plugin.json
+c36ff0c2ef0f12bfed0c8a3ee952272669e56fbda58e2557ac4394197ec8446b  plugins/view-csv/settings.json
+6c6740aa29338b5e8338102dcf23fa7595739d07f86f8d47031ec808a8f5de4c  plugins/view-doc/i18n/zh-Hans.json
+6c1708424b15fa729af38d2e03225013ba9db505f1c71c2504a6aac037bca5ac  plugins/view-doc/page/index.html
+8668bf4417d161e4eb4d47d6044526e4914d9eb3c748573d9bb7e87708c1253f  plugins/view-doc/page/vendor/LICENSE-docx-preview.txt
+f5dc96197d0166465d62eed563257d8b688b212d266aacdab11c87beabd7a71c  plugins/view-doc/page/vendor/LICENSE-jszip-deps.txt
+566c953c6090b1218ca6217dd7359d45dde46581968586dc607d59a78af6a9c4  plugins/view-doc/page/vendor/LICENSE-jszip.txt
+c4a133c65a112799e35b143c572dfff9e923a3bf39b5fd3b07a06aa0f8f530c2  plugins/view-doc/page/vendor/docx-preview.min.js
+7f839b2d4688b845c105ebf5d2f9803075f91ea0fe72bdaac176c3a04dd3d2c1  plugins/view-doc/page/vendor/jszip.min.js
+d702b82c03b2855dadfd6ff21eed950b74c152febb9a18a925af809c7bc3b96b  plugins/view-doc/plugin.json
+c36ff0c2ef0f12bfed0c8a3ee952272669e56fbda58e2557ac4394197ec8446b  plugins/view-doc/settings.json
+2d308722f6f42ee106ce2e043da1ed4bebba1a6288f54713bdd199ca22118b8a  plugins/view-sheet/i18n/zh-Hans.json
+77e8451769f4c1306dfc90ad8600270e2b0b5f029b925a70623044eacfa5b334  plugins/view-sheet/page/index.html
+4d2a38ac35cda06a555c84074a819d413339cd3691b822cae50f8f322fe01f64  plugins/view-sheet/page/vendor/LICENSE-sheetjs.txt
+911f1b7409442961492cd8c1f1c60b47fbf40895c4d2253a934207f414effb1a  plugins/view-sheet/page/vendor/NOTICE-sheetjs.txt
+cc015130aa8521e7f088f88898eba949ccdcbfb38df0bd129b44b7273c3a6f41  plugins/view-sheet/page/vendor/xlsx.full.min.js
+bc9452946c90294dbe2a896cd481dc2b697afce1afc49c99187e64685800812a  plugins/view-sheet/plugin.json
+c36ff0c2ef0f12bfed0c8a3ee952272669e56fbda58e2557ac4394197ec8446b  plugins/view-sheet/settings.json
+6f61f71820a2ea67bdb153489746cab1f7d7959c66ace6492b8afc663221a1e7  src/build/GhosttyResources.zig
+9dea83a85d237c533f1d1da21b44670d6a0651665073a355d9b26ff5627b0832  tools/build-preview-batch1/CANDIDATES.md
+72d2b28043f7b2a100d23975d0176fd7738c0116fdcfaf3b654f6293ca8938a5  tools/build-preview-batch1/LIMITS.md
+efdb323592acbc2781d0c690c0ee7e7163d6c75778e607896b8b0a4ca04e5e03  tools/build-view-doc/BUNDLE.sha256
+c849c5714d3d44f2ada7eb66131de10e095bd777e90a2dbe643ff7fc298995d3  tools/build-view-doc/fetch.mjs
+938e3dc9c893a2f4b2c4f41d5603c4b529d1aedfd7628d85a8a1928ef120697e  tools/build-view-doc/source.json
+4dee5b5342ba0a25984ac060db1b073a69fd4db3fb8832dd039b6bcf4883b984  tools/build-view-pdf/PDF-DECISION.md
+76b50789fa41302966a3a3909e50e03a2af9b866b5abeab9e1defbc3ef22de93  tools/build-view-sheet/BUNDLE.sha256
+8f11c22bb09876a946a2e97f88a4cf7a6b4697d7fa2f684b45417b51a8a966e8  tools/build-view-sheet/fetch.mjs
+cdf2fdd806949c7fb0a568c13657a4e6fbb70411c0ff5c840cb1f0258d0826e8  tools/build-view-sheet/source.json
+3514e2db9937ece28fd8f94446062fe40dc281799f81437f46d967a1f7d6985f  tools/csv-preview/scan.test.cjs
+43fc20dffd3ee1f31b886989de679a7d1d394a5094849502dfa79bd98a68b28b  tools/the-preview-pages-are-read-only.py
+```

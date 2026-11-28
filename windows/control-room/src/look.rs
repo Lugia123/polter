@@ -1270,6 +1270,9 @@ pub mod task_page {
     /// The task and its log; the group's messages take the rest.
     /// Source: design v9 main-tasks (Polter_Pub/assets/control-room-design/v9, src/style.css), read for task 2039 W3 (seq 169); the six task glyphs as the supervisor ruled them (seq 170): v9's shapes, drawn from this data on both hosts.
     pub const DETAIL_LEFT_WIDTH: f64 = 440.0;
+    /// Task 3500: narrower than this the detail is one column -- the original, acceptance, related, dispatches and timeline, then the task channel and the public mentions -- instead of two. It is `detail_left_width` + `detail_column_gap` + room for the right column.
+    /// Source: design v9 main-tasks (Polter_Pub/assets/control-room-design/v9, src/style.css), read for task 2039 W3 (seq 169); the six task glyphs as the supervisor ruled them (seq 170): v9's shapes, drawn from this data on both hosts.
+    pub const DETAIL_NARROW_WIDTH: f64 = 760.0;
     /// "The task", "What happened", "What the group said".
     /// Source: design v9 main-tasks (Polter_Pub/assets/control-room-design/v9, src/style.css), read for task 2039 W3 (seq 169); the six task glyphs as the supervisor ruled them (seq 170): v9's shapes, drawn from this data on both hosts.
     pub const HEADING_HEIGHT: f64 = 24.0;
@@ -1381,6 +1384,37 @@ pub mod task_page {
     /// Between their two lines.
     /// Source: design v9 main-tasks (Polter_Pub/assets/control-room-design/v9, src/style.css), read for task 2039 W3 (seq 169); the six task glyphs as the supervisor ruled them (seq 170): v9's shapes, drawn from this data on both hosts.
     pub const NO_MATCH_GAP: f64 = 4.0;
+}
+
+/// The Markdown preview page's reading numbers (design 3494, 3.2; task 3497). The page paints from these and keeps no copy of its own; a page is handed them by `look()`. A line height is a CSS multiplier, `measure_ch` is a width in `ch` (the reading column follows the face rather than a width in points), and a heading size is in points like every other length here.
+pub mod markdown {
+    /// The reading column's line height, as a CSS multiplier rather than a height.
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub const BODY_LINE_HEIGHT: f64 = 1.65;
+    /// A code block's line height, as a CSS multiplier.
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub const CODE_LINE_HEIGHT: f64 = 1.45;
+    /// The reading column's maximum width, in `ch`. A width in points would not follow the face and would make a 440 pt preview scroll sideways.
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub const MEASURE_CH: f64 = 70.0;
+    /// A level-1 heading, in points. The page never draws one below `font.min`.
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub const HEADING_1: f64 = 17.0;
+    /// A level-2 heading, in points.
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub const HEADING_2: f64 = 15.0;
+    /// A level-3 heading, in points; the floor the other levels share.
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub const HEADING_3: f64 = 13.0;
+    /// A level-4 heading, in points; the same size as body text, told apart by weight and colour.
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub const HEADING_4: f64 = 13.0;
+    /// A level-5 heading, in points.
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub const HEADING_5: f64 = 13.0;
+    /// A level-6 heading, in points.
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub const HEADING_6: f64 = 13.0;
 }
 
 /// The six task glyphs, by the system symbol macOS draws; Windows draws the same shape by name (`glyph.rs`), at `side.glyph`.
@@ -1782,6 +1816,27 @@ pub struct Theme {
     /// Over a terminal the preview is drawn over, so the 40 of it left in sight reads as behind rather than as a second terminal (task 2634, #2140 M2; the design's `src/files-palette.css` `--scrim`, which `.split.over > .cv::after` lays on the terminal).
     /// Source: design 2140 v2, src/files-palette.css (`--scrim`, the one the preview pages load last and the one `.split.over > .cv::after` lays over the terminal), read for task 2634 M2.
     pub preview_scrim: Rgba,
+    /// A language's keyword (`hljs-keyword`) inside a code block, on `surface_row`.
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub syntax_keyword: Rgba,
+    /// A string literal (`hljs-string`).
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub syntax_string: Rgba,
+    /// A number, symbol or bullet (`hljs-number`, `hljs-symbol`, `hljs-bullet`).
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub syntax_number: Rgba,
+    /// A comment (`hljs-comment`, `hljs-quote`); the same value as `text_tertiary`.
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub syntax_comment: Rgba,
+    /// A function or section title (`hljs-function`, `hljs-title`, `hljs-section`).
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub syntax_function: Rgba,
+    /// A type or built-in (`hljs-type`, `hljs-built_in`).
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub syntax_type: Rgba,
+    /// Braces, operators and other punctuation (`hljs-punctuation`, `hljs-operator`); the same value as `text_secondary`.
+    /// Source: design 3494 (task 3494), section 3.2 and section 3.4: the Markdown preview's reading numbers and its two syntax palettes, read for task 3497.
+    pub syntax_punctuation: Rgba,
     /// The status word on this surface: `problem_text` when light, `problem_text` when dark.
     /// Source: design v17, CHANGES.md.
     pub problem_text_on_row: Rgba,
@@ -1947,6 +2002,13 @@ pub const LIGHT: Theme = Theme {
     task_closed: Rgba { r: 97, g: 99, b: 101, a: 1.0 },
     task_cancelled: Rgba { r: 97, g: 99, b: 101, a: 1.0 },
     preview_scrim: Rgba { r: 0, g: 0, b: 0, a: 0.18 },
+    syntax_keyword: Rgba { r: 122, g: 62, b: 157, a: 1.0 },
+    syntax_string: Rgba { r: 31, g: 107, b: 58, a: 1.0 },
+    syntax_number: Rgba { r: 138, g: 75, b: 0, a: 1.0 },
+    syntax_comment: Rgba { r: 97, g: 99, b: 101, a: 1.0 },
+    syntax_function: Rgba { r: 31, g: 95, b: 168, a: 1.0 },
+    syntax_type: Rgba { r: 11, g: 102, b: 112, a: 1.0 },
+    syntax_punctuation: Rgba { r: 84, g: 85, b: 87, a: 1.0 },
     problem_text_on_row: Rgba { r: 172, g: 3, b: 17, a: 1.0 },
     problem_text_on_row_selected: Rgba { r: 172, g: 3, b: 17, a: 1.0 },
     problem_text_on_window_tab_selected: Rgba { r: 172, g: 3, b: 17, a: 1.0 },
@@ -2100,6 +2162,13 @@ pub const DARK: Theme = Theme {
     task_closed: Rgba { r: 149, g: 153, b: 156, a: 1.0 },
     task_cancelled: Rgba { r: 149, g: 153, b: 156, a: 1.0 },
     preview_scrim: Rgba { r: 0, g: 0, b: 0, a: 0.45 },
+    syntax_keyword: Rgba { r: 201, g: 154, b: 232, a: 1.0 },
+    syntax_string: Rgba { r: 143, g: 214, b: 168, a: 1.0 },
+    syntax_number: Rgba { r: 232, g: 192, b: 122, a: 1.0 },
+    syntax_comment: Rgba { r: 149, g: 153, b: 156, a: 1.0 },
+    syntax_function: Rgba { r: 124, g: 196, b: 255, a: 1.0 },
+    syntax_type: Rgba { r: 111, g: 215, b: 208, a: 1.0 },
+    syntax_punctuation: Rgba { r: 180, g: 184, b: 187, a: 1.0 },
     problem_text_on_row: Rgba { r: 252, g: 79, b: 78, a: 1.0 },
     problem_text_on_row_selected: Rgba { r: 239, g: 242, b: 246, a: 1.0 },
     problem_text_on_window_tab_selected: Rgba { r: 239, g: 242, b: 246, a: 1.0 },

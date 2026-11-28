@@ -180,11 +180,11 @@ struct SharedProjectFilesTests {
         // It has everything a format 1 file has. Read as one, it is a
         // project of one pane, and the next save writes that over whatever
         // it was.
-        let later = Data(#"{"format":4,"name":"later","saved_at":1,"root":{"kind":"leaf","cwd":"/a"}}"#.utf8)
-        #expect(throws: ProjectFileError.tooNew(found: 4)) { try ProjectFile.decode(from: later) }
-        #expect(throws: ProjectFileError.tooNew(found: 4)) { try ProjectFile.format(of: later) }
-        #expect("\(ProjectFileError.tooNew(found: 4))".contains("format 4"))
-        #expect("\(ProjectFileError.tooNew(found: 4))".contains("reads up to format 3"))
+        let later = Data(#"{"format":5,"name":"later","saved_at":1,"root":{"kind":"leaf","cwd":"/a"}}"#.utf8)
+        #expect(throws: ProjectFileError.tooNew(found: 5)) { try ProjectFile.decode(from: later) }
+        #expect(throws: ProjectFileError.tooNew(found: 5)) { try ProjectFile.format(of: later) }
+        #expect("\(ProjectFileError.tooNew(found: 5))".contains("format 5"))
+        #expect("\(ProjectFileError.tooNew(found: 5))".contains("reads up to format 4"))
 
         // A `format` that is not a version at all is a damaged file -- and
         // not a too-new one.

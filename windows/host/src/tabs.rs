@@ -4335,6 +4335,10 @@ fn close_pane(frame: HWND, id: PaneId) -> bool {
 /// **Back to front**, so each removal is from the end and no index shifts
 /// under the loop.
 pub fn close_all_tabs_of(frame: HWND) {
+    if !may_close_window_of(frame) {
+        wlogf!(frame, "[close] window kept: the control room has unsaved work");
+        return;
+    }
     let n = count(frame);
     // **Before the tabs go, not after** (task 3242): this is the one route
     // that empties the tab model before the frame is destroyed (the window's
@@ -4511,6 +4515,12 @@ pub fn tool_close_refused(frame: HWND, tab: TabId, scope: i32, confirm: bool) ->
 /// `false` when the person said no and nothing was closed, so a caller's log
 /// can say which of the two happened instead of "handled".
 pub fn close_tab_asking(frame: HWND, id: TabId) -> bool {
+    // **The one pre-check** (task 3492): a control room tab's unsaved work
+    // is asked about before any other question, so Cancel changes nothing.
+    if is_control_room_tab(frame, id) && !crate::control_room::may_close_control_room() {
+        wlogf!(frame, "[close] control room tab {:?} kept: unsaved work", id);
+        return false;
+    }
     let flags = tab_confirm_flags(frame, id);
     let busy = dialogs_for(&flags) == 1;
     // A page of a project is saved already, and is asked its own question
@@ -4572,6 +4582,10 @@ fn offer_save_before_close(frame: HWND, id: TabId, whole_window: bool) -> bool {
 /// ⚠️ **On the window's own thread, outside the op drain** -- the same rule
 /// as `ask`; `WM_ASK_QUIT` is how it gets here.
 pub fn quit_asking(frame: HWND) -> bool {
+    if !may_close_all_windows() {
+        wlogf!(frame, "[close] quit declined: the control room has unsaved work");
+        return false;
+    }
     let frames = crate::winid::all();
     let busy = frames.iter().any(|f| dialogs_for(&window_confirm_flags(*f)) == 1);
     // not-gated: the condition is the event -- one dialog was shown and the
@@ -4585,9 +4599,39 @@ pub fn quit_asking(frame: HWND) -> bool {
     closed
 }
 
+/// Whether this tab is the control room's (task 3492).
+fn is_control_room_tab(frame: HWND, id: TabId) -> bool {
+    window(frame)
+        .and_then(|w| w.tabs.iter().find(|t| t.id == id).map(|t| matches!(t.body, Body::ControlRoom(_))))
+        .unwrap_or(false)
+}
+
+/// Whether this window holds the control room as one of its tabs.
+pub fn has_control_room_tab(frame: HWND) -> bool {
+    window(frame).is_some_and(|w| w.tabs.iter().any(|t| matches!(t.body, Body::ControlRoom(_))))
+}
+
+/// The one pre-check for a whole-window close (task 3492): the control
+/// room's draft is asked about **before** any project save or terminal
+/// question, so a Cancel changes nothing at all.
+fn may_close_window_of(frame: HWND) -> bool {
+    !has_control_room_tab(frame) || crate::control_room::may_close_control_room()
+}
+
+/// The same pre-check for a quit or a "Close All Windows" (task 3492):
+/// asked once, before any window goes, so Cancel leaves every window.
+pub fn may_close_all_windows() -> bool {
+    let has = crate::winid::all().into_iter().any(has_control_room_tab);
+    !has || crate::control_room::may_close_control_room()
+}
+
 /// Close every tab in a window **after asking once**, however many panes it
 /// holds.
 pub fn close_all_tabs_of_asking(frame: HWND) -> bool {
+    if !may_close_window_of(frame) {
+        wlogf!(frame, "[close] window kept: the control room has unsaved work");
+        return false;
+    }
     let flags = window_confirm_flags(frame);
     // §6.3: a window of one busy tab is that tab, and is offered a save.
     let only = window(frame).filter(|w| w.tabs.len() == 1).map(|w| w.tabs[0].id);
@@ -4644,6 +4688,19 @@ pub fn close_tabs_asking(frame: HWND, anchor: TabId, scope: crate::close_scope::
             win.tabs.iter().map(|t| t.panes().iter().any(|p| surface_needs_confirm(p.surface))).collect();
         (at, ids, busy)
     };
+    // **Does this scope take the control room?** (task 3492) If it does, the
+    // draft is asked about once, before any tab goes or any other question
+    // is put; Cancel leaves every tab as it was.
+    let control = window(frame).and_then(|w| w.tabs.iter().position(|t| matches!(t.body, Body::ControlRoom(_))));
+    let takes_control = match scope {
+        Scope::Others => control.is_some_and(|i| ids[i] != anchor),
+        Scope::Right => control.is_some_and(|i| i > at),
+        Scope::This => false,
+    };
+    if takes_control && !crate::control_room::may_close_control_room() {
+        wlogf!(frame, "[close] around tab {:?}: the control room is kept for its unsaved work", anchor);
+        return false;
+    }
     let subject = match scope {
         Scope::This => Subject::Tab,
         Scope::Others => Subject::OtherTabs,
@@ -4737,6 +4794,13 @@ pub fn close_pane_asking(frame: HWND, id: PaneId) {
 }
 
 pub fn close_tab(frame: HWND, id: TabId) {
+    // **The safety net for a direct caller** (task 3492): the asking
+    // entries above have already put the question; this one catches a route
+    // that reaches the removal without them. Cancel leaves the tab.
+    if is_control_room_tab(frame, id) && !crate::control_room::may_close_control_room() {
+        wlogf!(frame, "[close] control room tab {:?} kept: unsaved work", id);
+        return;
+    }
     let idx = {
         window(frame).and_then(|w| w.tabs.iter().position(|t| t.id == id))
     };
@@ -5047,6 +5111,18 @@ pub fn close_other_tabs(frame: HWND, id: TabId) {
 
 /// Close every tab to the right of one, **named by identity**. Same reason.
 pub fn close_tabs_right_of(frame: HWND, id: TabId) {
+    // **The control room to the right is a draft too** (task 3492).
+    let takes_control = window(frame)
+        .and_then(|w| {
+            w.tabs.iter().position(|t| t.id == id).map(|at| {
+                w.tabs.iter().skip(at + 1).any(|t| matches!(t.body, Body::ControlRoom(_)))
+            })
+        })
+        .unwrap_or(false);
+    if takes_control && !crate::control_room::may_close_control_room() {
+        wlogf!(frame, "[close] tabs to the right of {:?}: the control room is kept for its unsaved work", id);
+        return;
+    }
     let victims: Vec<usize> = {
         let Some(win) = window(frame) else { return };
         match win.tabs.iter().position(|t| t.id == id) {

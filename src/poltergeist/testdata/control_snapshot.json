@@ -35,6 +35,9 @@
         "state": "present",
         "can_start": false,
         "terminal": null,
+        "also_closes": [
+          "0x00000000000000b1"
+        ],
         "failed": "none",
         "asking": false,
         "role": "polter-supervisor",
@@ -189,6 +192,9 @@
         "state": "present",
         "can_start": false,
         "terminal": null,
+        "also_closes": [
+          "0x00000000000000b1"
+        ],
         "failed": "none",
         "asking": false,
         "role": "polter-supervisor",
@@ -322,6 +328,7 @@
         "state": "present",
         "can_start": false,
         "terminal": null,
+        "also_closes": [],
         "failed": "none",
         "asking": false,
         "role": "polter-supervisor",
@@ -470,6 +477,7 @@
         "state": "present",
         "can_start": false,
         "terminal": null,
+        "also_closes": [],
         "failed": "none",
         "asking": false,
         "role": "polter-supervisor",
@@ -601,6 +609,7 @@
         "state": "present",
         "can_start": false,
         "terminal": null,
+        "also_closes": [],
         "failed": "none",
         "asking": false,
         "role": "polter-supervisor",
@@ -758,6 +767,7 @@
         "state": "present",
         "can_start": false,
         "terminal": null,
+        "also_closes": [],
         "failed": "none",
         "asking": false,
         "role": "polter-supervisor",
@@ -889,6 +899,7 @@
         "state": "present",
         "can_start": false,
         "terminal": null,
+        "also_closes": [],
         "failed": "none",
         "asking": false,
         "role": "polter-supervisor",
@@ -1041,6 +1052,7 @@
         "state": "present",
         "can_start": false,
         "terminal": null,
+        "also_closes": [],
         "failed": "none",
         "asking": false,
         "role": "polter-supervisor",
@@ -1211,7 +1223,8 @@
         "launcher": null,
         "launcher_name": null,
         "session": "s",
-        "worker_of": null
+        "worker_of": null,
+        "opened_by": null
       },
       "bar": {
         "shown": "needs_you",
@@ -1244,7 +1257,8 @@
         "launcher": null,
         "launcher_name": null,
         "session": "s",
-        "worker_of": null
+        "worker_of": null,
+        "opened_by": null
       },
       "bar": {
         "shown": "needs_you",
@@ -1277,7 +1291,8 @@
         "launcher": null,
         "launcher_name": null,
         "session": "",
-        "worker_of": null
+        "worker_of": null,
+        "opened_by": null
       },
       "bar": {
         "shown": "trouble",
@@ -1310,7 +1325,8 @@
         "launcher": null,
         "launcher_name": null,
         "session": "s",
-        "worker_of": null
+        "worker_of": null,
+        "opened_by": null
       },
       "bar": {
         "shown": "done_unseen",
@@ -1343,7 +1359,8 @@
         "launcher": null,
         "launcher_name": null,
         "session": "s",
-        "worker_of": null
+        "worker_of": null,
+        "opened_by": null
       },
       "bar": {
         "shown": "working",
@@ -1376,7 +1393,8 @@
         "launcher": null,
         "launcher_name": null,
         "session": "s",
-        "worker_of": null
+        "worker_of": null,
+        "opened_by": null
       },
       "bar": {
         "shown": "none",
@@ -1409,7 +1427,8 @@
         "launcher": null,
         "launcher_name": null,
         "session": "s",
-        "worker_of": null
+        "worker_of": null,
+        "opened_by": null
       },
       "bar": {
         "shown": "none",
@@ -1442,7 +1461,8 @@
         "launcher": null,
         "launcher_name": null,
         "session": "s",
-        "worker_of": "0x00000000000000a1"
+        "worker_of": "0x00000000000000a1",
+        "opened_by": "0x00000000000000a1"
       },
       "bar": {
         "shown": "needs_you",
@@ -1475,7 +1495,8 @@
         "launcher": null,
         "launcher_name": null,
         "session": null,
-        "worker_of": null
+        "worker_of": null,
+        "opened_by": null
       },
       "bar": {
         "shown": "held",
@@ -1508,7 +1529,8 @@
         "launcher": null,
         "launcher_name": null,
         "session": "s",
-        "worker_of": null
+        "worker_of": null,
+        "opened_by": null
       },
       "bar": {
         "shown": "needs_you",
@@ -1541,7 +1563,8 @@
         "launcher": null,
         "launcher_name": null,
         "session": "s",
-        "worker_of": null
+        "worker_of": null,
+        "opened_by": null
       },
       "bar": {
         "shown": "needs_you",
@@ -1574,7 +1597,8 @@
         "launcher": null,
         "launcher_name": null,
         "session": null,
-        "worker_of": null
+        "worker_of": null,
+        "opened_by": null
       },
       "bar": {
         "shown": "none",

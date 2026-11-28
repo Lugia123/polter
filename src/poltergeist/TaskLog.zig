@@ -82,6 +82,12 @@ pub const Op = enum {
     /// line says which terminal it came from and which session it went by:
     /// see `Reowned`.
     reowned,
+
+    /// The task's instruction was actually typed into a seat (task 3499).
+    /// **One line per attempt, success and failure alike**: a failed send
+    /// that left no trace would read as one that never happened, and the
+    /// retry after it would look like the first. See `DispatchNote`.
+    dispatched,
 };
 
 /// The two squad lines (task 2439). **Not in `Op` on purpose**: `Op` is
@@ -113,6 +119,27 @@ pub const Reowned = struct {
     from: Tasks.Id,
     cli: []const u8,
     session_id: []const u8,
+};
+
+/// What a `dispatched` line adds (task 3499): the instruction, the seat it
+/// went to, the terminal and session that received it, and whether it
+/// actually landed. **A failure is a line, not a silence.**
+pub const DispatchNote = struct {
+    seat: []const u8,
+    terminal: Tasks.Id,
+    session: []const u8,
+    text: []const u8,
+    sent: bool,
+    why: []const u8 = "",
+};
+
+/// The one thing this line adds beyond the whole task. Every field is a
+/// real answer; `null` is "this op has no such note".
+pub const Extra = union(enum) {
+    progress: []const u8,
+    closed: []const u8,
+    cancelled: []const u8,
+    dispatch: DispatchNote,
 };
 
 /// How much of a session id a line keeps. Enough to find the session by,
@@ -165,7 +192,7 @@ pub fn compact(self: *TaskLog, tasks: *const Tasks, at_ms: i64) struct { files: 
         var buf: std.Io.Writer.Allocating = .init(self.alloc);
         defer buf.deinit();
         var s: std.json.Stringify = .{ .writer = &buf.writer, .options = .{} };
-        render(&s, last.get(t.id) orelse at_ms, @tagName(Op.compacted), t, null, null) catch return .{ .files = 0, .bytes = 0 };
+        render(&s, last.get(t.id) orelse at_ms, @tagName(Op.compacted), t, null, null, null) catch return .{ .files = 0, .bytes = 0 };
         buf.writer.writeByte('\n') catch return .{ .files = 0, .bytes = 0 };
         self.tree.write(t.group, at_ms, buf.written());
     }
@@ -254,26 +281,55 @@ pub fn deinit(self: *TaskLog) void {
 /// which the record explicitly tolerates, see `daylog` -- still says what
 /// the task is called and who has it.
 pub fn append(self: *TaskLog, at_ms: i64, op: Op, task: Tasks.Task) void {
-    self.appendLine(at_ms, @tagName(op), task, null, null);
+    self.appendLine(at_ms, @tagName(op), task, null, null, null);
 }
 
 /// A `joined` or `left` line.
 pub fn appendMember(self: *TaskLog, at_ms: i64, op: MemberOp, task: Tasks.Task, who: Who) void {
-    self.appendLine(at_ms, @tagName(op), task, null, who);
+    self.appendLine(at_ms, @tagName(op), task, null, who, null);
 }
 
 /// A `reowned` line: the task, already under its new owner, and where it
 /// came from.
 pub fn appendReowned(self: *TaskLog, at_ms: i64, task: Tasks.Task, r: Reowned) void {
-    self.appendLine(at_ms, @tagName(Op.reowned), task, r, null);
+    self.appendLine(at_ms, @tagName(Op.reowned), task, r, null, null);
 }
 
-fn appendLine(self: *TaskLog, at_ms: i64, op: []const u8, task: Tasks.Task, r: ?Reowned, who: ?Who) void {
+/// A `progressed` line, with the supervisor's or worker's reason when one
+/// was given (task 3499).
+pub fn appendProgress(self: *TaskLog, at_ms: i64, task: Tasks.Task, reason: []const u8) void {
+    self.appendLine(at_ms, @tagName(Op.progressed), task, null, null, .{ .progress = reason });
+}
+
+/// A `closed` line, with the conclusion this close was decided on.
+pub fn appendClosed(self: *TaskLog, at_ms: i64, task: Tasks.Task, conclusion: []const u8) void {
+    self.appendLine(at_ms, @tagName(Op.closed), task, null, null, .{ .closed = conclusion });
+}
+
+/// A `cancelled` line, with the reason the supervisor gave.
+pub fn appendCancelled(self: *TaskLog, at_ms: i64, task: Tasks.Task, reason: []const u8) void {
+    self.appendLine(at_ms, @tagName(Op.cancelled), task, null, null, .{ .cancelled = reason });
+}
+
+/// A `dispatched` line: the attempt, whether it landed, and why not.
+pub fn appendDispatch(self: *TaskLog, at_ms: i64, task: Tasks.Task, n: DispatchNote) void {
+    self.appendLine(at_ms, @tagName(Op.dispatched), task, null, null, .{ .dispatch = n });
+}
+
+fn appendLine(
+    self: *TaskLog,
+    at_ms: i64,
+    op: []const u8,
+    task: Tasks.Task,
+    r: ?Reowned,
+    who: ?Who,
+    extra: ?Extra,
+) void {
     var buf: std.Io.Writer.Allocating = .init(self.alloc);
     defer buf.deinit();
 
     var s: std.json.Stringify = .{ .writer = &buf.writer, .options = .{} };
-    render(&s, at_ms, op, task, r, who) catch |err| {
+    render(&s, at_ms, op, task, r, who, extra) catch |err| {
         log.warn("task log: could not render err={}", .{err});
         return;
     };
@@ -289,6 +345,7 @@ fn render(
     task: Tasks.Task,
     reowned: ?Reowned,
     who: ?Who,
+    extra: ?Extra,
 ) std.Io.Writer.Error!void {
     try s.beginObject();
     try s.objectField("at_ms");
@@ -318,6 +375,84 @@ fn render(
     // that is only on some lines is a field the replay has to guess at.
     try s.objectField("kind");
     try s.write(@tagName(task.kind));
+
+    // The v2 record (task 3499). **Written only when they hold something**,
+    // so a task from before the fields existed writes exactly the line it
+    // always wrote -- which is what keeps its "no body" meaning "this task
+    // predates the question" rather than "somebody cleared it".
+    if (task.body.len > 0) {
+        try s.objectField("body");
+        try s.write(task.body);
+    }
+    if (task.acceptance.len > 0) {
+        try s.objectField("acceptance");
+        try s.write(task.acceptance);
+    }
+    if (task.creator != Tasks.nobody) {
+        try s.objectField("creator");
+        try s.write(std.fmt.bufPrint(&idbuf, "0x{x:0>16}", .{task.creator}) catch unreachable);
+    }
+    if (task.related.len > 0) {
+        try s.objectField("related");
+        try s.beginArray();
+        for (task.related) |id| try s.write(id);
+        try s.endArray();
+    }
+    if (task.owner_session.len > 0) {
+        try s.objectField("owner_session");
+        try s.write(task.owner_session);
+    }
+    // The close's conclusion and the cancellation's reason, on the task as
+    // well as on their lines **so a compaction cannot lose them**
+    // (task 3499). A `compacted` line is written from the task; a
+    // conclusion stored only in the deleted days would be gone.
+    //
+    // ⚠️ **Not on the line that carries the extra of the same name**: that
+    // would write the key twice, and a JSON object with a duplicate key is
+    // not a document any parser promises to read -- the closed line failed
+    // to parse and the task replayed as open.
+    const carries_conclusion = if (extra) |e| switch (e) {
+        .closed => true,
+        else => false,
+    } else false;
+    const carries_cancel_reason = if (extra) |e| switch (e) {
+        .cancelled => true,
+        else => false,
+    } else false;
+    if (!carries_conclusion and task.conclusion.len > 0) {
+        try s.objectField("conclusion");
+        try s.write(task.conclusion);
+    }
+    if (!carries_cancel_reason and task.cancel_reason.len > 0) {
+        try s.objectField("cancel_reason");
+        try s.write(task.cancel_reason);
+    }
+    // Only live marks: a dead one is the panel's bookkeeping for a place
+    // that lost its holder, and writing it would tell a replay somebody
+    // was sent work nobody is holding (task 3499).
+    var any_dispatched = false;
+    for (task.dispatched) |d| if (d.live) {
+        any_dispatched = true;
+        break;
+    };
+    if (any_dispatched) {
+        try s.objectField("dispatched");
+        try s.beginArray();
+        for (task.dispatched) |d| {
+            if (!d.live) continue;
+            try s.beginObject();
+            try s.objectField("alias");
+            try s.write(d.alias);
+            try s.objectField("id");
+            try s.write(std.fmt.bufPrint(&idbuf, "0x{x:0>16}", .{d.id}) catch unreachable);
+            try s.objectField("session");
+            try s.write(d.session);
+            try s.objectField("at_ms");
+            try s.write(d.at_ms);
+            try s.endObject();
+        }
+        try s.endArray();
+    }
 
     // Only a task that has a squad says so, so a task without one is
     // written exactly as it was before there were squads. A reader that
@@ -367,6 +502,38 @@ fn render(
         try s.objectField("via");
         try s.write(viaText(&via, r.cli, r.session_id));
     }
+
+    if (extra) |e| switch (e) {
+        .progress => |reason| if (reason.len > 0) {
+            try s.objectField("reason");
+            try s.write(reason);
+        },
+        .closed => |conclusion| {
+            try s.objectField("conclusion");
+            try s.write(conclusion);
+        },
+        .cancelled => |reason| {
+            try s.objectField("reason");
+            try s.write(reason);
+        },
+        .dispatch => |d| {
+            try s.objectField("dispatch");
+            try s.beginObject();
+            try s.objectField("seat");
+            try s.write(d.seat);
+            try s.objectField("terminal");
+            try s.write(std.fmt.bufPrint(&idbuf, "0x{x:0>16}", .{d.terminal}) catch unreachable);
+            try s.objectField("session");
+            try s.write(d.session);
+            try s.objectField("text");
+            try s.write(d.text);
+            try s.objectField("sent");
+            try s.write(d.sent);
+            try s.objectField("why");
+            try s.write(d.why);
+            try s.endObject();
+        },
+    };
     try s.endObject();
 }
 
@@ -411,6 +578,21 @@ pub const Event = struct {
     alias: []const u8 = "",
     member: Tasks.Id = Tasks.nobody,
     session: []const u8 = "",
+
+    // -- task records v2 (task 3499) --
+
+    /// The terminal that made the task, from the line's whole-task fields.
+    /// `nobody` for a line written before the field existed.
+    creator: Tasks.Id = Tasks.nobody,
+
+    /// A `progressed` line's reason ("" when none was given).
+    reason: []const u8 = "",
+
+    /// A `closed` line's conclusion ("" on a line from before the field).
+    conclusion: []const u8 = "",
+
+    /// A `dispatched` line's attempt. Null on every other line.
+    dispatch: ?DispatchNote = null,
 };
 
 pub const Page = struct {
@@ -525,6 +707,14 @@ fn freeEvent(alloc: Allocator, e: Event) void {
     alloc.free(e.via);
     alloc.free(e.alias);
     alloc.free(e.session);
+    alloc.free(e.reason);
+    alloc.free(e.conclusion);
+    if (e.dispatch) |d| {
+        alloc.free(d.seat);
+        alloc.free(d.session);
+        alloc.free(d.text);
+        alloc.free(d.why);
+    }
 }
 
 /// One line into an `Event`, or null for a line that is not one.
@@ -578,6 +768,44 @@ fn parseEvent(alloc: Allocator, line: []const u8) Allocator.Error!?Event {
     const alias = try alloc.dupe(u8, str(obj, "alias") orelse "");
     errdefer alloc.free(alias);
     const session = try alloc.dupe(u8, str(obj, "session") orelse "");
+    errdefer alloc.free(session);
+    const reason = try alloc.dupe(u8, str(obj, "reason") orelse "");
+    errdefer alloc.free(reason);
+    const conclusion = try alloc.dupe(u8, str(obj, "conclusion") orelse "");
+    errdefer alloc.free(conclusion);
+
+    var dispatch: ?DispatchNote = null;
+    if (obj.get("dispatch")) |v| switch (v) {
+        .object => |o| {
+            const seat = try alloc.dupe(u8, str(o, "seat") orelse "");
+            errdefer alloc.free(seat);
+            const dsession = try alloc.dupe(u8, str(o, "session") orelse "");
+            errdefer alloc.free(dsession);
+            const text = try alloc.dupe(u8, str(o, "text") orelse "");
+            errdefer alloc.free(text);
+            const why = try alloc.dupe(u8, str(o, "why") orelse "");
+            dispatch = .{
+                .seat = seat,
+                .terminal = if (str(o, "terminal")) |t|
+                    std.fmt.parseUnsigned(Tasks.Id, t, 0) catch Tasks.nobody
+                else
+                    Tasks.nobody,
+                .session = dsession,
+                .text = text,
+                .sent = switch (o.get("sent") orelse std.json.Value{ .bool = false }) {
+                    .bool => |b| b,
+                    else => false,
+                },
+                .why = why,
+            };
+        },
+        else => {},
+    };
+
+    const creator: Tasks.Id = if (str(obj, "creator")) |t|
+        std.fmt.parseUnsigned(Tasks.Id, t, 0) catch Tasks.nobody
+    else
+        Tasks.nobody;
 
     const member: Tasks.Id = if (str(obj, "member")) |t|
         std.fmt.parseUnsigned(Tasks.Id, t, 0) catch Tasks.nobody
@@ -603,6 +831,10 @@ fn parseEvent(alloc: Allocator, line: []const u8) Allocator.Error!?Event {
         .alias = alias,
         .member = member,
         .session = session,
+        .creator = creator,
+        .reason = reason,
+        .conclusion = conclusion,
+        .dispatch = dispatch,
     };
 }
 
@@ -723,13 +955,13 @@ fn applyLine(self: *TaskLog, tasks: *Tasks, line: []const u8) void {
         tasks.setTitle(id, title) catch {};
         if (kind.choosable()) tasks.setKind(id, kind) catch {};
         tasks.assign(id, owner) catch {};
-        tasks.setProgress(id, owner, progress) catch {};
+        // **`setProgressRecord`, not `setProgress`**: replay must not run
+        // today's dispatch guard over a night's record written before it
+        // existed, and a `working` line is the record saying what happened.
+        tasks.setProgressRecord(id, progress) catch {};
+        applyRecordLine(arena.allocator(), tasks, id, obj);
         applyMembers(arena.allocator(), tasks, id, obj);
-        switch (state) {
-            .open => {},
-            .closed => tasks.close(id) catch {},
-            .cancelled => tasks.cancel(id) catch {},
-        }
+        tasks.setStateRecord(id, state) catch {};
         return;
     }
 
@@ -745,7 +977,75 @@ fn applyLine(self: *TaskLog, tasks: *Tasks, line: []const u8) void {
         // "everything older than the question" stays a query.
         .kind = kind,
     }) catch return;
+    applyRecordLine(arena.allocator(), tasks, id, obj);
     applyMembers(arena.allocator(), tasks, id, obj);
+}
+
+/// The v2 record fields a line carries (task 3499), applied through
+/// `Tasks.Record`. A key that is not there is `null` -- "the line says
+/// nothing about it" -- and a key that is there is applied even when it is
+/// empty, so an edit that cleared a body really clears it.
+fn applyRecordLine(
+    arena: Allocator,
+    tasks: *Tasks,
+    id: Tasks.TaskId,
+    obj: std.json.ObjectMap,
+) void {
+    var rec: Tasks.Record = .{};
+    if (str(obj, "body")) |v| rec.body = v;
+    if (str(obj, "acceptance")) |v| rec.acceptance = v;
+    if (str(obj, "creator")) |t| {
+        rec.creator = std.fmt.parseUnsigned(Tasks.Id, t, 0) catch Tasks.nobody;
+    }
+    if (str(obj, "owner_session")) |v| rec.owner_session = v;
+    if (str(obj, "conclusion")) |v| rec.conclusion = v;
+    if (str(obj, "cancel_reason")) |v| rec.cancel_reason = v;
+
+    if (obj.get("related")) |v| switch (v) {
+        .array => |a| {
+            const ids = arena.alloc(Tasks.TaskId, a.items.len) catch return;
+            var n: usize = 0;
+            for (a.items) |item| switch (item) {
+                .integer => |i| if (i >= 0) {
+                    ids[n] = @intCast(i);
+                    n += 1;
+                },
+                else => {},
+            };
+            rec.related = ids[0..n];
+        },
+        else => {},
+    };
+
+    if (obj.get("dispatched")) |v| switch (v) {
+        .array => |a| {
+            const marks = arena.alloc(Tasks.Dispatch, a.items.len) catch return;
+            var n: usize = 0;
+            for (a.items) |item| {
+                const d = switch (item) {
+                    .object => |o| o,
+                    else => continue,
+                };
+                marks[n] = .{
+                    .alias = str(d, "alias") orelse "",
+                    .id = if (str(d, "id")) |t|
+                        std.fmt.parseUnsigned(Tasks.Id, t, 0) catch Tasks.nobody
+                    else
+                        Tasks.nobody,
+                    .session = str(d, "session") orelse "",
+                    .at_ms = switch (d.get("at_ms") orelse std.json.Value{ .integer = 0 }) {
+                        .integer => |i| i,
+                        else => 0,
+                    },
+                };
+                n += 1;
+            }
+            rec.dispatched = marks[0..n];
+        },
+        else => {},
+    };
+
+    tasks.applyRecord(id, rec) catch {};
 }
 
 /// The squad a line carries, if it carries one. The stretches are brought
@@ -797,6 +1097,28 @@ fn str(obj: std.json.ObjectMap, name: []const u8) ?[]const u8 {
 
 const testing = std.testing;
 
+/// Fixtures for the persistence tests, which are about what comes back
+/// after a restart rather than about the v2 rules. A body that clears the
+/// floor keeps them on the same path a real task takes.
+const filler_body = "A body written for a test, long enough to clear the sixty character floor with room to spare.";
+
+fn mk(tasks: *Tasks, group: []const u8, title: []const u8, kind: Tasks.Kind) Tasks.Error!Tasks.TaskId {
+    return tasks.create(group, title, filler_body, "the tests pass", kind, 0x1111, &.{});
+}
+
+fn closeT(tasks: *Tasks, id: Tasks.TaskId) Tasks.Error!void {
+    return tasks.close(id, "checked in the test");
+}
+
+fn cancelT(tasks: *Tasks, id: Tasks.TaskId) Tasks.Error!void {
+    return tasks.cancel(id, "called off in the test");
+}
+
+fn progressT(tasks: *Tasks, id: Tasks.TaskId, by: Tasks.Id, p: Tasks.Progress) Tasks.Error!void {
+    if (p == .working) tasks.markDispatched(id, "", by, "", 0) catch {};
+    return tasks.setProgress(id, by, p, if (p == .blocked) "stuck in the test" else "", "");
+}
+
 fn testDir(alloc: Allocator, io: std.Io) ![]const u8 {
     var raw: [6]u8 = undefined;
     io.random(&raw);
@@ -825,19 +1147,19 @@ test "the panel comes back after a restart" {
         var l = try TaskLog.open(alloc, io, dir);
         defer l.deinit();
 
-        const one = try tasks.create("build", "get the core building", .bug);
+        const one = try mk(&tasks, "build", "get the core building", .bug);
         l.append(at, .created, tasks.get(one).?);
         try tasks.assign(one, 0x2222);
         l.append(at, .assigned, tasks.get(one).?);
-        try tasks.setProgress(one, 0x2222, .working);
+        try progressT(&tasks, one, 0x2222, .working);
         l.append(at, .progressed, tasks.get(one).?);
 
-        const two = try tasks.create("build", "and the docs", .research);
+        const two = try mk(&tasks, "build", "and the docs", .research);
         l.append(at, .created, tasks.get(two).?);
-        try tasks.close(two);
+        try closeT(&tasks, two);
         l.append(at, .closed, tasks.get(two).?);
 
-        const three = try tasks.create("ops", "watch the deploy", .other);
+        const three = try mk(&tasks, "ops", "watch the deploy", .other);
         l.append(at, .created, tasks.get(three).?);
     }
 
@@ -863,7 +1185,7 @@ test "the panel comes back after a restart" {
     try testing.expectEqual(@as(usize, 1), ops.len);
 
     // And a fresh task does not land on a number the record already used.
-    try testing.expect(try tasks.create("build", "new", .feature) > 3);
+    try testing.expect(try mk(&tasks, "build", "new", .feature) > 3);
 }
 
 test "an edited title and kind are what comes back after a restart" {
@@ -900,7 +1222,7 @@ test "an edited title and kind are what comes back after a restart" {
         var l = try TaskLog.open(alloc, io, dir);
         defer l.deinit();
 
-        id = try tasks.create("build", "must be done by hand, no script can cover it", .research);
+        id = try mk(&tasks, "build", "must be done by hand, no script can cover it", .research);
         l.append(at, .created, tasks.get(id).?);
 
         try tasks.setTitle(id, "a script covers this now");
@@ -962,7 +1284,7 @@ test "a record written before the field existed comes back as unset" {
 
     // And nobody may ask for that value, which is what keeps it meaning only
     // the one thing.
-    try testing.expectError(error.BadKind, tasks.create("build", "new", .unset));
+    try testing.expectError(error.BadKind, mk(&tasks, "build", "new", .unset));
     try testing.expectError(error.BadKind, tasks.setKind(7, .unset));
 
     // A later line that *does* carry a kind corrects it, and one that says
@@ -999,17 +1321,17 @@ test "the record pages back through what happened" {
     var l = try TaskLog.open(alloc, io, dir);
     defer l.deinit();
 
-    const one = try tasks.create("build", "get the core building", .bug);
+    const one = try mk(&tasks, "build", "get the core building", .bug);
     l.append(at, .created, tasks.get(one).?);
     try tasks.assign(one, 0x2222);
     l.append(at + 1000, .assigned, tasks.get(one).?);
-    try tasks.setProgress(one, 0x2222, .working);
+    try progressT(&tasks, one, 0x2222, .working);
     l.append(at + 2000, .progressed, tasks.get(one).?);
-    try tasks.close(one);
+    try closeT(&tasks, one);
     l.append(at + 3000, .closed, tasks.get(one).?);
 
     // Another group's events must not turn up in this one's count.
-    const other = try tasks.create("ops", "watch the deploy", .research);
+    const other = try mk(&tasks, "ops", "watch the deploy", .research);
     l.append(at + 500, .created, tasks.get(other).?);
 
     {
@@ -1102,10 +1424,10 @@ test "a torn line does not consume a number" {
     defer l.deinit();
 
     const at: i64 = 1_700_000_000_000;
-    const one = try tasks.create("build", "kept", .other);
+    const one = try mk(&tasks, "build", "kept", .other);
     l.append(at, .created, tasks.get(one).?);
     l.tree.write("build", at, "{\"op\":\"crea\n");
-    try tasks.close(one);
+    try closeT(&tasks, one);
     l.append(at + 1, .closed, tasks.get(one).?);
 
     const page = try l.history(alloc, "build", 0, 100);
@@ -1139,11 +1461,11 @@ test "a cancelled task comes back cancelled, not open" {
         var l = try TaskLog.open(alloc, io, dir);
         defer l.deinit();
 
-        const id = try tasks.create("build", "never mind", .feature);
+        const id = try mk(&tasks, "build", "never mind", .feature);
         l.append(1_700_000_000_000, .created, tasks.get(id).?);
         try tasks.assign(id, 0x2222);
         l.append(1_700_000_000_000, .assigned, tasks.get(id).?);
-        try tasks.cancel(id);
+        try cancelT(&tasks, id);
         l.append(1_700_000_000_001, .cancelled, tasks.get(id).?);
     }
 
@@ -1182,7 +1504,7 @@ test "a torn line is skipped rather than fatal" {
         var l = try TaskLog.open(alloc, io, dir);
         defer l.deinit();
 
-        const id = try tasks.create("build", "kept", .bug);
+        const id = try mk(&tasks, "build", "kept", .bug);
         l.append(1_700_000_000_000, .created, tasks.get(id).?);
 
         // Half a line, the way a run that died mid-write leaves one.
@@ -1243,7 +1565,7 @@ test "a group whose name is not a directory name still round-trips" {
         var l = try TaskLog.open(alloc, io, dir);
         defer l.deinit();
 
-        const id = try tasks.create("a/b", "awkward", .research);
+        const id = try mk(&tasks, "a/b", "awkward", .research);
         l.append(1_700_000_000_000, .created, tasks.get(id).?);
     }
 
@@ -1279,13 +1601,13 @@ test "compacting keeps the panel and drops the history before today" {
         defer tasks.deinit();
         var l = try TaskLog.open(alloc, io, dir);
         defer l.deinit();
-        const one = try tasks.create("build", "keep me", .bug);
+        const one = try mk(&tasks, "build", "keep me", .bug);
         l.append(yesterday, .created, tasks.get(one).?);
         try tasks.assign(one, 0x2222);
         l.append(yesterday, .assigned, tasks.get(one).?);
-        const two = try tasks.create("build", "done one", .research);
+        const two = try mk(&tasks, "build", "done one", .research);
         l.append(yesterday, .created, tasks.get(two).?);
-        try tasks.close(two);
+        try closeT(&tasks, two);
         l.append(yesterday, .closed, tasks.get(two).?);
         next_before = tasks.next_id;
 
@@ -1343,7 +1665,7 @@ test "TaskLog: 重放含 joined/left 的记录得到同样的成员与 spans" {
         var l = try TaskLog.open(alloc, io, dir);
         defer l.deinit();
 
-        const id = try tasks.create("build", "ship it", .other);
+        const id = try mk(&tasks, "build", "ship it", .other);
         l.append(at, .created, tasks.get(id).?);
         try tasks.join(id, "开发", "dev", 0x2222, "claude-code aaaa1111", at + 10, true);
         l.appendMember(at + 10, .joined, tasks.get(id).?, .{ .alias = "开发", .id = 0x2222, .session = "claude-code aaaa1111" });
@@ -1403,7 +1725,7 @@ test "TaskLog: 只认旧 op 的重放读新记录，任务与 owner 仍在" {
     defer l.deinit();
 
     const at: i64 = 1_700_000_000_000;
-    const id = try tasks.create("build", "ship it", .other);
+    const id = try mk(&tasks, "build", "ship it", .other);
     l.append(at, .created, tasks.get(id).?);
     try tasks.join(id, "开发", "dev", 0x2222, "claude-code aaaa1111", at + 10, true);
     l.appendMember(at + 10, .joined, tasks.get(id).?, .{ .alias = "开发", .id = 0x2222, .session = "x" });
@@ -1458,7 +1780,7 @@ test "TaskLog: 没有成员的任务写出的行里没有 members" {
     var l = try TaskLog.open(alloc, io, dir);
     defer l.deinit();
 
-    const id = try tasks.create("build", "old", .other);
+    const id = try mk(&tasks, "build", "old", .other);
     try tasks.assign(id, 0x2222);
     // Reading it as a one-place squad must not change what is written.
     const ms = try Tasks.membersOf(alloc, tasks.get(id).?);
@@ -1494,7 +1816,7 @@ test "TaskLog: 2470 回填的 session 重放后不丢，换 session 的两段 sp
         var l = try TaskLog.open(alloc, io, dir);
         defer l.deinit();
 
-        const id = try tasks.create("build", "ship it", .other);
+        const id = try mk(&tasks, "build", "ship it", .other);
         l.append(at, .created, tasks.get(id).?);
         try tasks.join(id, "开发", "dev", 0x2222, "", at + 10, true);
         l.appendMember(at + 10, .joined, tasks.get(id).?, .{ .alias = "开发", .id = 0x2222, .session = "" });
@@ -1524,6 +1846,192 @@ test "TaskLog: 2470 回填的 session 重放后不丢，换 session 的两段 sp
     try testing.expectEqual(@as(?i64, null), t.spans[1].to_ms);
 }
 
+test "3499: the v2 record -- body, acceptance, maker, related, dispatch, reason, conclusion -- survives a restart" {
+    const alloc = testing.allocator;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = try testDir(alloc, io);
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+        alloc.free(dir);
+    }
+
+    const at: i64 = 1_700_000_000_000;
+    var body_buf: [180]u8 = undefined;
+    const body = b: {
+        var i: usize = 0;
+        while (i < 60) : (i += 1) @memcpy(body_buf[i * 3 ..][0..3], "任");
+        break :b body_buf[0..180];
+    };
+    var id: Tasks.TaskId = 0;
+
+    {
+        var tasks: Tasks = .init(alloc, .{});
+        defer tasks.deinit();
+        var l = try TaskLog.open(alloc, io, dir);
+        defer l.deinit();
+
+        id = try tasks.create("build", "ship it", body, "点名测试带基线通过", .feature, 0x1111, &.{});
+        l.append(at, .created, tasks.get(id).?);
+
+        // A failed attempt, then one that landed. Both are lines.
+        l.appendDispatch(at + 1, tasks.get(id).?, .{
+            .seat = "",
+            .terminal = 0x2222,
+            .session = "",
+            .text = "the instruction",
+            .sent = false,
+            .why = "DraftInLine",
+        });
+        try tasks.assign(id, 0x2222);
+        try tasks.markDispatched(id, "", 0x2222, "", at + 2);
+        l.appendDispatch(at + 2, tasks.get(id).?, .{
+            .seat = "",
+            .terminal = 0x2222,
+            .session = "claude-code s1",
+            .text = "the instruction",
+            .sent = true,
+        });
+        try tasks.setProgress(id, 0x2222, .blocked, "waiting on a review", "");
+        l.appendProgress(at + 3, tasks.get(id).?, "waiting on a review");
+        try tasks.close(id, "checked by hand");
+        l.appendClosed(at + 4, tasks.get(id).?, "checked by hand");
+    }
+
+    var tasks: Tasks = .init(alloc, .{});
+    defer tasks.deinit();
+    var l = try TaskLog.open(alloc, io, dir);
+    defer l.deinit();
+    l.restore(&tasks);
+
+    const back = tasks.get(id).?;
+    try testing.expectEqualStrings(body, back.body);
+    try testing.expectEqualStrings("点名测试带基线通过", back.acceptance);
+    try testing.expectEqual(@as(Tasks.Id, 0x1111), back.creator);
+    try testing.expectEqual(Tasks.State.closed, back.state);
+    try testing.expectEqual(Tasks.Progress.blocked, back.progress);
+    // On the task, not only on the closing line: a compaction writes the
+    // task and would otherwise lose it.
+    try testing.expectEqualStrings("checked by hand", back.conclusion);
+    // The successful dispatch's mark came back: the guard still knows.
+    try testing.expectEqual(@as(usize, 1), back.dispatched.len);
+    try testing.expectEqual(@as(Tasks.Id, 0x2222), back.dispatched[0].id);
+
+    const page = try l.history(alloc, "build", 0, 20);
+    defer freePage(alloc, page);
+    var saw_failed = false;
+    var saw_sent = false;
+    var saw_reason = false;
+    var saw_conclusion = false;
+    for (page.events) |e| {
+        if (std.mem.eql(u8, e.op, "dispatched")) {
+            const d = e.dispatch orelse continue;
+            try testing.expectEqualStrings("the instruction", d.text);
+            // **The historical recipient is on the line**, so a later
+            // reassignment cannot change who history says was sent it.
+            try testing.expectEqual(@as(Tasks.Id, 0x2222), d.terminal);
+            if (!d.sent) {
+                saw_failed = true;
+                try testing.expectEqualStrings("DraftInLine", d.why);
+            } else {
+                saw_sent = true;
+                try testing.expectEqualStrings("claude-code s1", d.session);
+            }
+        }
+        if (std.mem.eql(u8, e.op, "progressed")) {
+            try testing.expectEqualStrings("waiting on a review", e.reason);
+            saw_reason = true;
+        }
+        if (std.mem.eql(u8, e.op, "closed")) {
+            try testing.expectEqualStrings("checked by hand", e.conclusion);
+            saw_conclusion = true;
+        }
+    }
+    try testing.expect(saw_failed and saw_sent);
+    try testing.expect(saw_reason);
+    try testing.expect(saw_conclusion);
+}
+
+test "3499: compaction does not lose a close conclusion or a cancellation reason" {
+    const alloc = testing.allocator;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = try testDir(alloc, io);
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+        alloc.free(dir);
+    }
+
+    const yesterday: i64 = 1_700_000_000_000;
+    const today: i64 = yesterday + std.time.ms_per_day;
+    var id_closed: Tasks.TaskId = 0;
+    var id_cancelled: Tasks.TaskId = 0;
+    {
+        var tasks: Tasks = .init(alloc, .{});
+        defer tasks.deinit();
+        var l = try TaskLog.open(alloc, io, dir);
+        defer l.deinit();
+
+        id_closed = try mk(&tasks, "build", "closed", .bug);
+        l.append(yesterday, .created, tasks.get(id_closed).?);
+        // The task and its line say the same thing, as they do in the app:
+        // the task carries it so a compaction cannot lose it.
+        try tasks.close(id_closed, "checked, and it holds");
+        l.appendClosed(yesterday, tasks.get(id_closed).?, "checked, and it holds");
+
+        id_cancelled = try mk(&tasks, "build", "cancelled", .feature);
+        l.append(yesterday, .created, tasks.get(id_cancelled).?);
+        try tasks.cancel(id_cancelled, "no longer wanted");
+        l.appendCancelled(yesterday, tasks.get(id_cancelled).?, "no longer wanted");
+
+        const got = l.compact(&tasks, today);
+        try testing.expectEqual(@as(usize, 1), got.files);
+    }
+
+    var tasks: Tasks = .init(alloc, .{});
+    defer tasks.deinit();
+    var l = try TaskLog.open(alloc, io, dir);
+    defer l.deinit();
+    l.restore(&tasks);
+
+    try testing.expectEqualStrings("checked, and it holds", tasks.get(id_closed).?.conclusion);
+    try testing.expectEqualStrings("no longer wanted", tasks.get(id_cancelled).?.cancel_reason);
+}
+
+test "3499: a closed line from before the conclusion existed still comes back closed" {
+    const alloc = testing.allocator;
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const dir = try testDir(alloc, io);
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+        alloc.free(dir);
+    }
+
+    var tasks: Tasks = .init(alloc, .{});
+    defer tasks.deinit();
+    var l = try TaskLog.open(alloc, io, dir);
+    defer l.deinit();
+
+    // No `body`, no `conclusion`: what a line from before v2 looks like.
+    l.applyLine(&tasks,
+        \\{"seq":1,"at_ms":1700000000000,"op":"created","task":7,"group":"build","title":"from before","owner":"0x0","state":"open","progress":"queued"}
+    );
+    l.applyLine(&tasks,
+        \\{"seq":2,"at_ms":1700000000001,"op":"closed","task":7,"group":"build","title":"from before","owner":"0x0","state":"closed","progress":"done"}
+    );
+    const t = tasks.get(7).?;
+    try testing.expectEqual(Tasks.State.closed, t.state);
+    try testing.expectEqualStrings("", t.body);
+    try testing.expectEqual(@as(Tasks.Id, Tasks.nobody), t.creator);
+}
+
 test "TaskLog: 任务的 worktree 状态重启后还在；没写过的旧记录读出来是 unset" {
     const alloc = testing.allocator;
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
@@ -1541,14 +2049,14 @@ test "TaskLog: 任务的 worktree 状态重启后还在；没写过的旧记录�
         defer tasks.deinit();
         var l = try TaskLog.open(alloc, io, dir);
         defer l.deinit();
-        const one = try tasks.create("build", "planned", .bug);
+        const one = try mk(&tasks, "build", "planned", .bug);
         l.append(at, .created, tasks.get(one).?);
         try tasks.setWorktree(one, .planned);
         l.append(at + 1, .edited, tasks.get(one).?);
         try tasks.setWorktree(one, .made);
         l.append(at + 2, .edited, tasks.get(one).?);
         // One that was never asked: its lines say nothing of a tree.
-        const two = try tasks.create("build", "old", .other);
+        const two = try mk(&tasks, "build", "old", .other);
         l.append(at, .created, tasks.get(two).?);
     }
 

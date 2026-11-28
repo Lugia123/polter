@@ -100,6 +100,59 @@ call (SMB authentication included) before anything here gets to answer. The
 refusals still hold — a link out is `outside` — but the call that answers has
 already made the trip. What to do about that is not decided.
 
+## The ticket's own file, and what an editor needs (task 3493)
+
+`Tickets.resolve` now carries `editable`, `not_editable` and `version` **for the
+ticket's own file only** (an empty `rel`, or a resolved path equal to the
+anchor). They are written by the same `writeEditInfo` that `open` uses, so the
+two answers cannot drift. A sibling read through `readRel` has no proposal to
+be made against, and answering a version for it would invite one.
+
+Why it matters: a preview page's `info()` is `resolve("")`. Before these fields
+it could show a file but could not name the version to save against, so every
+`propose` came back `stale_base` and the editor had no way to save. The entry
+keeps `not_editable` rather than recomputing it at resolve time: the two
+moments can disagree (a file unreadable at open and readable now), and a
+resolve that invented a second reason would be a second answer about the same
+file.
+
+**`version` is the ticket's base, not the disk's current version.** That is
+what `propose` takes, and a file that changed since the ticket was made comes
+back as `disk_changed` against it -- which is the conflict the editor shows,
+not a version it silently adopts.
+
+**`resolve` also carries the editing capability: `can_edit` and `edit_plugin`**
+(task 3493). `open` alone does not grant it: `openPreview` binds it after the
+ticket is made, and only from a matched plugin whose manifest says
+`preview.edits`. `propose` and `commit` refuse with `read_only` when it is
+absent, so **holding a ticket is not holding an editor**; the host's native
+confirmation is the second layer, not the first. `edit_plugin` is the key the
+host compares with the page it actually loaded.
+
+**A read-only file is refused explicitly** (task 3493). `Write.fileReadOnly`
+is the platform's own answer: POSIX has no write bit for any class (`0444`),
+and **Windows asks Win32 for the real `FILE_ATTRIBUTE_READONLY`**
+(`WindowsAttributes.zig`, `GetFileAttributesW` on the same real path), because
+a real machine showed `Stat.permissions` not carrying it. **A failed Windows
+query is `Failure.permissions_unknown`, never "writable".** Not
+`Io.File.Permissions.readOnly()`/`setReadOnly()`: Zig 0.16's two Windows
+implementations name `std.os.windows.FILE_ATTRIBUTE_READONLY`, a constant the
+standard library does not define, so calling either is a compile error on a
+Windows target (`File.zig:351` and `:357`). The attribute is stable in
+`winnt.h`; `withReadOnly` builds the platform value for tests from the same
+bit. `load` -- the one door
+`begin`, `propose` and `commit` all use -- returns `Failure.read_only` when it
+is true, so a `0444` file in a writable directory is refused even though the
+directory would let `rename` replace it. The `unchanged` check just before the
+rename tests the same real attribute, so a file that **becomes** read-only
+after the version check comes back as a new proposal instead of being
+replaced; a query that cannot answer blocks the write as
+`permissions_unknown`. Reads
+for preview are a separate path and are not affected: the file is still shown;
+only editing and saving are refused. The reason is the page's (`not_editable`
+on open, `failure: "read_only"` on propose/commit), not a conflict and not a
+success.
+
 ## Merging and writing (task 2562, C4 and C3)
 
 **Not wired to anything yet.** No MCP tool, no host and no `App` code calls
@@ -118,10 +171,12 @@ lines) makes the whole file one conflict, `Merged.whole_file`.
 **What is not closed.**
 
 1. The version check and the rename are two moments. They are closer than
-   they were (size and mtime are looked at once more just before the rename,
-   and a change there comes back as a new `Proposal`), but no lock is taken
-   here (that is C-locks): an agent that writes inside what is left loses its
-   write.
+   they were (size, mtime and the read-only bit are looked at once more just
+   before the rename, and a change there comes back as a new `Proposal`), but
+   no lock is taken here (that is C-locks): an agent that writes inside what
+   is left loses its write. The permission check narrows the window; it does
+   not close it, and a read-only bit set after the last check can still be
+   raced by a rename.
 2. A file with mixed LF/CRLF line ends is not editable (`Failure.mixed_eol`);
    a file that *becomes* mixed while it is open cannot be saved either, and
    the answer is the same failure.

@@ -1,0 +1,14 @@
+{
+  "key": "view-sheet",
+  "name": "Spreadsheet",
+  "version": "1.0.0",
+  "description": "Shows an Excel or OpenDocument spreadsheet as a grid: sheets, row and column headers, merged cells, number formats and dates, read through the preview bridge and drawn one table cell at a time. Formulas show the value the file saved -- they are not recalculated -- and cell colours, fills and borders are not drawn, because those belong to SheetJS Pro and not to the Community Edition this plugin ships. Read-only: there is nothing here that writes.",
+
+  "preview": {
+    "extensions": [".xlsx", ".xlsm", ".xlsb", ".xls", ".ods", ".fods"],
+    "render": "page",
+    "page": "page/index.html",
+    "reads": "file",
+    "priority": 60
+  }
+}

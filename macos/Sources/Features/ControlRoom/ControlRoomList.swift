@@ -91,6 +91,10 @@ struct ControlRoomList: Equatable {
         var mutedUntilMs: UInt64?
         /// The supervisor's terminal; nil with none.
         var steward: String?
+        /// The terminals that close with it (task 3491), as the core says:
+        /// the panes it opened and still answers for. Empty from a core
+        /// before it said, and then only the supervisor closes.
+        var alsoCloses: [String] = []
         var recordDir: String?
         var brief: String
         /// The project's name when the group is bound to one.
@@ -798,6 +802,10 @@ struct ControlRoomSnapshot: Decodable, Equatable {
             /// The supervisor this one was opened for as a worker, in this
             /// run.
             var worker_of: String?
+            /// The terminal whose agent opened it, worker or plain terminal
+            /// alike (task 3491); nil for the person's own pane and in a
+            /// snapshot from before the core said. Not a worker mark.
+            var opened_by: String?
         }
 
         /// Absent in a snapshot from before the core said it.
@@ -811,6 +819,10 @@ struct ControlRoomSnapshot: Decodable, Equatable {
         var failed: ControlRoomList.SupervisorStart.Failure
         /// The terminal one is being started in (`"0x…"`).
         var terminal: String?
+        /// The terminals that close with the supervisor (task 3491): the
+        /// panes it opened and still answers for, as the core worked them
+        /// out. Nil from a core before it said; then only it closes.
+        var also_closes: [String]?
         /// Nil from a core before it said (task 1746).
         var asking: Bool?
         /// Nil from a core before it said (task 1741).
@@ -1257,6 +1269,7 @@ extension ControlRoomList {
                     muted: group.muted != nil,
                     mutedUntilMs: group.muted?.until_ms,
                     steward: group.steward,
+                    alsoCloses: group.supervisor?.also_closes ?? [],
                     recordDir: group.record_dir,
                     brief: group.brief ?? "",
                     project: group.project?.tie == "bound" ? group.project?.name : nil,

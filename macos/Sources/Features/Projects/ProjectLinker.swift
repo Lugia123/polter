@@ -111,7 +111,8 @@ final class ProjectLinker {
                 pages: entry.pageCount,
                 open: open?.open,
                 supervisor: open?.supervisor,
-                workers: open?.workers ?? [])
+                workers: open?.workers ?? [],
+                opened: open?.opened ?? [])
         }
     }
 

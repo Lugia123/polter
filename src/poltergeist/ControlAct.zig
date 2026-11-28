@@ -153,7 +153,11 @@
 //! has the whole of it): each project, the group its file names, how many
 //! pages it has, and for one that is open the terminals on each page, the
 //! one in the supervisor's pane, and the ones in the panes its file marks
-//! as opened by its supervisor (`workers`; empty when none). Every key is said in every entry.
+//! as opened by its supervisor (`workers`; empty when none). `opened` is
+//! every pane the file says the supervisor opened -- workers and plain
+//! terminals alike (task 3491) -- and, unlike the rest, **may be left out**:
+//! a host from before it said is not known, and the core then adopts
+//! nothing. Every other key is said in every entry.
 //! `unreadable` names the project files the host found and could not read
 //! (task 1807): a group whose project is not listed keeps it while any is
 //! there, since that file may be its project's. Only `.json` names count;

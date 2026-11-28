@@ -108,9 +108,11 @@ enum ControlRoomGroupAlerts {
     }
 
     /// "Close Supervisor…" (task 2889): one question, Cancel where Return
-    /// and Escape land, the button that closes it marked destructive.
-    static func closeSupervisor(name: String) -> Question {
-        let q = ControlRoomGroupWords.closeSupervisorQuestion(name: name)
+    /// and Escape land, the button that closes it marked destructive. The
+    /// question says how many panes it opened go with it (task 3491); they
+    /// are not asked about one by one, which the person already answered.
+    static func closeSupervisor(name: String, alsoCloses: Int) -> Question {
+        let q = ControlRoomGroupWords.closeSupervisorQuestion(name: name, alsoCloses: alsoCloses)
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.icon = cautionIcon()
