@@ -22785,8 +22785,17 @@ const ChatDoorWorld2976 = struct {
         self.app.poltergeist_worktrees = null;
         self.app.control_home = "";
         self.app.poltergeist_strays_said = false;
+        // `scanPlugins` reaches both of these: it reads `strays_said` and it
+        // calls `first`/`forget` on `unrunnable_said`. The field's default
+        // (`.{}`) is applied by `App.init`'s `self.* = .{ ... }`, which this
+        // fixture bypasses with `self.app = undefined;` -- so leaving it out
+        // here hands `scanPlugins` a `StringHashMap` whose `metadata` is
+        // garbage, and the first `forget` panics with `incorrect alignment`
+        // instead of the test saying what it expected (task 3507).
+        self.app.poltergeist_unrunnable_said = .{};
     }
     fn deinit(self: *ChatDoorWorld2976) void {
+        self.app.poltergeist_unrunnable_said.deinit(std.testing.allocator);
         self.app.history_jobs.deinit();
         self.app.chat_log.?.deinit();
         self.app.chat.deinit();
