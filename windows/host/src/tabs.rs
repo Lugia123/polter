@@ -327,6 +327,17 @@ impl Tab {
         }
     }
 
+    /// Whether this tab is the control room's. **Matched in full**: a third
+    /// kind of tab has to answer here rather than falling quietly into "not
+    /// the control room" at each caller, which is the shape `Body`'s own
+    /// comment forbids and `a-tab-body-is-matched-in-full.py` reads for.
+    pub fn is_control_room(&self) -> bool {
+        match &self.body {
+            Body::ControlRoom(_) => true,
+            Body::Terminal(_) => false,
+        }
+    }
+
     /// **The terminals in this tab.** A control room has none, and that is
     /// the true answer for everything that looks a terminal up by its
     /// surface, its window or its id: it is not in there.
@@ -4517,7 +4528,7 @@ pub fn tool_close_refused(frame: HWND, tab: TabId, scope: i32, confirm: bool) ->
 pub fn close_tab_asking(frame: HWND, id: TabId) -> bool {
     // **The one pre-check** (task 3492): a control room tab's unsaved work
     // is asked about before any other question, so Cancel changes nothing.
-    if is_control_room_tab(frame, id) && !crate::control_room::may_close_control_room() {
+    if is_control_room_tab(frame, id) && !crate::control_room::may_close_control_room(frame) {
         wlogf!(frame, "[close] control room tab {:?} kept: unsaved work", id);
         return false;
     }
@@ -4602,27 +4613,31 @@ pub fn quit_asking(frame: HWND) -> bool {
 /// Whether this tab is the control room's (task 3492).
 fn is_control_room_tab(frame: HWND, id: TabId) -> bool {
     window(frame)
-        .and_then(|w| w.tabs.iter().find(|t| t.id == id).map(|t| matches!(t.body, Body::ControlRoom(_))))
+        .and_then(|w| w.tabs.iter().find(|t| t.id == id).map(|t| t.is_control_room()))
         .unwrap_or(false)
 }
 
 /// Whether this window holds the control room as one of its tabs.
 pub fn has_control_room_tab(frame: HWND) -> bool {
-    window(frame).is_some_and(|w| w.tabs.iter().any(|t| matches!(t.body, Body::ControlRoom(_))))
+    window(frame).is_some_and(|w| w.tabs.iter().any(|t| t.is_control_room()))
 }
 
 /// The one pre-check for a whole-window close (task 3492): the control
 /// room's draft is asked about **before** any project save or terminal
 /// question, so a Cancel changes nothing at all.
 fn may_close_window_of(frame: HWND) -> bool {
-    !has_control_room_tab(frame) || crate::control_room::may_close_control_room()
+    !has_control_room_tab(frame) || crate::control_room::may_close_control_room(frame)
 }
 
 /// The same pre-check for a quit or a "Close All Windows" (task 3492):
 /// asked once, before any window goes, so Cancel leaves every window.
 pub fn may_close_all_windows() -> bool {
-    let has = crate::winid::all().into_iter().any(has_control_room_tab);
-    !has || crate::control_room::may_close_control_room()
+    // The control room is one panel for the process, in one window: ask that
+    // window's guard, never a frame this caller does not have.
+    match crate::winid::all().into_iter().find(|f| has_control_room_tab(*f)) {
+        Some(frame) => crate::control_room::may_close_control_room(frame),
+        None => true,
+    }
 }
 
 /// Close every tab in a window **after asking once**, however many panes it
@@ -4691,13 +4706,13 @@ pub fn close_tabs_asking(frame: HWND, anchor: TabId, scope: crate::close_scope::
     // **Does this scope take the control room?** (task 3492) If it does, the
     // draft is asked about once, before any tab goes or any other question
     // is put; Cancel leaves every tab as it was.
-    let control = window(frame).and_then(|w| w.tabs.iter().position(|t| matches!(t.body, Body::ControlRoom(_))));
+    let control = window(frame).and_then(|w| w.tabs.iter().position(|t| t.is_control_room()));
     let takes_control = match scope {
         Scope::Others => control.is_some_and(|i| ids[i] != anchor),
         Scope::Right => control.is_some_and(|i| i > at),
         Scope::This => false,
     };
-    if takes_control && !crate::control_room::may_close_control_room() {
+    if takes_control && !crate::control_room::may_close_control_room(frame) {
         wlogf!(frame, "[close] around tab {:?}: the control room is kept for its unsaved work", anchor);
         return false;
     }
@@ -4797,7 +4812,7 @@ pub fn close_tab(frame: HWND, id: TabId) {
     // **The safety net for a direct caller** (task 3492): the asking
     // entries above have already put the question; this one catches a route
     // that reaches the removal without them. Cancel leaves the tab.
-    if is_control_room_tab(frame, id) && !crate::control_room::may_close_control_room() {
+    if is_control_room_tab(frame, id) && !crate::control_room::may_close_control_room(frame) {
         wlogf!(frame, "[close] control room tab {:?} kept: unsaved work", id);
         return;
     }
@@ -5115,11 +5130,11 @@ pub fn close_tabs_right_of(frame: HWND, id: TabId) {
     let takes_control = window(frame)
         .and_then(|w| {
             w.tabs.iter().position(|t| t.id == id).map(|at| {
-                w.tabs.iter().skip(at + 1).any(|t| matches!(t.body, Body::ControlRoom(_)))
+                w.tabs.iter().skip(at + 1).any(|t| t.is_control_room())
             })
         })
         .unwrap_or(false);
-    if takes_control && !crate::control_room::may_close_control_room() {
+    if takes_control && !crate::control_room::may_close_control_room(frame) {
         wlogf!(frame, "[close] tabs to the right of {:?}: the control room is kept for its unsaved work", id);
         return;
     }

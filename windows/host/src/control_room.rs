@@ -1778,11 +1778,16 @@ fn workdirs_read_open() {
                         // invisible (a root's failure has no row), and the
                         // log is where the test seat can see which door
                         // refused it (task 3492 diagnosis).
+                        // process-wide: the workdirs page is the single
+                        // WORKDIRS state for the process and this read loop
+                        // has no window; the path is in the line.
                         plogf!("[workdirs] listing {:?}: {}", path, f.why().unwrap_or("no sentence from the core"));
                         x.page.levels.keep_failure(&path, f);
                     }
                 },
                 Err(why) => {
+                    // process-wide: one WORKDIRS state for the process; this
+                    // read loop has no window, and the path is in the line.
                     plogf!("[workdirs] ticket/read for {:?}: {}", path, why);
                     x.page.levels.keep_failure(&path, workdirs::Failure::Unavailable(why));
                 }
@@ -2023,12 +2028,28 @@ fn workdirs_leave_current(hwnd: HWND, leave: impl FnOnce() + 'static) -> bool {
 /// stays for this attempt -- once it succeeds the tab is clean and the
 /// person's retry goes through. **Nothing changes on false** -- no tab, no
 /// ticket, no dirty flag, no undo entry.
-pub fn may_close_control_room() -> bool {
+///
+/// **`frame` is the window whose close is being decided.** The panel is one
+/// for the process, but the close is of one window: asked about a window that
+/// does not hold the control room, there is nothing of the page's to lose,
+/// and it must not be held up by another window's draft (task 3508 -- every
+/// caller used to pass no frame at all, so the guard and the thing it was
+/// guarding were only related by the caller's own pre-check).
+pub fn may_close_control_room(frame: HWND) -> bool {
     let Some(hwnd) = panel() else {
         // No panel is "no control room" unless a state outlived it; a state
         // we cannot ask about is a close we hold, not wave through.
         return WORKDIRS.with(|w| w.borrow().is_none());
     };
+    // The panel's root is the window that holds it. A close of any *other*
+    // window has no control room in it, whatever this state says. A root we
+    // cannot read falls through to the guard: a state we cannot place is a
+    // close we hold, not wave through.
+    if let Some(root) = frame_of_panel() {
+        if root != frame {
+            return true;
+        }
+    }
     workdirs_leave_current(hwnd, || {})
 }
 
@@ -5560,6 +5581,12 @@ pub(crate) unsafe fn fill_rgba(dc: HDC, rect: &RECT, colour: Rgba) {
             use std::sync::atomic::{AtomicBool, Ordering};
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
+                // absence: depends -- said once per process: after the first
+                // refusal its silence means the person was already told, not
+                // that the highlight was drawn again.
+                // process-wide: fill_rgba is handed a device context and one
+                // rectangle, not a window; the rectangle is in the line, and
+                // the caller's frame never reaches this helper.
                 plogf!(
                     "[paint] fill_rgba: AlphaBlend refused rgba({},{},{},{}) at ({},{}-{},{}) -- the highlight is not drawn (said once)",
                     colour.r,

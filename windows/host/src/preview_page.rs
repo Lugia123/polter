@@ -269,6 +269,8 @@ pub fn flush_deferred() {
         match token_owner(&token) {
             Owner::Unowned => close_token(&token),
             Owner::Held(_) => {
+                // process-wide: the ticket ledger is one for the process, and
+                // this retry loop has no window; the token is in the line.
                 crate::plogf!("[preview] {}: not closing a ticket another slot owns", token);
             }
             Owner::Unknown => again.push(token),
@@ -641,6 +643,8 @@ pub fn close_unowned(token: &str) {
         // **Never close another slot's ticket**: a refused adopt is only
         // ours when nobody owns it.
         Owner::Held(_) => {
+            // process-wide: the ticket ledger is one for the process, and the
+            // token in the line names the ticket -- no window owns it.
             crate::plogf!(
                 "[preview] {}: not closing a ticket another slot owns",
                 token
@@ -649,6 +653,8 @@ pub fn close_unowned(token: &str) {
         // **Busy is not "nobody owns it".** The effect waits for a ledger
         // that can answer instead of leaking or closing the wrong ticket.
         Owner::Unknown => {
+            // process-wide: the ticket ledger is one for the process, and the
+            // token in the line names the ticket -- no window owns it.
             crate::plogf!(
                 "[preview] {}: the ticket ledger is busy; close deferred",
                 token

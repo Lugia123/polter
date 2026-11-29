@@ -98,6 +98,48 @@ KNOWN = {
                   "re-entrant case is handled differently: a reload asked for from a "
                   "control's own notification (EN_KILLFOCUS, Return, BN_CLICKED) is "
                   "posted (`reload_later`), because it destroys that control.",
+    # Task 3508. `close_search` holds `CHATS`'s `try_borrow_mut` across
+    # `destroy_search_edit` (`DestroyWindow` on the search EDIT) and
+    # `SetFocus(hwnd)` (the page). Checked 2026-11-29 against
+    # `search_edit_proc`, `wndproc` and every arm reachable from those two
+    # dispatches:
+    #
+    #  - the EDIT is a stock `EDIT` with one subclass, `search_edit_proc`,
+    #    which acts only on WM_KEYDOWN and hands everything else to
+    #    `DefSubclassProc`; it never touches `CHATS`.
+    #  - the parent path is `wndproc`. It has no WM_PARENTNOTIFY / WM_NOTIFY /
+    #    WM_DRAWITEM arm, so anything a destroy or a focus change raises that
+    #    it does not handle falls to `DefWindowProcW`.
+    #  - `SetFocus` sends WM_KILLFOCUS then WM_SETFOCUS; `wndproc`'s two arms
+    #    for those set `KEYBOARD` (and read `HIDING`), not `CHATS`.
+    #  - `WM_COMMAND` acts only on EN_CHANGE (id `SEARCH_EDIT_ID`, note 0x0300)
+    #    and goes through `on_search_edit_changed`'s own `try_borrow_mut`;
+    #    every other note is `DefWindowProcW`.
+    #  - `WM_CTLCOLOREDIT` is the one arm that does read `CHATS`, through
+    #    `search_edit_hwnd`'s `try_borrow`, and a destroy paints nothing.
+    #
+    # **The safety is two facts**: the box stays a plain subclassed EDIT, and
+    # `wndproc` grows no WM_SETFOCUS / WM_KILLFOCUS / WM_PARENTNOTIFY /
+    # WM_COMMAND arm that borrows `CHATS`. Either change makes this a double
+    # borrow. A re-entrant `try_borrow_mut` here returns `Err` and the nested
+    # handler returns early, so today's worst case is a lost notification
+    # rather than the abort a plain `borrow_mut` gives -- which is why no
+    # product change was made, and why the gate still needs the entry.
+    "chat_native.rs": "close_search (task 3508). The `CHATS` guard is a "
+                      "`try_borrow_mut`, and neither dispatch under it reaches "
+                      "a procedure that borrows `CHATS`: the search box is a "
+                      "stock `EDIT` whose only subclass (`search_edit_proc`) "
+                      "acts on WM_KEYDOWN and passes everything else to "
+                      "`DefSubclassProc`; the page's `wndproc` has no "
+                      "WM_PARENTNOTIFY/WM_NOTIFY/WM_DRAWITEM arm, its "
+                      "WM_SETFOCUS/WM_KILLFOCUS arms touch `KEYBOARD` and "
+                      "`HIDING` (not `CHATS`), `WM_COMMAND` acts only on "
+                      "EN_CHANGE through another `try_borrow_mut`, and "
+                      "`WM_CTLCOLOREDIT` is the one `CHATS` reader -- reached "
+                      "through `search_edit_hwnd`'s `try_borrow` -- and a "
+                      "destroy paints nothing. **The safety is two facts**: "
+                      "the box stays a plain subclassed EDIT, and `wndproc` "
+                      "grows no focus/parent arm that borrows `CHATS`.",
 }
 
 # `settings_ui.rs` used to be in KNOWN. **Its reason was wrong, and the page

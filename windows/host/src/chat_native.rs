@@ -6266,6 +6266,12 @@ fn scroll_by(hwnd: HWND, by: i32) {
         // reset on entry, so a run's reading is the last `count=`. A view
         // at the true beginning (the older chain has said `End`) is not a
         // hit -- there is nothing to be waiting for.
+        //
+        // absence: depends -- this line is one top-hit, not a heartbeat: it is
+        // silent when no wheel arrived, when the wheel was not an up-scroll,
+        // when the view was not at the loaded top, or when no history was
+        // outstanding. Only the last two are about the page's state; none of
+        // them says the wheel handler did not run.
         if by > 0 && chat.scroll == 0 {
             let more = chat.feed.as_ref().is_some_and(|feed| {
                 if feed.context_window() {
@@ -7427,6 +7433,10 @@ fn publish_heights(hwnd: HWND) {
         // **A block that arrived is one reading** (criterion 2): from the
         // request the person's scroll caused to the publish that merged it.
         if merging && !identities.is_empty() {
+            // absence: depends -- `.take()` is one reading per asked block:
+            // silence is either no block being asked, or a block that ended
+            // without adding rows (the else arm below is where the clock is
+            // dropped), never a merge that was not reported.
             if let Some((asked, rows)) = chat.block_asked.take() {
                 let merged = now_ms();
                 wlogf!(

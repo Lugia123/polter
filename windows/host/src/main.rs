@@ -3989,7 +3989,7 @@ extern "C" fn cb_action(_app: App, target: Target, action: Action) -> bool {
                     // path, so the one pre-check every close entry uses is
                     // called here too. Cancel declines the action and leaves
                     // the window, its tabs and the draft untouched.
-                    if tabs::has_control_room_tab(frame) && !crate::control_room::may_close_control_room() {
+                    if tabs::has_control_room_tab(frame) && !crate::control_room::may_close_control_room(frame) {
                         alogf!(origin, "[action] close_window declined: the control room has unsaved work");
                         false
                     } else {
@@ -4177,7 +4177,11 @@ extern "C" fn cb_action(_app: App, target: Target, action: Action) -> bool {
             // **One question before any window goes** (task 3492): the
             // control room's unsaved work, asked through the same guard
             // every other close entry uses. Cancel leaves every window.
+            // carries no terminal: its subject is every window there is, and
+            // it finds the one holding the control room itself
             if !tabs::may_close_all_windows() {
+                // process-wide: the action is about every window, and this
+                // line says the close of all of them was declined
                 plogf!("[action] close_all_windows declined: the control room has unsaved work");
                 false
             } else {
