@@ -117,12 +117,42 @@ mod tests {
         table.lines().find_map(|l| l.strip_prefix(head.as_str())).and_then(|rest| rest.strip_suffix("\";"))
     }
 
-    /// The msgstr of a one-line `msgid` in a catalogue.
+    /// The msgstr of a `msgid` in a catalogue, however the entry is wrapped.
+    ///
+    /// **`msgmerge` wraps a long `msgid` over several lines** -- an empty
+    /// piece after `msgid` and the words on the lines after it -- and this
+    /// reader used to look at the first line alone. A sentence that was in
+    /// the catalogue then read as missing, which is how four of task 1757's
+    /// longer sentences were reported as "not in po/zh_CN.po" after
+    /// 2298ffbe9 merged the catalogues and rewrapped them. The check itself
+    /// is not loosened: the entry must be there, and its `msgstr` is what
+    /// comes back.
     fn po_value<'a>(po: &'a str, msgid: &str) -> Option<&'a str> {
-        let head = format!("msgid \"{}\"", msgid);
         let mut lines = po.lines();
-        lines.find(|l| *l == head)?;
-        lines.next()?.strip_prefix("msgstr \"")?.strip_suffix('"')
+        while let Some(line) = lines.next() {
+            let Some(first) = line
+                .strip_prefix("msgid \"")
+                .and_then(|s| s.strip_suffix('"'))
+            else {
+                continue;
+            };
+            let mut id = first.to_owned();
+            let mut rest = lines.clone();
+            while let Some(next) = rest.next() {
+                match next.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    Some(piece) => {
+                        id.push_str(piece);
+                        lines = rest.clone();
+                    }
+                    None => break,
+                }
+            }
+            if id != msgid {
+                continue;
+            }
+            return lines.next()?.strip_prefix("msgstr \"")?.strip_suffix('"');
+        }
+        None
     }
 
     fn every_msgid() -> Vec<&'static str> {

@@ -7292,3 +7292,51 @@ msgstr ""
 #: windows/host/src/control_room.rs:2027
 msgid "If you close it or switch away, the changes will be lost."
 msgstr ""
+
+#: windows/control-room/src/overall.rs:293
+msgid "This group's cost"
+msgstr ""
+
+#: windows/control-room/src/overall.rs:294
+msgid "GB, one segment each, width by memory"
+msgstr ""
+
+#: windows/control-room/src/overall.rs:296
+msgid "Workers"
+msgstr ""
+
+#: windows/control-room/src/overall.rs:297
+msgid "Your terminals"
+msgstr ""
+
+#: windows/control-room/src/overall.rs:298
+msgid "The group itself"
+msgstr ""
+
+#: windows/control-room/src/overall.rs:299
+msgid "Rising"
+msgstr ""
+
+#: windows/control-room/src/overall.rs:301
+msgid "%@ an hour"
+msgstr ""
+
+#: windows/control-room/src/overall.rs:302
+msgid "Embedded chat %@ · rising since %@"
+msgstr ""
+
+#: windows/control-room/src/overall.rs:303
+msgid "Embedded chat %@ · process %d"
+msgstr ""
+
+#: windows/control-room/src/overall.rs:304
+msgid "No embedded chat is running"
+msgstr ""
+
+#: windows/control-room/src/overall.rs:305
+msgid "Tasks %d (%d open) · Group record %@"
+msgstr ""
+
+#: windows/host/src/control_room.rs:1822
+msgid "The core is not answering"
+msgstr ""

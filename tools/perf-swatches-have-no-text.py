@@ -23,7 +23,14 @@ def valid(source):
     swatch = body(source, 'private func loadSwatch()')
     return 'LinearGradient(' in swatch and not re.search(r'\b(?:Text|overlay)\s*\(', swatch)
 
-source = (ROOT/'macos/Sources/Features/ControlRoom/ControlRoomPerfPage.swift').read_text()
+SUBJECT = ROOT/'macos/Sources/Features/ControlRoom/ControlRoomPerfPage.swift'
+# **An empty tree is "nothing was checked", not a crash.** `git archive`d or
+# fresh-cloned trees are what the empty-tree probe runs on, and there the
+# subject is simply not there; letting `read_text` raise FileNotFoundError
+# makes a reader ask what broke instead of what was not scanned.
+if not SUBJECT.is_file():
+    raise SystemExit(f'FAIL: 3178 subject {SUBJECT.relative_to(ROOT)} is missing -- nothing was checked')
+source = SUBJECT.read_text()
 if not valid(source):
     raise SystemExit('FAIL: 3178 load swatch must contain colour geometry only, no text or overlay')
 planted = source.replace('private func loadSwatch() -> some View {', 'private func loadSwatch() -> some View { Text("!")', 1)

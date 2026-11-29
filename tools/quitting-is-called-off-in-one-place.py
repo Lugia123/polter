@@ -33,6 +33,12 @@ lies inside the body of `cancelTermination` or `cancelTerminationLater` in
 line. Both functions must exist, and each must hold its refusal, or the
 gate fails rather than finding nothing to object to.
 
+A `case .terminateCancel:` label is a pattern the switch is matching, not
+a refusal: it answers nothing, and whatever the branch below does is still
+read as its own refusal (or as a call to one of the two functions). It is
+exempt by that shape alone -- a `return .terminateCancel` or an assignment
+anywhere else is not.
+
 # NOT CHECKED
 
 - That the two functions call off the relaunch: their own code and tests.
@@ -81,6 +87,28 @@ def line_of(text, offset):
     return text.count("\n", 0, offset) + 1
 
 
+def is_case_pattern(text, start, end):
+    """True when this match is a `case` label, not a refusal.
+
+    `case .terminateCancel:` names a reply to match on; it refuses nothing
+    itself. The branch under it still has to answer the quit the one way
+    (a `reply(toApplicationShouldTerminate: false)` inline there is a
+    match this function does not touch). Read only the shape -- `case`
+    before it on the line, a colon after -- so a `return .terminateCancel`
+    or a comment that quotes the word cannot slip through as one.
+    """
+    line_start = text.rfind("\n", 0, start) + 1
+    line_end = text.find("\n", end)
+    if line_end < 0:
+        line_end = len(text)
+    before = text[line_start:start]
+    after = text[end:line_end]
+    return (
+        re.match(r"\s*case\b[^:]*$", before) is not None
+        and re.match(r"[^:]*:", after) is not None
+    )
+
+
 def main():
     problems = []
     files = sorted(SOURCES.rglob("*.swift"))
@@ -108,6 +136,8 @@ def main():
         rel = path.relative_to(ROOT)
         for pattern in REFUSALS:
             for m in pattern.finditer(text):
+                if is_case_pattern(text, m.start(), m.end()):
+                    continue
                 found += 1
                 owner = next((n for n, (a, b) in spans.items() if path == HOME and a < m.start() < b), None)
                 if owner:
