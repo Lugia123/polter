@@ -3,7 +3,7 @@
   <br>Polter
 </h1>
 
-<p align="center"><b>A local multi-agent workspace.</b><br>Let a supervisor coordinate independent terminal agents, with tasks, chat, files and worktrees in one workspace.</p>
+<p align="center"><b>The Next-Gen Vibe Studio for Multi-Agent Orchestration</b><br>A local multi-agent workspace where a supervisor coordinates independent terminal agents, with tasks, group chat, files and worktrees in one workspace.</p>
 
 [中文版](README_CN.md) · [Website and historical demo](https://lugia123.github.io/polter/?lang=en) · [Download](#download--installation) · [Quick start](#quick-start) · [User guide](#user-guide) · [Guided tour](#a-guided-tour) · [Screenshots](#screenshot-and-demo-gallery) · [FAQ](#frequently-asked-questions)
 

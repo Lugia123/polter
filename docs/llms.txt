@@ -1,6 +1,6 @@
 # Polter
 
-> A local multi-agent terminal workspace. Independent terminal agents coordinate through a supervisor, persistent task records and group chat.
+> The Next-Gen Vibe Studio for Multi-Agent Orchestration. A local multi-agent terminal workspace. Independent terminal agents coordinate through a supervisor, persistent task records and group chat.
 
 Documentation baseline: v0.11.2492 (76f9170f0). macOS and Windows are the packaged desktop platforms; Linux GTK is source-only and not feature-equivalent. Polter's state is local, but external AI CLIs and plugins may use their own network services.
 
