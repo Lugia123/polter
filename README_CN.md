@@ -3,7 +3,7 @@
   <br>Polter
 </h1>
 
-<p align="center"><b>本地多智能体工作台，基于 Ghostty。</b><br>让一个总管协调独立的终端智能体，任务、群聊、文件和工作树都在同一个工作区。</p>
+<p align="center"><b>本地多智能体工作台。</b><br>让一个总管协调独立的终端智能体，任务、群聊、文件和工作树都在同一个工作区。</p>
 
 [English](README.md) · [官网及历史演示](https://lugia123.github.io/polter/?lang=zh) · [下载](#下载安装) · [快速上手](#快速上手) · [用户指南](#用户指南) · [详细导览](#详细功能导览) · [截图](#截图与演示) · [常见问题](#常见问题)
 
@@ -200,4 +200,4 @@ Polter 不是模型网关，也不是单进程内的子智能体框架。总管�
 - [旧版 README（2492 源码时的历史文案）](https://github.com/Lugia123/polter/blob/v0.11.2492/README_CN.md)：原有竞品表、功能宣传和截图保留在版本历史，不作为当前功能或性能证据。
 - [问题反馈](https://github.com/Lugia123/polter/issues) · [联系](mailto:xugf@bestfunc.com)
 
-基于 [Ghostty](https://github.com/ghostty-org/ghostty)，[MIT 许可证](LICENSE)。感谢 [LINUX DO](https://linux.do) 社区的反馈。
+Polter 采用 [MIT 许可证](LICENSE)。感谢 [LINUX DO](https://linux.do) 社区的反馈。

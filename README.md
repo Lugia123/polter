@@ -3,7 +3,7 @@
   <br>Polter
 </h1>
 
-<p align="center"><b>A local multi-agent workspace built on Ghostty.</b><br>Let a supervisor coordinate independent terminal agents, with tasks, chat, files and worktrees in one workspace.</p>
+<p align="center"><b>A local multi-agent workspace.</b><br>Let a supervisor coordinate independent terminal agents, with tasks, chat, files and worktrees in one workspace.</p>
 
 [中文版](README_CN.md) · [Website and historical demo](https://lugia123.github.io/polter/?lang=en) · [Download](#download--installation) · [Quick start](#quick-start) · [User guide](#user-guide) · [Guided tour](#a-guided-tour) · [Screenshots](#screenshot-and-demo-gallery) · [FAQ](#frequently-asked-questions)
 
@@ -200,4 +200,4 @@ The archived release record identifies the source tag and records 6,827 passing 
 - [Historical README at the 2492 source snapshot](https://github.com/Lugia123/polter/blob/v0.11.2492/README.md): earlier comparison tables, marketing claims and screenshots remain in version history and are not evidence of current features or performance.
 - [Issues](https://github.com/Lugia123/polter/issues) · [Contact](mailto:xugf@bestfunc.com)
 
-Built on [Ghostty](https://github.com/ghostty-org/ghostty), [MIT license](LICENSE). Thanks to the [LINUX DO](https://linux.do) community for feedback.
+Polter is distributed under the [MIT license](LICENSE). Thanks to the [LINUX DO](https://linux.do) community for feedback.
