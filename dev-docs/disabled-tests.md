@@ -1,5 +1,7 @@
 # 被禁用的测试：它们为什么停着，以及怎么知道该重新打开
 
+> **v0.11.2492 复核（静态）**：原表 6 条里已有两条不再无条件禁用：`src/font/discovery.zig:coretext sorting` 用随包 JetBrains Mono 验四种样式，仅非 CoreText 后端跳过；`src/terminal/osc/parsers/iterm2.zig` 已用 “Copy passes invalid base64 through unchecked” 钉住解析器现行为（写剪贴板侧再验证）。其余 ConPTY B 和三个 harfbuzz 测试仍有原无条件 skip。另有 `src/apprt/surface.zig` 的两条待修判据仍禁用，分别等待满 mailbox 有界返回及阻塞前唤醒消费者（注释明确重开条件）。下方 219 处、23 skipped、原 6 条表是旧版本盘点，不是此次运行结果。此次只读源码和直接无条件 skip 形式，未运行测试，也不声称穷尽所有等价写法。
+
 > 最后更新对应的 git commit：`515276fa1`（`515276fa13bf1ef86ea5aa9e3848426238485d61`，2026-09-10）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 

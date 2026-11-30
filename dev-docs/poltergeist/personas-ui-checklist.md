@@ -1,5 +1,7 @@
 # 角色界面：给人看的核对清单（macOS）
 
+> **v0.11.2492 版本注：** 原编辑器快照测试 `PersonaEditorSnapshotTests.swift` 已不存在，下文 45 条与快照为历史读数，不应直接复制旧测试命令。当前 `macos/Tests/Personas/` 保留菜单、解码、图标、宽度等测试，角色库另有 `macos/Tests/Roles/RoleLibraryTests.swift`；本次未运行。
+
 > 任务 570 的欠账凭证。**测试钉不住的三样东西在这里：布局、图标、一行太长被截断。**
 > 对应代码 `macos/Sources/Features/Personas/`，自动化部分在
 > `macos/Tests/Personas/PersonaMenuTests.swift`（15 条，结构 / 勾选 / 启用态 / 措辞选择）。

@@ -1,5 +1,7 @@
 # 总控台在 Windows 宿主里放哪、用什么画（方案）
 
+> **v0.11.2492 版本注：** 本文第一轮方案中的「未实现」是写作当时状态；当前宿主已有 `windows/host/src/control_room.rs`、`control_room_source.rs`，核心场景及规则在 `windows/control-room`。任务记录 v2 另见 [共享契约](../poltergeist/task-records-v2-contract.md)。下文原实验、未决项和当时读数不改写，不代表本版本重新真机验证。
+
 这是方案，不是已经做成的东西。**放哪已经定了：标签栏里的一个标签页，可以拖出去（§2）。**总控台是什么见 [../poltergeist/control-room.md](../poltergeist/control-room.md)；
 它的纯逻辑层已经有了（`windows/control-room`，见本文末尾「已经有的」）。下面每一条判断都写了依据是
 读代码还是量过；**没有一条在 Windows 上跑过**。

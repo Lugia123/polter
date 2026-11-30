@@ -1,5 +1,7 @@
 # 注册插件（四个，一份实现）
 
+> **版本注（v0.11.2492）：** 四个是 2026-10-25 时的数量；现为五个，新增 `opencode-v2`（独立承担 OpenCode 2.x，原 `opencode` 承担 1.x）。依据 `src/build/GhosttyResources.zig` 与两插件 manifest / adapter。五份 `settings.json` 仍只有 Claude Code 默认启用。下文保留旧四插件设计和当时的读数。
+
 `claude-code` `codex` `opencode` `antigravity`
 
 > 2026-10-25（task 2207）：`qwen-code` `kimi` `deepseek` 三个摘掉了。三家都没在各自

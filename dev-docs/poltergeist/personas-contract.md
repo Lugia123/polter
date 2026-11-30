@@ -1,5 +1,7 @@
 # 契约：角色（persona）体系的地基
 
+> **版本注（v0.11.2492）：** 本文基线是角色 v1 契约。当前 `persona.zig:supported_version` 为 3，`versionKnown` 接受 1–3；v2 的 per-CLI skill/MCP 选项读时合并为角色统一的 `cli_skills` / `cli_mcp`，写回 v3。旧 [personas.example.json](personas.example.json) 是仍可读的 v1 最小兼容示例，不是当前完整 schema；现行内置样例在 `src/poltergeist/roles/`，角色解析统一走 `parsePersonaLeaky/personaOf`。本文仍保留当时的 ABI/设计记录。
+
 > 任务 568 的第一件产出。570 / 571 / 569 照这份写，**不要各自定数据形状**。
 > 对应的设计文档是 [roles.md](roles.md)；本文件只写「写死的那部分」，
 > 凡是 roles.md 已经论证过的理由不重复。

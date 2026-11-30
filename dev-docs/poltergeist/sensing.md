@@ -1,5 +1,7 @@
 # 感知层：屏幕静止检测
 
+> **v0.11.2492 版本注：** 本章度量法仍解释静止采样；当前还消费 CLI hooks 与未调工具时钟。通过 `terminal_list` 区分 sampling=starting/running/failed，缺失 quiet_ms 表示没有采样；缺失 call_silent_ms 表示从未调工具。Config.zig 默认静止 3min、未调工具 15min，watch 默认 false。旧单时钟论证留在原处。
+
 > 最后更新对应的 git commit：`0592d045a`（若干轮改动尚在工作树里，未提交）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 > 状态：**已实现**。采样器是 termio 线程上的一个独立子结构 `Thread.Quiescence`（`src/termio/Thread.zig:132`，起停在 `src/termio/Thread.zig:485-493`），度数在 `src/poltergeist/Watcher.zig`，事件与判定在 `src/poltergeist/Sampler.zig`。本章其余部分是设计推导，实现与设计的出入记在「实现与本章的出入」与各节的注里。

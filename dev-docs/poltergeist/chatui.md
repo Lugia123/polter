@@ -1,5 +1,7 @@
 # 群聊与私信界面
 
+> **v0.11.2492 版本注：** 本章是旧 TUI 的选型与当时的实测（`src/cli/chat.zig` / `+chat` 仍存在）；后来新增 mac/Windows 原生总控台，并非早期被否掉的原生群聊窗口原样重启。现行任务频道和记录 v2 见 [任务契约](task-records-v2-contract.md)。mac `ControlRoomChatPage.swift`、Windows `control_room.rs` 是另一路宿主实现。
+
 > 最后更新对应的 git commit：`f81dcadc8`（`f81dcadc82ea2afdcf2dc92929037701122f05b5`，2026-08-14）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 > 状态：**已实现**（`src/cli/chat.zig`，命令 `polter +chat`），并在真机上跑通：三栏布局、成员清单、本地时刻、以「你」的身份发言、落盘。macOS 原生窗口做出来过，用过之后被否掉了，代码已删除（见「决策变更」）。

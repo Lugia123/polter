@@ -1,5 +1,7 @@
 # Linux 打包与分发（继承自上游）
 
+> **版本注（v0.11.2492）：** 这是继承上游的 Linux 打包说明，不是当前 Linux 正式安装包公告。主程序名 `polter`（exe_name.zig）；内部 Ghostty 名仍用于 libghostty-vt、terminfo、shell integration 与部分 Linux 资源。不得只按名称全局替换；构建依赖仍以 build.zig.zon 为准（Zig 0.16.0）。
+
 > **继承自上游 Ghostty，本仓目前不发 Linux 包，留作日后规划用。**
 > 下面的正文是上游打包说明的原文（原先在仓库根，清理时并到这里，经过见
 > [upstream-cleanup.md](upstream-cleanup.md)）。文中的下载地址、签名公钥、

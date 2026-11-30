@@ -1,5 +1,7 @@
 # 统计页：程序摆事实，总管做判断
 
+> **v0.11.2492 版本注：** 本文描述 `+chat` TUI 的统计页与旧读数；新总控台及资源读数另见 [control-room.md](control-room.md)，`ResourceSampler.zig` 与 `resource_overview` 是现行资源接口，不能把资源概览等同于旧统计页。
+
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 > 状态：**已实现。** 面板在 `src/cli/chat_stats.zig`（算术）和
 > `src/cli/chat.zig` 的 `drawStats`（画）；记录读取在 `TaskLog.history`

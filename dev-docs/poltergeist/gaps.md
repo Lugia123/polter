@@ -1,5 +1,7 @@
 # 还差什么
 
+> **版本注（v0.11.2492）：** 本文是早期缺口清单，不是本版本未完待办。后续已实现 CLI hooks（`agent_cli.zig` / 各插件 adapter）、通知插件（`notify.zig` / `Plugin.zig`）及资源读数（`ResourceSampler.zig` / `resource_overview`）；这不代表旧设计每项都实现。未逐项复证的缺口仍保留原状。
+
 > 最后更新对应的 git commit：`0592d045a`（可达性规则改写、插件框架重写、终端转录这几轮改动部分尚在工作树里，未提交）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 > 状态：**第二、三、八、九节已落地**（各节开头标注），两处已知 bug 也已修；

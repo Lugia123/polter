@@ -4,18 +4,18 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Polter — 面向多 Agent 时代的新一代 Vibe Studio</title>
-<meta name="description" content="Polter: The Next-Gen Vibe Studio for Multi-Agent Orchestration. Built on Ghostty. One supervisor directs coding agents in parallel over MCP — reading screens, assigning tasks, and auto-answering routine prompts. macOS and Windows. No account, no API key.">
+<meta name="description" content="Polter: The Next-Gen Vibe Studio for Multi-Agent Orchestration. Built on Ghostty. One supervisor coordinates independent terminal agents over MCP, with tasks, chat, worktrees and file previews. macOS and Windows.">
 <link rel="canonical" href="https://lugia123.github.io/polter/">
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://lugia123.github.io/polter/">
 <meta property="og:title" content="Polter: The Next-Gen Vibe Studio for Multi-Agent Orchestration">
-<meta property="og:description" content="A local agentic workspace where one AI Supervisor directs an entire squad of coding agents across your screen with durable task boards, group chat, and unattended proxy approvals.">
+<meta property="og:description" content="A local terminal workspace with independent agents, persistent task boards, group chat, worktrees and file previews.">
 <meta property="og:image" content="https://lugia123.github.io/polter/poster-en.jpg">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 {"@context":"https://schema.org","@type":"SoftwareApplication","name":"Polter",
- "description":"A terminal for running several coding agents in parallel. One Claude Code session is the supervisor: over MCP it reads the others' screens, types into them, and is told how long each has been still. Built on Ghostty. macOS and Windows.",
- "applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Windows",
+ "description":"A terminal for running several coding agents in parallel. An MCP-connected supervisor coordinates independent terminal sessions, with tasks, chat and workspace tools. Built on Ghostty. macOS and Windows.",
+ "softwareVersion":"0.11.2492","applicationCategory":"DeveloperApplication","operatingSystem":"macOS, Windows",
  "license":"https://opensource.org/licenses/MIT","isAccessibleForFree":true,
  "url":"https://lugia123.github.io/polter/","codeRepository":"https://github.com/Lugia123/polter",
  "downloadUrl":"https://github.com/Lugia123/polter/releases/latest"}
@@ -478,6 +478,13 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
     .steps li{grid-template-columns:44px minmax(0,1fr)}
     footer .r{margin-left:0}
   }
+  .release-gallery{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px;margin-top:28px}
+  .release-gallery figure{margin:0;min-width:0;padding:12px;background:#fff;border-radius:16px;overflow:hidden}
+  .release-gallery a{display:block}
+  .release-gallery img{display:block;width:100%;height:auto;border-radius:10px}
+  .release-gallery img.annotation-result{max-width:245px;margin-inline:auto}
+  .release-gallery figcaption{padding:10px 4px 2px;overflow-wrap:anywhere;font-size:16px}
+  @media(max-width:760px){.release-gallery{grid-template-columns:minmax(0,1fr);gap:16px}}
 </style>
 </head>
 <body>
@@ -488,9 +495,9 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
     <nav>
       <a href="#how"><span data-lang="zh">总管</span><span data-lang="en">Supervisor</span></a>
       <a href="#features"><span data-lang="zh">核心功能</span><span data-lang="en">Features</span></a>
-      <a href="#screenshots"><span data-lang="zh">AI 专属截图</span><span data-lang="en">AI Screenshots</span></a>
+      <a href="#release-gallery"><span data-lang="zh">真机图集</span><span data-lang="en">Gallery</span></a>
       <a href="#quick-start"><span data-lang="zh">快速上手</span><span data-lang="en">Quick Start</span></a>
-      <a href="#compare"><span data-lang="zh">竞品对比</span><span data-lang="en">Comparisons</span></a>
+      <a href="#workspace"><span data-lang="zh">工作区</span><span data-lang="en">Workspace</span></a>
       <a href="#faq">FAQ</a>
       <a href="https://github.com/Lugia123/polter">GitHub</a>
       <a class="get" href="#download"><span data-lang="zh">下载</span><span data-lang="en">Download</span></a>
@@ -507,8 +514,8 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
     <img class="hero-icon" src="icon.png" alt="Polter" width="84" height="84">
     <h1 data-lang="zh"><span class="nb">面向多 Agent 时代的</span><span class="nb">新一代 Vibe Studio</span></h1>
     <h1 data-lang="en">The Next-Gen Vibe Studio for Multi-Agent Orchestration</h1>
-    <p class="tag" data-lang="zh">告别单兵写代码与人肉切终端。一个 AI 总管统领全屏小队，持续交付不卡死。</p>
-    <p class="tag" data-lang="en">Built on Ghostty. A local agentic workspace where one AI Supervisor directs an entire squad of coding agents across your screen.</p>
+    <p class="tag" data-lang="zh">基于 Ghostty 的本地多智能体工作台。一个总管协调独立终端、任务、文件和工作树。</p>
+    <p class="tag" data-lang="en">Built on Ghostty. A local workspace where a supervisor coordinates independent terminals, tasks, files and worktrees.</p>
     <div class="cta">
       <a class="btn btn-light" href="https://github.com/Lugia123/polter/releases/latest">
         <span data-lang="zh">下载最新版本</span><span data-lang="en">Download the latest release</span></a>
@@ -522,8 +529,8 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
       </div>
       <button class="sound" id="sound" type="button"></button>
     </div>
-    <p class="film-cap" data-lang="zh">73 秒演示视频：给你的 AI 找个总管。</p>
-    <p class="film-cap" data-lang="en">The 80-second film: give your AI agents a supervisor.</p>
+    <p class="film-cap" data-lang="zh">历史演示视频（界面可能与当前版不同）：给你的 AI 找个总管。</p>
+    <p class="film-cap" data-lang="en">Historical demo (interface may differ from the current release): give your AI agents a supervisor.</p>
   </div>
 </section>
 
@@ -617,8 +624,8 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
     <div class="head center rv">
       <h2 data-lang="zh"><span class="nb">指定其中一个</span><span class="nb">作为“总管”。</span></h2>
       <h2 data-lang="en">One agent acts as the Supervisor.</h2>
-      <p class="lead" data-lang="zh">它可以是 Claude Code、Codex、OpenCode 或任意 AI CLI，Polter 赋予了它统领其他标签页的全局视角与调度工具。</p>
-      <p class="lead" data-lang="en">It can be Claude Code, Codex, OpenCode, or any AI CLI — Polter equips it with full orchestration tools to govern peer tabs.</p>
+      <p class="lead" data-lang="zh">它可以是 Claude Code、Codex、OpenCode 等已接入 Polter MCP 的 AI CLI，按可达范围协调其他终端。</p>
+      <p class="lead" data-lang="en">It can be Claude Code, Codex, OpenCode or another CLI connected to Polter MCP, coordinating reachable terminals.</p>
     </div>
 
     <!-- 示意图：不是真实截图 -->
@@ -688,20 +695,20 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
           </div>
           <div class="descs">
             <div class="desc on">
-              <p data-lang="zh">总管可以读取任何标签页屏幕上的纯文本——是真正的文字，不是截图识别。</p>
-              <p data-lang="en">The supervisor agent can read the text on any tab — real text, not screenshots.</p>
+              <p data-lang="zh">总管可以读取可达终端的可见纯文本，不是截图识别。</p>
+              <p data-lang="en">The supervisor can read visible text in reachable terminals — real text, not screenshots.</p>
             </div>
             <div class="desc">
-              <p data-lang="zh">能在任意标签页里输入指令。</p>
-              <p data-lang="en">It types commands into any tab.</p>
+              <p data-lang="zh">能在允许操作的终端输入指令。</p>
+              <p data-lang="en">It types commands into permitted terminals.</p>
             </div>
             <div class="desc">
               <p data-lang="zh">还能新建标签页启动新的打工人。</p>
               <p data-lang="en">And it opens new tabs to start new agents.</p>
             </div>
             <div class="desc">
-              <p data-lang="zh">Polter 会计算每个屏幕有多久没动静了，一旦卡死，立刻通报给总管。</p>
-              <p data-lang="en">Polter tracks how long each screen has been inactive and tells the supervisor if a worker is stuck.</p>
+              <p data-lang="zh">Polter 记录屏幕静止和工具静默时长，提供状态线索；不自动认定卡死。</p>
+              <p data-lang="en">Polter tracks screen inactivity and tool silence as signals; it does not decide that a worker is stuck.</p>
             </div>
             <div class="desc">
               <p data-lang="zh">worker 停在权限确认上，由总管处理：能判断的自己回答，判断不了的提到你面前并发系统通知。不想让它答，可以在那个标签页关掉（<code>Agent → 允许总管在此回答提示</code>）、把标签页护起来，或者对全部关掉（<code>poltergeist-may-authorise = false</code>）。</p>
@@ -784,8 +791,8 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
           <div class="row"><span class="tk">#2</span><i class="ln"></i><b class="av">2</b><span class="chip mint"><span data-lang="zh">干完了</span><span data-lang="en">done</span></span></div>
           <div class="row"><span class="tk">#3</span><i class="ln"></i><b class="av">3</b><span class="chip amber"><span data-lang="zh">在干</span><span data-lang="en">open</span></span></div>
           <div class="row"><span class="tk">#4</span><i class="ln"></i><b class="av">4</b><span class="chip amber"><span data-lang="zh">在干</span><span data-lang="en">open</span></span></div>
-          <p class="view-note" data-lang="zh">任务面板仅仅记录谁在干什么，以及干完了没有。</p>
-          <p class="view-note" data-lang="en">The panel merely holds who is on what, and whether it's done.</p>
+          <p class="view-note" data-lang="zh">任务面板记录正文、验收条件、分派、进度、历史和关闭结论；支持小队模板。</p>
+          <p class="view-note" data-lang="en">The panel records task descriptions, acceptance criteria, dispatch, progress, history and closure conclusions; squad templates are supported.</p>
         </div>
         <!-- 统计 -->
         <div class="view stats">
@@ -806,8 +813,8 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
     </div>
 
     <div class="after rv">
-      <p data-lang="zh">打开总控台的「群聊」页签（或运行 <code>polter +chat</code>）看它们的聊天记录。按 <code>tab</code> 或 <code>shift+tab</code> 可切换对话、任务看板和统计视图。</p>
-      <p data-lang="en">Open the control room's chat tab (or run <code>polter +chat</code>) to see what they discussed. Press <code>tab</code> or <code>shift+tab</code> to cycle views: the conversation, the task panel, and the night's stats.</p>
+      <p data-lang="zh">打开总控台查看群聊、任务、统计和文件；命令行聊天界面可用 macOS <code>polter +chat</code> 或 Windows <code>polter-cli.exe +chat</code>。</p>
+      <p data-lang="en">Open the control room for chat, tasks, statistics and files; the command-line chat is available via macOS <code>polter +chat</code> or Windows <code>polter-cli.exe +chat</code>.</p>
       <div class="keys"><kbd>tab</kbd><kbd>shift+tab</kbd></div>
     </div>
   </div>
@@ -833,8 +840,8 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
       </article>
       <article class="panel dark rv">
         <h3 data-lang="zh">项目</h3><h3 data-lang="en">Projects</h3>
-        <p data-lang="zh">通过“项目”功能可以保存当前所有的标签页、目录和历史记录，下次一键恢复（支持 macOS 和 Windows）。</p>
-        <p data-lang="en">Save your workspace (tabs, directories, history) as Projects and load them later (macOS and Windows only).</p>
+        <p data-lang="zh">通过“项目”功能可以保存当前所有的标签页、目录和历史记录，下次恢复布局（macOS 和 Windows；不保证恢复运行中的进程）。</p>
+        <p data-lang="en">Save your workspace (tabs, directories, history) as Projects and load them later (macOS and Windows; live processes are not guaranteed to resume).</p>
         <div class="slots">
           <div class="slot"><i style="background:var(--indigo-hi)"></i><span data-lang="zh">标签页</span><span data-lang="en">Tabs</span></div>
           <div class="slot"><i style="background:var(--indigo-hi)"></i><span data-lang="zh">目录</span><span data-lang="en">Directories</span></div>
@@ -846,38 +853,38 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
     <div class="more">
       <article class="tile hooks rv">
         <h3 data-lang="zh">消息钩子 (Hooks)</h3><h3 data-lang="en">Hooks</h3>
-        <p data-lang="zh">由角色启动的智能体（Claude Code、Codex、OpenCode、Antigravity）在一轮对话结束时，会主动告诉 Polter 它说了什么。总管直接收到通知，不必等待屏幕静止。</p>
-        <p data-lang="en">An agent started from a Role (Claude Code, Codex, OpenCode, Antigravity) tells Polter when its turn ends and what it said. The supervisor is notified directly, without waiting for a still screen.</p>
+        <p data-lang="zh">Claude Code、Codex、OpenCode 1.x/2.x、Antigravity 各有适配插件；hooks 的事件覆盖因 CLI 和版本不同而异。</p>
+        <p data-lang="en">Claude Code, Codex, OpenCode 1.x/2.x and Antigravity have adapters; hook event coverage varies by CLI and version.</p>
         <div class="flow" aria-hidden="true">
           <span class="node">claude</span><i class="wire"></i><span class="node p">P</span><i class="wire"></i><span class="node sup-n">⚑</span>
         </div>
       </article>
       <article class="tile rv">
-        <h3 data-lang="zh">全量资源监控 (New)</h3><h3 data-lang="en">Resource Telemetry (New)</h3>
-        <p data-lang="zh">内置 <code>resource_overview</code> 引擎，毫秒级常驻监控 Polter 自身、各 Worker 进程、MCP 边车、Swap 交换分区与磁盘余量。</p>
+        <h3 data-lang="zh">本地资源监控</h3><h3 data-lang="en">Local Resource Monitoring</h3>
+        <p data-lang="zh">内置 <code>resource_overview</code> 引擎，监测 Polter 自身、各 Worker 进程、MCP 边车、Swap 交换分区与磁盘余量。</p>
         <p data-lang="en">Built-in <code>resource_overview</code> engine continuously monitors Polter, worker processes, MCP sidecars, swap usage, and free disk headroom.</p>
         <div class="slots" aria-hidden="true">
           <div class="slot" style="padding:10px 14px"><i style="background:var(--mint)"></i><span data-lang="zh">CPU / 内存</span><span data-lang="en">CPU / RAM</span></div>
         </div>
       </article>
       <article class="tile rv">
-        <h3 data-lang="zh">群组工作目录与文件浏览 (New)</h3><h3 data-lang="en">Group Workdirs &amp; File Browser (New)</h3>
-        <p data-lang="zh">核心层支持按群组终端聚合工作目录，识别工作树归属并浏览项目文本文件，带过宽路径保护。</p>
-        <p data-lang="en">The core aggregates working directories per group, tracking worktree associations and project files with excessive-path guards.</p>
+        <h3 data-lang="zh">群组工作目录与文件预览</h3><h3 data-lang="en">Group Workdirs &amp; File Preview</h3>
+        <p data-lang="zh">聚合群组目录，关联任务工作树。支持 Markdown、图片、CSV、表格和 Word 预览（表格和 Word 只读），以及确认后保存的文本编辑；冲突或文件移动时拒绝覆盖。</p>
+        <p data-lang="en">Aggregate group directories and associate task worktrees. Preview Markdown, images, CSV, spreadsheets and Word (the latter two are read-only); text editing requires save confirmation and refuses overwrite on conflict or file movement.</p>
         <div class="slots" aria-hidden="true">
           <div class="slot" style="padding:10px 14px"><i style="background:var(--indigo-hi)"></i><span data-lang="zh">群组工作目录</span><span data-lang="en">Group Workspaces</span></div>
         </div>
       </article>
       <article class="tile rv">
         <h3 data-lang="zh">智能角色与 CLI 适配</h3><h3 data-lang="en">Roles &amp; CLI Adapters</h3>
-        <p data-lang="zh">开箱支持按角色精准关联指定 AI CLI（包括 OpenCode v1/v2、Codex、Claude Code、Antigravity），启动菜单自适应裁剪。</p>
+        <p data-lang="zh">支持按角色关联指定 AI CLI（包括 OpenCode v1/v2、Codex、Claude Code、Antigravity），启动菜单自适应裁剪。</p>
         <p data-lang="en">Bind specific agent CLIs to roles (including OpenCode v1/v2, Codex, Claude Code, Antigravity) with adaptive launch filtering.</p>
         <div class="plugs" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
       </article>
       <article class="tile rv">
         <h3 data-lang="zh">统一设置</h3><h3 data-lang="en">One Settings Window</h3>
-        <p data-lang="zh">角色、项目、插件和配置文件全部在一个设置窗口中集中管理。</p>
-        <p data-lang="en">Roles, projects, plugins, and configs are managed in one place (<code>Settings…</code>).</p>
+        <p data-lang="zh">角色、项目、插件和配置文件可在设置窗口中管理。</p>
+        <p data-lang="en">Roles, projects, plugins, and configs can be managed in one place (<code>Settings…</code>).</p>
         <div class="four" aria-hidden="true">
           <span><span data-lang="zh">角色</span><span data-lang="en">Roles</span></span>
           <span><span data-lang="zh">项目</span><span data-lang="en">Projects</span></span>
@@ -895,21 +902,154 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
   </div>
 </section>
 
+<!-- Detailed release guide -->
+<section class="sec on-paper" id="workspace">
+  <div class="wrap">
+    <div class="head">
+      <h2 data-lang="zh">任务、小队与工作目录。</h2>
+      <h2 data-lang="en">Tasks, squads and workdirs.</h2>
+      <p data-lang="zh">v0.11.2492 不只是终端切换：可以从任务要求一路追踪到派单、执行、审查及关闭。</p>
+      <p data-lang="en">v0.11.2492 connects requirements, dispatch, execution, review and closure rather than just switching terminals.</p>
+    </div>
+    <div class="more">
+      <article class="tile">
+        <h3 data-lang="zh">任务记录</h3><h3 data-lang="en">Task records</h3>
+        <p data-lang="zh">在总控台选择群组与任务，查看正文、验收条件、关联任务、实际派单、执行历史、任务频道与关单结论。旧记录可读，不补造历史。</p>
+        <p data-lang="en">Select a group and task in the Control Room to see requirements, acceptance criteria, related tasks, actual dispatch, history, task channel and closure conclusion. Older records remain readable without fabricated history.</p>
+      </article>
+      <article class="tile">
+        <h3 data-lang="zh">角色、小队与工作树</h3><h3 data-lang="en">Roles, squads and worktrees</h3>
+        <p data-lang="zh">复用 CLI、模型、技能与指令。小队安排多席位，由主报告任务进度。指定 Git 仓库后按需建立任务工作树，再审查与集成改动。工作树不是安全沙箱。</p>
+        <p data-lang="en">Reuse CLI, model, skills and instructions. Squads arrange seats with a lead reporting progress. Create task worktrees in a Git repository as needed, then review and integrate changes. A worktree is not a security sandbox.</p>
+      </article>
+      <article class="tile">
+        <h3 data-lang="zh">多文件工作目录</h3><h3 data-lang="en">Multi-file Workdirs</h3>
+        <p data-lang="zh">群组工作目录和任务工作树汇总于总控台。目录树、文件页签、固定、右键菜单与紧凑状态栏让你在同一个工作区查阅成果。过宽目录会受到限制。</p>
+        <p data-lang="en">Group directories and task worktrees appear in the Control Room. Browse the tree, use file tabs, pinning, context menus and a compact status bar; overly broad roots are restricted.</p>
+      </article>
+      <article class="tile">
+        <h3 data-lang="zh">确认式保存与关闭</h3><h3 data-lang="en">Confirmed saves and closure</h3>
+        <p data-lang="zh">选择 Edit，修改后 Save，查看拟变更并确认。取消不写文件；冲突、移动及只读文件拒绝覆盖。未保存草稿有关闭保护。关闭总管会关闭其建立的 worker，保留无关终端。</p>
+        <p data-lang="en">Choose Edit, change the content, Save, inspect the proposed change and confirm. Cancel without writing; conflicts, moved and read-only files are refused. Drafts have close protection. Closing a supervisor closes its workers while preserving unrelated terminals.</p>
+      </article>
+    </div>
+    <div class="head" style="margin-top:40px">
+      <h3 data-lang="zh">文件格式与能力范围</h3><h3 data-lang="en">File formats and scope</h3>
+    </div>
+    <div class="more">
+      <article class="tile">
+        <h3>Markdown</h3>
+        <p data-lang="zh">本地渲染标题、列表、表格与代码块，可切换源码编辑；切换保留草稿。链接及图片为文本，不加载外部内容。</p>
+        <p data-lang="en">Render headings, lists, tables and code locally; switch to source editing without losing a draft. Links and images remain text; no external content loads.</p>
+      </article>
+      <article class="tile">
+        <h3>CSV / TSV</h3>
+        <p data-lang="zh">表格、编码选择、排序和筛选；符合条件的 UTF-8 文件可编辑单元格；排序筛选不改文件，其他编码、混合换行或过大文件只读。</p>
+        <p data-lang="en">Table, encoding selection, sorting and filtering; eligible UTF-8 files support cell editing. Sort/filter do not change the file; other encodings, mixed line endings or oversized files are read-only.</p>
+      </article>
+      <article class="tile">
+        <h3>XLSX / DOCX</h3>
+        <p data-lang="zh">表格与 Word 均只读，公式显示已保存值、不重算，不显示单元格颜色、边框及填充。DOCX 含内嵌图片，不执行宏或加载外部内容，非 Word 原样分页；旧 DOC 不支持。</p>
+        <p data-lang="en">Spreadsheet and Word previews are read-only. Formulas show saved values without recalculation or cell colors, borders and fills. DOCX includes embedded images, no macros or external content, and no exact Word pagination; old DOC is unsupported.</p>
+      </article>
+      <article class="tile">
+        <h3>PDF</h3>
+        <p data-lang="zh">原生宿主 WebView 显示文件，无独立 PDF 插件；较早 Windows 真机有显示证据，2492 macOS 最终包未逐项验证 PDF 显示，不是 PDF 编辑器。</p>
+        <p data-lang="en">The native host WebView displays the file, without a separate PDF plugin. Earlier Windows rendering has been observed; final 2492 macOS PDF display was not individually verified. Not a PDF editor.</p>
+      </article>
+    </div>
+    <p data-lang="zh">查看下方<a href="#release-gallery">正式版真机图集</a>。</p>
+    <p data-lang="en">See the <a href="#release-gallery">release screenshot gallery</a> below.</p>
+  </div>
+</section>
+
+<!-- Verified release screenshots: not illustrations. -->
+<section class="sec on-paper" id="release-gallery">
+  <div class="wrap">
+    <div class="head">
+      <h2 data-lang="zh">v0.11.2492 真机图集。</h2>
+      <h2 data-lang="en">v0.11.2492 release gallery.</h2>
+      <p data-lang="zh">以下为正式 macOS 与 Windows 包真机截图；点击图片查看原尺寸。旧演示视频不变。<a href="#screenshots">了解截图工具</a>。</p>
+      <p data-lang="en">These images are real-machine captures of the packaged macOS and Windows release. Open each image for the original size. The historical demo film remains unchanged. <a href="#screenshots">Learn about the screenshot tool</a>.</p>
+    </div>
+    <h3>macOS</h3>
+    <div class="release-gallery">
+      <figure>
+        <a href="screenshots/2492-macos-terminal.png"><img src="screenshots/2492-macos-terminal.png" alt="Four terminal panes with supervisor flag / 四个终端窗格及总管标记" width="2320" height="1440" loading="lazy"></a>
+        <figcaption><span data-lang="zh">四窗格终端布局，展示总管标记。</span><span data-lang="en">Four-pane terminal layout with the supervisor flag.</span></figcaption>
+      </figure>
+      <figure>
+        <a href="screenshots/2492-macos-control-room.png"><img src="screenshots/2492-macos-control-room.png" alt="Control Room task and squad views / 总控台任务及小队视图" width="2320" height="1440" loading="lazy"></a>
+        <figcaption><span data-lang="zh">总控台：任务及小队信息；群聊实图见下方 Windows 图集。</span><span data-lang="en">Control Room: task and squad information; see the Windows gallery for the actual Chat view.</span></figcaption>
+      </figure>
+      <figure>
+        <a href="screenshots/2492-macos-file-preview.png"><img src="screenshots/2492-macos-file-preview.png" alt="Workdirs Markdown preview / 工作目录 Markdown 预览" width="2320" height="1440" loading="lazy"></a>
+        <figcaption><span data-lang="zh">工作目录中的 Markdown 渲染预览。</span><span data-lang="en">Workdirs with a rendered Markdown file.</span></figcaption>
+      </figure>
+      <figure>
+        <a href="screenshots/2492-macos-stats.png"><img src="screenshots/2492-macos-stats.png" alt="Performance and resource statistics / 性能及资源统计" width="2320" height="1440" loading="lazy"></a>
+        <figcaption><span data-lang="zh">性能及资源统计。</span><span data-lang="en">Performance and resource statistics.</span></figcaption>
+      </figure>
+      <figure>
+        <a href="screenshots/2492-macos-annotation.png"><img src="screenshots/2492-macos-annotation.png" alt="Screenshot editor toolbar with red rectangle annotation / 截图编辑工具栏与真实红色矩形标注" width="2416" height="1740" loading="lazy"></a>
+        <figcaption><span data-lang="zh">截图编辑工具栏及真实绘制的红色矩形标注框。</span><span data-lang="en">Screenshot editor with its toolbar and a real red rectangle annotation.</span></figcaption>
+      </figure>
+    </div>
+    <h3 style="margin-top:40px">Windows</h3>
+    <div class="release-gallery">
+      <figure>
+        <a href="screenshots/2492-windows-terminal.png"><img src="screenshots/2492-windows-terminal.png" alt="Windows terminal / Windows 终端" width="1000" height="700" loading="lazy"></a>
+        <figcaption><span data-lang="zh">Windows 正式包运行中的终端。</span><span data-lang="en">Windows terminal running on the packaged release.</span></figcaption>
+      </figure>
+      <figure>
+        <a href="screenshots/2492-windows-control-room.png"><img src="screenshots/2492-windows-control-room.png" alt="Windows Control Room Chat with synthetic messages / Windows 总控台群聊与合成消息" width="1000" height="700" loading="lazy"></a>
+        <figcaption><span data-lang="zh">总控台 Chat 显示在应用中实际发送的合成演示消息。</span><span data-lang="en">Control Room Chat displaying synthetic demo messages actually sent in the app.</span></figcaption>
+      </figure>
+      <figure>
+        <a href="screenshots/2492-windows-tasks.png"><img src="screenshots/2492-windows-tasks.png" alt="Windows queued task list / Windows 排队任务列表" width="1000" height="700" loading="lazy"></a>
+        <figcaption><span data-lang="zh">任务视图显示排队中的演示任务。</span><span data-lang="en">Tasks view showing queued demo tasks.</span></figcaption>
+      </figure>
+      <figure>
+        <a href="screenshots/2492-windows-stats.png"><img src="screenshots/2492-windows-stats.png" alt="Windows resource statistics / Windows 资源统计" width="1000" height="700" loading="lazy"></a>
+        <figcaption><span data-lang="zh">性能及资源统计。</span><span data-lang="en">Performance and resource statistics.</span></figcaption>
+      </figure>
+      <figure>
+        <a href="screenshots/2492-windows-file-preview.png"><img src="screenshots/2492-windows-file-preview.png" alt="Windows Workdirs rendered PNG / Windows 工作目录 PNG 渲染" width="1000" height="700" loading="lazy"></a>
+        <figcaption><span data-lang="zh">工作目录实际渲染的 PNG 图片预览，而非仅显示文件名。</span><span data-lang="en">Workdirs displaying a rendered PNG image, not just its filename.</span></figcaption>
+      </figure>
+      <figure>
+        <a href="screenshots/2492-windows-file-edit.png"><img src="screenshots/2492-windows-file-edit.png" alt="Windows Workdirs with unsaved text edits / Windows 工作目录中未保存的文本修改" width="1000" height="700" loading="lazy"></a>
+        <figcaption><span data-lang="zh">编辑演示文本文件，有未保存修改（中英文混合界面）。</span><span data-lang="en">Editing a demo text file with unsaved changes (mixed-language UI: English and Chinese).</span></figcaption>
+      </figure>
+      <figure>
+        <a href="screenshots/2492-windows-file-edit-saved.png"><img src="screenshots/2492-windows-file-edit-saved.png" alt="Windows Workdirs after saving text edits / Windows 工作目录文本修改保存后" width="1000" height="700" loading="lazy"></a>
+        <figcaption><span data-lang="zh">同一文件保存后，中英文混合界面的状态显示“已保存。”。</span><span data-lang="en">The same file after saving; the status reads “已保存。” (Saved) in the mixed-language UI.</span></figcaption>
+      </figure>
+      <figure>
+        <a href="screenshots/2492-windows-annotation.png"><img class="annotation-result" src="screenshots/2492-windows-annotation.png" alt="Windows exported rectangle annotation result, cropped region / Windows 导出的矩形标注结果，裁剪区域" width="245" height="530" loading="lazy"></a>
+        <figcaption><span data-lang="zh">补充图：真实 GUI 截图标注动作导出的结果，仅显示裁剪区域（245 × 530），并非完整编辑界面。</span><span data-lang="en">Supplement: exported result of a real GUI screenshot annotation action, showing a cropped region (245 × 530), not the complete editing interface.</span></figcaption>
+      </figure>
+    </div>
+    <p style="margin-top:24px" data-lang="zh">该标注结果不证明 Windows GUI 标注功能与 macOS 完全一致。本图集不包含证明取消未保存修改对话框后草稿仍保留的截图。</p>
+    <p style="margin-top:24px" data-lang="en">The annotation result does not establish Windows GUI annotation parity with macOS. A capture proving that cancelling the unsaved-changes dialog preserves the draft is not included.</p>
+  </div>
+</section>
+
 <!-- ───────── AI 专属截图 ───────── -->
 <section class="sec on-paper" id="screenshots" style="padding-top:0">
   <div class="wrap">
     <div class="head rv">
       <h2 data-lang="zh"><span class="nb">专为 AI 设计的</span><span class="nb">截图工具。</span></h2>
       <h2 data-lang="en">A screenshot tool built for AI.</h2>
-      <p class="lead" data-lang="zh">Polter 内置的截图工具，最大的特点是标注是可读的数据。</p>
-      <p class="lead" data-lang="en">Polter comes with a built-in screenshot tool specifically designed for AI workflows.</p>
+      <p class="lead" data-lang="zh">macOS 有交互式选区与标注编辑器。Windows 有独立捕获实现；当前正式包已真机验证 GUI 区域截图、矩形标注、PNG 导出及对应 JSON 侧车记录。全套工具及平台一致性尚未逐项验证。</p>
+      <p class="lead" data-lang="en">macOS has an interactive region and annotation editor. Windows has a separate capture implementation; the packaged release was verified on a real machine for GUI region capture, rectangle annotation, PNG export and its JSON sidecar. The full tool set and platform parity have not been verified item by item.</p>
     </div>
 
     <div class="point rv">
       <h3 data-lang="zh">标注是可读的数据</h3>
       <h3 data-lang="en">Your annotations are readable data</h3>
-      <p data-lang="zh">每张图旁边都有一个 <code>.json</code> 文件，记录了你写的字、框的位置和编号。粘给 AI 时，标注文字随图片一起以纯文本送达，AI 不需要再从图里“肉眼认字”。</p>
-      <p data-lang="en">The text you write and the boxes you draw are saved as readable data. A <code>.json</code> file is created next to every screenshot. When you paste the image to the AI, your annotations are sent alongside it as pure text, meaning the AI doesn't need to guess or use OCR to read your handwriting.</p>
+      <p data-lang="zh">带标注的截图可生成结构化元数据（<code>.json</code>），记录文字、位置和编号；标注内容可作为文本随图片交给 AI。此处为功能示意。</p>
+      <p data-lang="en">Annotated captures can produce structured metadata (<code>.json</code>) with text, positions and numbering; annotations can accompany the image as text. This is a feature illustration.</p>
     </div>
 
     <!-- 示意图：标注在左，随图送达的文字在右 -->
@@ -955,30 +1095,30 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
       </article>
       <article class="tile rv">
         <h3 data-lang="zh">智能选区与长截图</h3><h3 data-lang="en">Smart Select &amp; Scrolling Pages</h3>
-        <p data-lang="zh">自动吸附窗口或自由框选。点击“长截图”，程序会自动向下滚动拼接长网页或代码。</p>
-        <p data-lang="en">Auto-selects windows or free-drags. Click “Long Screenshot” to automatically scroll and stitch a long webpage or code file.</p>
+        <p data-lang="zh">自动吸附窗口或自由框选。长截图可滚动拼接，实际效果取决于应用与权限。</p>
+        <p data-lang="en">Select windows or drag a region. Long capture can scroll and stitch, depending on the app and permissions.</p>
       </article>
       <article class="tile rv">
         <h3 data-lang="zh">丰富的标注</h3><h3 data-lang="en">Rich Editable Annotations</h3>
-        <p data-lang="zh">矩形、箭头、文字、编号，以及不可还原的马赛克（原图只留在内存，绝不写进硬盘或剪贴板）。</p>
-        <p data-lang="en">Add text, arrows, numbers, or boxes. Includes an irreversible mosaic blur (the unblurred original is only in memory, never written to disk or clipboard).</p>
+        <p data-lang="zh">macOS 编辑器提供矩形、箭头、文字、编号及马赛克；请检查最终导出的图是否遮挡了敏感信息。</p>
+        <p data-lang="en">The macOS editor offers text, arrows, numbers, boxes and mosaic; check the final exported image for sensitive content.</p>
       </article>
       <article class="tile rv">
         <h3 data-lang="zh">总管也能自行截图</h3><h3 data-lang="en">Agent-Controlled Captures</h3>
-        <p data-lang="zh">总管可以通过 MCP 工具列出窗口、静默截图、截长图或自行画标注。</p>
-        <p data-lang="en">Your Supervisor agent can use MCP tools to list windows, take screenshots, capture long pages, or draw annotations.</p>
+        <p data-lang="zh">受支持宿主的 MCP 提供窗口列表、截图、长截图及 <code>screenshot_annotate</code>；Windows 区域截图和矩形标注的真机证据来自 GUI 操作，并非此 MCP 接口；不代表全部工具均已实测。</p>
+        <p data-lang="en">On supported hosts, MCP provides window listing, capture, long capture and <code>screenshot_annotate</code>; the verified Windows region capture and rectangle annotation came from GUI actions, not this MCP interface; not every tool has been tested.</p>
         <p class="aside" data-lang="zh">如果你注重隐私，可以通过 <code>screenshot-agent-access</code> 设置关闭它，默认是允许的。</p>
         <p class="aside" data-lang="en">If you want strict privacy, you can disable this via the <code>screenshot-agent-access</code> setting; it is allowed by default.</p>
       </article>
       <article class="tile wide rv">
         <h3 data-lang="zh">权限要求</h3><h3 data-lang="en">Permissions Required</h3>
-        <p data-lang="zh"><strong>macOS 需要同时授予「屏幕录制」和「辅助功能」权限。</strong>辅助功能用于自动滚动和 agent 的 <code>screenshot_long</code> 工具；不授权的话，长截图会自动退化为手动滚动，且 agent 请求长截图会直接报错。Windows 版不需要任何权限。</p>
-        <p data-lang="en"><strong>macOS requires both “Screen Recording” and “Accessibility” permissions.</strong> Accessibility is needed for auto-scrolling and the agent's <code>screenshot_long</code> tool. Without it, scrolling falls back to manual, and agent long captures will fail. Windows requires no permissions.</p>
+        <p data-lang="zh"><strong>macOS 屏幕捕获需「屏幕录制」权限，自动滚动需「辅助功能」权限。</strong>辅助功能用于自动滚动和 agent 的 <code>screenshot_long</code> 工具；不授权的话，长截图会自动退化为手动滚动，且 agent 请求长截图会直接报错。Windows 不需要 macOS 的这两项授权，但系统保护仍适用。</p>
+        <p data-lang="en"><strong>macOS requires Screen Recording for capture and Accessibility for auto-scrolling.</strong> Accessibility is needed for auto-scrolling and the agent's <code>screenshot_long</code> tool. Without it, scrolling falls back to manual, and agent long captures will fail. Windows does not require these macOS permissions, but OS protections still apply.</p>
       </article>
       <article class="tile wide rv">
         <h3 data-lang="zh">自动清理</h3><h3 data-lang="en">Auto-Cleanup</h3>
-        <p data-lang="zh">每次启动时，截图目录里超过 7 天且符合截图命名规则的文件（包含粘贴进来的剪贴板图片）会被自动清理。</p>
-        <p data-lang="en">Every time Polter starts, screenshots older than 7 days that match the naming convention (including pasted clipboard images) are automatically deleted from the screenshot folder.</p>
+        <p data-lang="zh">截图保留时间及总容量可设置：<code>poltergeist-shots-keep-days</code> 默认 7 天，<code>poltergeist-shots-max-mb</code> 默认 512 MB。只清理 Polter 自己的截图。</p>
+        <p data-lang="en">Screenshot retention is configurable: <code>poltergeist-shots-keep-days</code> defaults to 7 days and <code>poltergeist-shots-max-mb</code> to 512 MB. Only Polter’s own screenshots are cleaned up.</p>
       </article>
     </div>
   </div>
@@ -1008,9 +1148,9 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
         <p data-lang="en">The terminal UI hold and shield are yours to set and yours to lift. An agent cannot unlock them.</p>
       </li>
       <li class="rv">
-        <h3 data-lang="zh"><span class="nb">不会变成</span><span class="nb">复杂的任务系统。</span></h3><h3 data-lang="en">Won't grow into a task system.</h3>
-        <p data-lang="zh">任务面板仅仅记录谁在干什么，以及干完了没有。</p>
-        <p data-lang="en">The panel merely holds who is on what, and whether it's done.</p>
+        <h3 data-lang="zh"><span class="nb">不会替你</span><span class="nb">验收任务。</span></h3><h3 data-lang="en">Won't accept tasks on your behalf.</h3>
+        <p data-lang="zh">任务面板记录正文、验收条件、分派、进度、历史和关闭结论；支持小队模板。</p>
+        <p data-lang="en">The panel records task descriptions, acceptance criteria, dispatch, progress, history and closure conclusions; squad templates are supported.</p>
       </li>
     </ul>
   </div>
@@ -1021,10 +1161,10 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
   <div class="wrap">
     <div class="priv">
       <div class="rv">
-        <h2 data-lang="zh"><span class="nb">所有数据</span><span class="nb">留在本地。</span></h2>
-        <h2 data-lang="en">All data stays on your computer.</h2>
-        <p class="lead" style="margin-top:24px" data-lang="zh">Polter 不会自动发送任何信息到云端。你可以把它当成普通的 shell 历史记录对待。所有文件都在 <code>$XDG_STATE_HOME/polter/</code> 目录下：</p>
-        <p class="lead" style="margin-top:24px" data-lang="en">Nothing is redacted or sent to the cloud by Polter. Think of it like your normal shell history. Files land in <code>$XDG_STATE_HOME/polter/</code>:</p>
+        <h2 data-lang="zh"><span class="nb">Polter 状态</span><span class="nb">存于本地。</span></h2>
+        <h2 data-lang="en">Polter state lives on your computer.</h2>
+        <p class="lead" style="margin-top:24px" data-lang="zh">Polter 的状态在本地；外部 AI CLI 或插件可能联网。记录可能含敏感信息。Unix 默认 <code>~/.local/state/polter/</code>，Windows 使用本地应用数据目录：</p>
+        <p class="lead" style="margin-top:24px" data-lang="en">Polter state is local; external AI CLIs and plugins may use the network. Records may contain sensitive information. Unix defaults to <code>~/.local/state/polter/</code>; Windows uses local application data:</p>
       </div>
       <dl class="dirs rv">
         <dt><code>chat/</code></dt>
@@ -1083,8 +1223,8 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
     <div class="head rv">
       <h2 data-lang="zh">快速上手。</h2>
       <h2 data-lang="en">Quick Start.</h2>
-      <p class="pre-req" data-lang="zh"><strong>前置条件：</strong>你需要有一个智能体 CLI（命令行工具）在你的系统 <code>PATH</code> 环境变量中，<strong>且在 Polter 启动的那一刻就存在</strong>。目前仅针对 Claude Code 进行了深度测试。</p>
-      <p class="pre-req" data-lang="en"><strong>Prerequisites:</strong> an agent CLI, on your <code>PATH</code>, and on it <strong>at the moment Polter starts</strong>. Only tested deeply with Claude Code.</p>
+      <p class="pre-req" data-lang="zh"><strong>前置条件：</strong>安装并登录支持的 AI CLI，确认在 Polter 中可启动，并启用相应插件。</p>
+      <p class="pre-req" data-lang="en"><strong>Prerequisites:</strong> Install and sign in to a supported AI CLI, check that it starts in Polter, and enable the corresponding adapter.</p>
     </div>
     <ol class="steps">
       <li class="rv"><div>
@@ -1094,7 +1234,7 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
       </div></li>
       <li class="rv"><div>
         <h3 data-lang="zh">任命总管</h3><h3 data-lang="en">Set the Supervisor</h3>
-        <p data-lang="zh">点击菜单栏：<code>Agent → 设当前终端为总管</code>。</p>
+        <p data-lang="zh">点击菜单栏：<code>Agents → 将此终端设为总管</code>。</p>
         <p data-lang="en">Go to the menu: <code>Agents → Make This Terminal a Supervisor</code>.</p>
       </div></li>
       <li class="rv"><div>
@@ -1104,91 +1244,27 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
       </div></li>
       <li class="rv"><div>
         <h3 data-lang="zh">下发任务</h3><h3 data-lang="en">Give the Command</h3>
-        <p data-lang="zh">直接告诉总管你想做什么项目。接下来它会自己建群、开标签页、分配任务。</p>
-        <p data-lang="en">Tell the supervisor what you want to build. It will handle opening tabs and assigning tasks on its own.</p>
+        <p data-lang="zh">告诉总管目标和验收条件，请它创建、派发任务，并按需建立隔离工作树。</p>
+        <p data-lang="en">Give the supervisor a goal and acceptance criteria. Ask it to create and dispatch tasks, using isolated worktrees as needed.</p>
       </div></li>
       <li class="rv"><div>
         <h3 data-lang="zh">查阅进度</h3><h3 data-lang="en">Review Later</h3>
-        <p data-lang="zh">把它挂在后台。之后你可以打开总控台的「群聊」页签（或运行 <code>polter +chat</code>）看它们的聊天记录。按 <code>tab</code> 或 <code>shift+tab</code> 可切换对话、任务看板和统计视图。</p>
-        <p data-lang="en">Let it work. Later, open the control room's chat tab (or run <code>polter +chat</code>) to see what they discussed. Press <code>tab</code> or <code>shift+tab</code> to cycle views: the conversation, the task panel, and the night's stats.</p>
+        <p data-lang="zh">打开总控台查看群聊、任务、统计和文件。检查结果后再关闭任务。</p>
+        <p data-lang="en">Review chat, tasks, statistics and files in the control room. Check results before closing tasks.</p>
       </div></li>
     </ol>
   </div>
 </section>
 
-<!-- ───────── 竞品对比 ───────── -->
+<!-- Historical comparative claims preserved in the tagged snapshot. -->
 <section class="sec on-night" id="compare">
   <div class="wrap">
-    <div class="head rv">
-      <h2 data-lang="zh">竞品对比。</h2>
-      <h2 data-lang="en">Compared to alternatives.</h2>
-      <p class="src" data-lang="zh">以下其他列的数据来源于对应项目官方文档，读于 2026-10-04。</p>
-      <p class="src" data-lang="en">Data read on 2026-10-04, based on each project's official docs.</p>
+    <div class="head center">
+      <h2 data-lang="zh">独立终端与总管。</h2>
+      <h2 data-lang="en">Independent terminals and a supervisor.</h2>
+      <p data-lang="zh">Polter 将独立 CLI 会话、任务、群聊与工作区整合；不替代 AI CLI，也不保证任务自动完成。<a href="https://github.com/Lugia123/polter/blob/v0.11.2492/docs/index.html">历史竞品对比</a>仅作存档。</p>
+      <p data-lang="en">Polter combines independent CLI sessions, tasks, chat and workspace tools; it does not replace the AI CLI or guarantee automatic completion. The <a href="https://github.com/Lugia123/polter/blob/v0.11.2492/docs/index.html">historical comparison</a> is archived, not a current benchmark.</p>
     </div>
-    <table class="cmp">
-      <thead>
-        <tr>
-          <th scope="col"><span data-lang="zh">对比项</span><span data-lang="en">Feature</span></th>
-          <th scope="col" class="us">Polter</th>
-          <th scope="col">tmux</th>
-          <th scope="col">Claude Code <span data-lang="zh">(子智能体)</span><span data-lang="en">(Sub-agents)</span></th>
-          <th scope="col"><a href="https://github.com/smtg-ai/claude-squad">Claude Squad</a></th>
-          <th scope="col"><a href="https://github.com/manaflow-ai/cmux">cmux</a></th>
-        </tr>
-      </thead>
-      <tbody>
-        <tr>
-          <th scope="row"><span data-lang="zh">它是啥？</span><span data-lang="en">What is it?</span></th>
-          <td class="us"><span class="k">Polter</span><span><span data-lang="zh">面向多 Agent 的 Vibe Studio (基于 Ghostty)</span><span data-lang="en">Agentic Vibe Studio (built on Ghostty)</span></span></td>
-          <td><span class="k">tmux</span><span><span data-lang="zh">终端复用器</span><span data-lang="en">Terminal multiplexer</span></span></td>
-          <td><span class="k">Claude Code</span><span><span data-lang="zh">Claude Code 会话内部功能</span><span data-lang="en">Feature inside one Claude Code session</span></span></td>
-          <td><span class="k">Claude Squad</span><span><span data-lang="zh">基于 tmux 和 git 工作区的 TUI</span><span data-lang="en">TUI using tmux and git worktrees</span></span></td>
-          <td><span class="k">cmux</span><span><span data-lang="zh">基于 Ghostty 的 macOS 终端</span><span data-lang="en">Ghostty-based macOS terminal</span></span></td>
-        </tr>
-        <tr>
-          <th scope="row"><span data-lang="zh">谁来监督 AI？</span><span data-lang="en">Who watches agents?</span></th>
-          <td class="us"><span class="k">Polter</span><span><span data-lang="zh">另一个 AI (总管)</span><span data-lang="en">Another AI (Supervisor)</span></span></td>
-          <td><span class="k">tmux</span><span><span data-lang="zh">你自己</span><span data-lang="en">You</span></span></td>
-          <td><span class="k">Claude Code</span><span><span data-lang="zh">父级会话</span><span data-lang="en">The parent AI session</span></span></td>
-          <td><span class="k">Claude Squad</span><span><span data-lang="zh">你，在同一个窗口里</span><span data-lang="en">You, in one window</span></span></td>
-          <td><span class="k">cmux</span><span><span data-lang="zh">你 (通过通知提示音)</span><span data-lang="en">You (via notifications)</span></span></td>
-        </tr>
-        <tr>
-          <th scope="row"><span data-lang="zh">工作节点是啥？</span><span data-lang="en">What is a worker?</span></th>
-          <td class="us"><span class="k">Polter</span><span><span data-lang="zh">终端里的独立会话</span><span data-lang="en">Independent session in a terminal tab</span></span></td>
-          <td><span class="k">tmux</span><span><span data-lang="zh">你在窗格里启动的任何东西</span><span data-lang="en">Whatever runs in a pane</span></span></td>
-          <td><span class="k">Claude Code</span><span><span data-lang="zh">父会话的子智能体</span><span data-lang="en">A sub-agent of the parent session</span></span></td>
-          <td><span class="k">Claude Squad</span><span><span data-lang="zh">自己工作区里的独立会话</span><span data-lang="en">Independent session in a git worktree</span></span></td>
-          <td><span class="k">cmux</span><span><span data-lang="zh">你在窗格里启动的任何东西</span><span data-lang="en">Whatever runs in a pane</span></span></td>
-        </tr>
-        <tr>
-          <th scope="row"><span data-lang="zh">画面不动时？</span><span data-lang="en">If it stops moving?</span></th>
-          <td class="us"><span class="k">Polter</span><span><span data-lang="zh">总管会被告知它发呆了多久</span><span data-lang="en">Supervisor is told how long it’s been idle</span></span></td>
-          <td><span class="k">tmux</span><span><span data-lang="zh">状态栏高亮并响铃 (需配置)</span><span data-lang="en">Bell rings (if configured)</span></span></td>
-          <td><span class="k">Claude Code</span><span>—</span></td>
-          <td><span class="k">Claude Squad</span><span>—</span></td>
-          <td><span class="k">cmux</span><span><span data-lang="zh">响铃 (当 agent 发信号时)</span><span data-lang="en">Notification rings</span></span></td>
-        </tr>
-        <tr>
-          <th scope="row"><span data-lang="zh">文件隔离？</span><span data-lang="en">File isolation?</span></th>
-          <td class="us"><span class="k">Polter</span><span><span data-lang="zh">无 (共享当前代码库)</span><span data-lang="en">None (they share your checkout)</span></span></td>
-          <td><span class="k">tmux</span><span><span data-lang="zh">无</span><span data-lang="en">None</span></span></td>
-          <td><span class="k">Claude Code</span><span><span data-lang="zh">父目录 (或按要求新建工作区)</span><span data-lang="en">Parent directory (or worktree if asked)</span></span></td>
-          <td><span class="k">Claude Squad</span><span><span data-lang="zh">每个智能体有独立的 git 工作区</span><span data-lang="en">Separate git worktree and branch each</span></span></td>
-          <td><span class="k">cmux</span><span><span data-lang="zh">无</span><span data-lang="en">None</span></span></td>
-        </tr>
-        <tr>
-          <th scope="row"><span data-lang="zh">支持平台</span><span data-lang="en">Platforms</span></th>
-          <td class="us"><span class="k">Polter</span><span>macOS, Windows</span></td>
-          <td><span class="k">tmux</span><span><span data-lang="zh">类 Unix 系统</span><span data-lang="en">Unix-like systems</span></span></td>
-          <td><span class="k">Claude Code</span><span><span data-lang="zh">能跑 Claude Code 的地方</span><span data-lang="en">Wherever Claude Code runs</span></span></td>
-          <td><span class="k">Claude Squad</span><span><span data-lang="zh">需要 tmux 和 <code>gh</code></span><span data-lang="en">Requires tmux and <code>gh</code></span></span></td>
-          <td><span class="k">cmux</span><span>macOS</span></td>
-        </tr>
-      </tbody>
-    </table>
-    <p class="lacks rv" data-lang="zh"><strong>Polter 没有的功能：</strong>它不会为工作节点提供独立的 worktree，也没有 cmux 那样的浏览器面板。如果你非常需要基于任务的文件隔离，Claude Squad 的架构是专门为你打造的。</p>
-    <p class="lacks rv" data-lang="en"><strong>What Polter does not have:</strong> it gives workers no worktree of their own, and it has no browser pane (which cmux has). If isolation per task is what you need, Claude Squad's model is the one built for it.</p>
   </div>
 </section>
 
@@ -1198,6 +1274,8 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
     <div class="head center rv">
       <h2 data-lang="zh">下载安装。</h2>
       <h2 data-lang="en">Download &amp; Install.</h2>
+      <p data-lang="zh">文档基准：<a href="https://github.com/Lugia123/polter/releases/tag/v0.11.2492">v0.11.2492</a>（76f9170f0）。实际资产以发布页为准。</p>
+      <p data-lang="en">Documentation baseline: <a href="https://github.com/Lugia123/polter/releases/tag/v0.11.2492">v0.11.2492</a> (76f9170f0). See release page for actual assets.</p>
       <div class="cta">
         <a class="btn btn-indigo" href="https://github.com/Lugia123/polter/releases/latest">
           <span data-lang="zh">点击此处下载最新版本</span><span data-lang="en">Download the latest release here</span></a>
@@ -1206,39 +1284,46 @@ if(!(window.matchMedia&&matchMedia('(prefers-reduced-motion: reduce)').matches))
     <div class="os">
       <article class="rv">
         <h3>macOS 13+</h3>
-        <code>Polter-*-macos-universal.zip</code>
+        <code>Polter-0.11.2492-macos-universal.zip</code>
         <p data-lang="zh">原生支持 Apple 芯片和 Intel。</p>
         <p data-lang="en">Apple Silicon and Intel supported.</p>
       </article>
       <article class="rv">
         <h3>Windows 10+</h3>
-        <code>Polter-*-windows-x64.zip</code>
-        <p data-lang="zh">x64。解压即用，无需安装，也不需要任何权限。</p>
-        <p data-lang="en">x64. Unzip and run, no installer and no permissions needed.</p>
+        <code>Polter-v0.11.2492-windows-x64.zip</code>
+        <p data-lang="zh">x64 便携版。完整解压后运行。</p>
+        <p data-lang="en">x64 portable archive. Extract all files before running.</p>
       </article>
       <article class="rv">
         <h3>Linux</h3>
-        <p data-lang="zh"><strong>无现成安装包。</strong>需从源码编译。（截图功能此版本暂未实现）。</p>
-        <p data-lang="en"><strong>No pre-built binary.</strong> You must build from source. (Screenshot feature not yet available).</p>
+        <p data-lang="zh"><strong>无现成安装包。</strong>需从源码编译。（GTK 不承诺与桌面正式版功能等同）。</p>
+        <p data-lang="en"><strong>No pre-built binary.</strong> You must build from source. (GTK is not feature-equivalent to the packaged desktop versions).</p>
       </article>
+    </div>
+    <div class="point">
+      <h3 data-lang="zh">发布归档 SHA-256</h3><h3 data-lang="en">Release archive SHA-256</h3>
+      <p>macOS: <code style="overflow-wrap:anywhere">68ce76fd7754d32ffcd582c9d2d387d54b2d88c9e61ea440b1607fddb58752f8</code></p>
+      <p>Windows: <code style="overflow-wrap:anywhere">e8b0c89215290f7536a56d32827c86414bd8f2ccc6e422adcd0eb02c7d82697e</code></p>
+      <p data-lang="zh">发布归档与此前记录的 GitHub 附件摘要一致，本次未独立联网重取资产。</p>
+      <p data-lang="en">The release archive matches the previously recorded GitHub attachment digests; this revision did not independently fetch the online assets.</p>
     </div>
     <div class="how">
       <article class="rv">
         <h3 data-lang="zh">macOS 用户必看</h3><h3 data-lang="en">For macOS users</h3>
-        <p data-lang="zh">目前的安装包没有签名，会被苹果 Gatekeeper 拦截。请打开终端，输入以下命令解除隔离：</p>
-        <p data-lang="en">The builds are currently unsigned, so Apple's Gatekeeper will block it. Run this in your terminal to allow it:</p>
-<pre>unzip Polter-*-macos-universal.zip
-xattr -dr com.apple.quarantine Polter.app
-mv Polter.app /Applications/</pre>
-        <p data-lang="zh"><strong>重要提示：</strong>请从“访达 (Finder)”或“程序坞 (Dock)”中双击打开 Polter，不要通过终端命令启动，以确保它能正确读取你 <code>PATH</code> 中的 AI 工具环境变量。</p>
-        <p data-lang="en"><strong>Important:</strong> open Polter from your Finder or Dock, not from the terminal, so it can correctly find your agent tools on your <code>PATH</code>.</p>
+        <p data-lang="zh">应用 ad-hoc 签名、未公证。先核对归档校验值，再解压并将 Polter.app 移入 Applications。仅对可信的已校验副本，若被系统阻止，可按发布说明移除隔离属性。</p>
+        <p data-lang="en">The app is ad-hoc signed, not notarized. Verify the archive before extraction and move Polter.app to Applications. Only for a trusted matching copy, if the OS blocks it, follow the release instructions to remove its quarantine attribute.</p>
+        <pre>shasum -a 256 Polter-0.11.2492-macos-universal.zip
+unzip Polter-0.11.2492-macos-universal.zip</pre>
+        <p data-lang="zh">安装并登录你使用的 AI CLI，在 Polter 中确认它可正常启动。</p>
+        <p data-lang="en">Install and sign in to your AI CLI, then check that it starts in Polter.</p>
       </article>
       <article class="rv">
         <h3 data-lang="zh">Windows 用户必看</h3><h3 data-lang="en">For Windows users</h3>
-        <p data-lang="zh">解压后直接运行 <code>polter-host.exe</code>，请把其他文件（DLL 和 share 文件夹）跟它放在同一个目录下。</p>
-        <p data-lang="en">Unzip the folder and run <code>polter-host.exe</code>. Keep all other files (like DLLs and <code>share/</code>) in the same folder.</p>
-        <p data-lang="zh">如果遇到 Windows SmartScreen 拦截，点击“详细信息 → 仍要运行”即可。</p>
-        <p data-lang="en">If Windows SmartScreen warns you, click “Run anyway”.</p>
+        <p data-lang="zh">解压后直接运行 <code>polter-host.exe</code>，请保留同目录 DLL、share 文件夹及 polter-cli.exe。</p>
+        <p data-lang="en">Unzip the folder and run <code>polter-host.exe</code>. Keep the DLLs, <code>share/</code> and <code>polter-cli.exe</code> alongside it.</p>
+        <pre>Get-FileHash .\Polter-v0.11.2492-windows-x64.zip -Algorithm SHA256</pre>
+        <p data-lang="zh">如 SmartScreen 提示，请先核对下载来源和版本，再决定是否运行。预览失败时检查 WebView2 Runtime 及包内文件。</p>
+        <p data-lang="en">If Windows SmartScreen warns you, verify the download source and version before deciding whether to run. For preview failures, check the WebView2 Runtime and bundled files.</p>
       </article>
     </div>
   </div>
@@ -1257,9 +1342,24 @@ mv Polter.app /Applications/</pre>
       <p data-lang="en">Three causes: the plugin is off, <code>claude</code> wasn't on your <code>PATH</code> when Polter started, or <code>poltergeist-register-mcp</code> is off. The registration points at whichever build started last.</p>
     </details>
     <details>
+      <summary><span data-lang="zh">为什么文件不能保存？</span><span data-lang="en">Why can't I save a file?</span></summary>
+      <p data-lang="zh">仅文本、Markdown 与符合条件的 CSV 支持确认式保存。只读、冲突、文件移动或格式限制会拒绝写入；检查拟变更，不要强行覆盖。</p>
+      <p data-lang="en">Only text, Markdown and eligible CSV support confirmed saving. Read-only files, conflicts, movement and format limits can refuse writing; inspect the proposed change rather than forcing overwrite.</p>
+    </details>
+    <details>
+      <summary><span data-lang="zh">怎样验收任务？</span><span data-lang="en">How do I accept a task?</span></summary>
+      <p data-lang="zh">查看任务正文与验收条件，检查派单、历史、频道汇报与实际成果。worker 报完成只是汇报，由总管检查后记录关闭结论。</p>
+      <p data-lang="en">Read requirements and acceptance criteria, inspect dispatch, history, channel reports and the result itself. Worker completion is a report; the supervisor reviews it and records the closure conclusion.</p>
+    </details>
+    <details>
+      <summary><span data-lang="zh">PDF 空白怎么办？</span><span data-lang="en">Why is my PDF blank?</span></summary>
+      <p data-lang="zh">PDF 使用系统网页视图，表现可能受 OS/运行时影响。如无法显示，使用普通阅读器并报告版本与平台。</p>
+      <p data-lang="en">PDF uses the system web viewer and can vary with OS/runtime. If it cannot render, use your usual viewer and report the release and platform.</p>
+    </details>
+    <details>
       <summary><span data-lang="zh">除了 Claude Code 还能用别的 AI 工具吗？</span><span data-lang="en">Does it work with other AI tools besides Claude Code?</span></summary>
-      <p data-lang="zh">服务端用的是标准 MCP 协议，任何 MCP 客户端都能接进来，自带了 7 个配置插件。但目前只针对 Claude Code 做了深度测试，其它工具请当作未测试对待。</p>
-      <p data-lang="en">The server uses standard MCP, so any MCP client can run it, and 7 provisioning plugins ship with it. However, we have only tested it deeply with Claude Code. Treat the rest as untested.</p>
+      <p data-lang="zh">服务端用的是标准 MCP 协议，任何 MCP 客户端都能接进来，提供 Claude Code、Codex、OpenCode 1.x/2.x、Antigravity 的适配插件，实际支持因版本而异。</p>
+      <p data-lang="en">The server uses standard MCP, so any MCP client can run it, with adapters for Claude Code, Codex, OpenCode 1.x/2.x and Antigravity; actual coverage varies by version.</p>
     </details>
     <details>
       <summary><span data-lang="zh">这不就是 tmux 吗？</span><span data-lang="en">Isn't this just tmux?</span></summary>
@@ -1273,8 +1373,8 @@ mv Polter.app /Applications/</pre>
     </details>
     <details>
       <summary><span data-lang="zh">它怎么知道 agent 卡住了？</span><span data-lang="en">How does it know an agent is stuck?</span></summary>
-      <p data-lang="zh">它并不知道。它只测量一件事——屏幕有多久没有发生变化——且不解析任何 CLI 的输出。到底是卡住了还是在思考，由总管自己来判断。</p>
-      <p data-lang="en">It doesn't. It measures one thing—how long a screen has been unchanged—and parses no CLI's output. Whether that means it's stuck or just thinking is the supervisor's call.</p>
+      <p data-lang="zh">它综合屏幕静止时长、工具静默和适配器 hooks 等线索。到底是卡住了还是在思考，由总管判断。</p>
+      <p data-lang="en">It reports screen inactivity, tool silence and adapter hook signals. Whether that means a stall or thinking remains the supervisor's call.</p>
     </details>
     <details>
       <summary><span data-lang="zh">这个项目和 Poltergeist 有关系吗？</span><span data-lang="en">Is this related to Poltergeist?</span></summary>
@@ -1314,6 +1414,11 @@ mv Polter.app /Applications/</pre>
     <span>Polter</span>
     <span>MIT</span>
     <a href="https://github.com/Lugia123/polter">GitHub</a>
+    <a href="llms.txt">llms.txt</a>
+    <a data-lang="zh" href="https://github.com/Lugia123/polter/blob/main/README_CN.md">中文使用指南</a>
+    <a data-lang="zh" href="https://github.com/Lugia123/polter/blob/main/SECURITY_CN.md">安全使用</a>
+    <a data-lang="en" href="https://github.com/Lugia123/polter/blob/main/README.md">English user guide</a>
+    <a data-lang="en" href="https://github.com/Lugia123/polter/blob/main/SECURITY.md">Safe use</a>
     <a href="mailto:xugf@bestfunc.com">xugf@bestfunc.com</a>
     <span class="r" data-lang="zh">本项目不隶属于 Ghostty 官方。</span>
     <span class="r" data-lang="en">This project is not affiliated with the Ghostty project.</span>
@@ -1339,8 +1444,8 @@ mv Polter.app /Applications/</pre>
     html.lang=l;
     langBtn.textContent=(l==='zh'?'EN':'中文');
     document.title=(l==='zh'
-      ?'Polter — 让一个 Claude Code 会话去管另外几个'
-      :'Polter — Put one Claude Code session in charge of the others');
+      ?'Polter — 本地多智能体终端工作台'
+      :'Polter — Local multi-agent terminal workspace');
     var src='polter-'+l+'.mp4';
     if(v.getAttribute('src')!==src){
       v.poster='poster-'+l+'.jpg';

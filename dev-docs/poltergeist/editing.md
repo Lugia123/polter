@@ -1,5 +1,9 @@
 # 编辑：代码/文本的显示、修改与写盘（#3493）
 
+> **v0.11.2492 静态复核：** `confirmSave` 已见 edit-text/page/index.html、mac PreviewBridge.swift、Windows preview_page.rs；公共文件 RPC 为宿主接口，`offeredAsTool` 排除 files_*，不会列入 agent 的 MCP 工具表。保留 #3493 交付边界，未真机验收。 **发布态：** edit-text、view-markdown、view-csv 的实际 manifest 均为 edits=true；三者都有 propose/confirmSave 路径，后两者是页面内源文/单元格编辑。view-doc（.docx/.docm）、view-image、view-sheet 均未声明 edits，保持只读。不要照 GhosttyResources.zig 中早期 CSV “read-only” 注释判定能力；以 manifest 和实际桥为准。
+
+正常宿主预览由 `rpc.zig:openPreview` 按获胜插件的 edits 绑定票；独立 Tickets.open 默认只读。can_edit（票与插件能力）和 editable（文件可编辑性）同时成立才展示编辑；Text.edit_limit=1 MiB。Tickets.propose 拒绝只读、不可编辑或 stale_base；commit 重新检查磁盘，改变则返回 changed/新 proposal 而不是覆盖，宿主 `PreviewSave.swift` / `preview_page.rs` 负责用户确认。files_* RPC 不出现在 agent MCP 工具面。
+
 这一页说的是**已经有代码**的那一半，以及它和两个宿主、`view-markdown` 的边界。
 任务号：3493（基础设施），设计来源是 `polter-artifacts/2140/v2/EDITING.md` 与
 `polter-artifacts/2145/PLAN.md` §1.2、§2.2、§3.2、PL1。

@@ -1,5 +1,7 @@
 # Tab 合并与状态标记
 
+> **v0.11.2492 版本注：** 第一轮原来的 per-tab 颜色范本已被 per-pane 颜色取代（任务 1699）：`macos/Sources/Features/Terminal/PaneColor.swift`，值与 `ghostty_poltergeist_pane_color_e` 一致。总管未指定颜色时显示 purple；旧 `TerminalTabColor.swift` 的段落是历史机制说明。
+
 > 最后更新对应的 git commit：`908f55b1f`（工作模式换成「按住」这一轮改动尚在工作树里，未提交）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 > 状态：**已实现**（S4）。判定在 `src/poltergeist/Bus.zig` 的 `TabMark` 与 `tabMark`，写入在 `src/Surface.zig` 的 `updatePoltergeistTabMark`，刷新在 `src/App.zig` 的 `refreshPoltergeistTabs`。

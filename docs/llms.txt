@@ -1,21 +1,27 @@
 # Polter
 
-> Polter is a terminal for macOS and Windows, built on Ghostty, in which one Claude Code session supervises the coding agents running in your other tabs: it reads their screens, types into them, and is told how long each has been still.
+> A local multi-agent terminal workspace built on Ghostty. Independent terminal agents coordinate through a supervisor, persistent task records and group chat.
 
-Polter is not a sub-agent framework: workers are independent terminal sessions, and their output is written to disk line by line. It needs no account and sends nothing to the cloud; data lives under `$XDG_STATE_HOME/polter/`. It is not affiliated with the Ghostty project, with `steipete/poltergeist`, with Polter Finance, or with polter.io.
+Documentation baseline: v0.11.2492 (76f9170f0). macOS and Windows are the packaged desktop platforms; Linux GTK is source-only and not feature-equivalent. Polter's state is local, but external AI CLIs and plugins may use their own network services.
+
+Features include task dispatch and squad templates, role-based CLI launches, Git worktrees, group workdirs, file browsing, Markdown/CSV editing and confirmed text saves; read-only XLSX/DOCX, native PDF viewer (macOS final rendering not individually verified), project layout restoration, resource statistics and screenshot annotation. The packaged Windows release was verified on a real machine for GUI region capture, rectangle annotation, PNG export and its JSON sidecar; the full screenshot tool set and platform parity have not been verified item by item. Screen inactivity and hooks are signals, not a guarantee that a task is stuck or finished.
 
 ## Docs
 
-- [README (English)](https://github.com/Lugia123/polter/blob/main/README.md): what it is, features, install, quick start, comparisons, FAQ
-- [README (中文)](https://github.com/Lugia123/polter/blob/main/README_CN.md): 中文说明
-- [MCP terminal control](https://github.com/Lugia123/polter/blob/main/docs/mcp-terminal-control.md): the MCP tools that read and drive terminals
-- [Demo video and site](https://lugia123.github.io/polter/): the 80-second film
+- [English README](https://github.com/Lugia123/polter/blob/main/README.md)
+- [中文 README](https://github.com/Lugia123/polter/blob/main/README_CN.md)
+- [MCP terminal control](https://github.com/Lugia123/polter/blob/main/docs/mcp-terminal-control.md)
+- [MCP 终端控制](https://github.com/Lugia123/polter/blob/main/docs/mcp-terminal-control_CN.md)
+- [Security and safe use](https://github.com/Lugia123/polter/blob/main/SECURITY.md)
+- [安全使用](https://github.com/Lugia123/polter/blob/main/SECURITY_CN.md)
+- [Website and historical demo](https://lugia123.github.io/polter/)
 
 ## Download
 
-- [Latest release](https://github.com/Lugia123/polter/releases/latest): macOS 13+ (universal zip) and Windows 10+ (x64 zip, no installer)
+- [v0.11.2492](https://github.com/Lugia123/polter/releases/tag/v0.11.2492): macOS 13+ universal (Polter-0.11.2492-macos-universal.zip; ad-hoc signed, not notarized) and Windows 10+ x64 portable (Polter-v0.11.2492-windows-x64.zip); SHA-256 digests and details in README.
+- [Latest release](https://github.com/Lugia123/polter/releases/latest)
 
 ## Optional
 
-- [Issues](https://github.com/Lugia123/polter/issues): bugs and feature requests
-- [Developer docs](https://github.com/Lugia123/polter/blob/main/dev-docs/README.md): build instructions and design notes
+- [Issues](https://github.com/Lugia123/polter/issues)
+- [Developer docs](https://github.com/Lugia123/polter/blob/main/dev-docs/README.md)

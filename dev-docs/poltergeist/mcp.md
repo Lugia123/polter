@@ -1,5 +1,7 @@
 # Poltergeist MCP 工具面与 Skill 体系
 
+> **v0.11.2492（`76f9170f0`）现行入口：** [MCP 双语参考（中文）](../../docs/mcp-terminal-control_CN.md)、[English](../../docs/mcp-terminal-control.md)。当前注册 85 项、RPC 97 项；`offeredAsTool` 排除其中 12 项。下面保留 S2 的接口设计及历次补记，不作为完整的现行 schema/数量清单。工具面按角色过滤，授权仍由 `rpc.zig:authorize` 决定。
+
 > 最后更新对应的 git commit：`eaf10edef`（可达性规则改写与 `terminal_key` 这一轮改动尚在工作树里，未提交）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 > 状态：**已实现**（S2）。工具面在 `src/poltergeist/rpc.zig`，线协议在 `wire.zig`，socket 与 token 在 `Server.zig`，sidecar 在 `src/cli/mcp.zig`，Skill 体系在 `skill.zig` 与 `skills/`。**本章若与代码不一致，以代码为准**：下面几节是设计推导，实现与它的出入记在各节的「实现与本章的出入」里。

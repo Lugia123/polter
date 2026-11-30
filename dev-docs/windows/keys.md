@@ -1,5 +1,7 @@
 # Windows 上按键实际去了哪里
 
+> **v0.11.2492 版本注：** 当前宿主分派入口仍为 keys.rs:handle_key_message/accelerator，核心默认键位查 Config.zig:Keybinds.init。下文标日期的真机读数不是本次重新验证；新键位先按当前源表与菜单实际入口核对。 当前 `accelerator` 只剩三条 (Ctrl+Shift+M → toggle_maximize、D → new_split:right、Z → toggle_split_zoom)，equalize_splits 已移核心；Cargo 目标仍名 polter-host，而随发行包的程序名和测试构建名称可能不同，按实际 exe 路径识别。
+
 真机调试很贵。这份文件的目的是让**大部分需求根本不必碰 GUI**，以及在必须碰的时候，
 按键而不是点坐标。
 
@@ -1125,11 +1127,11 @@ mac 侧是在同一个提交上、走宿主走的同一条路（`Binding.Action.
    `composing=Some(false)`**。不是 false 就别往下走 —— 后面每一格都会作废。
 3. 依次 `key("ctrl+shift+m")`、`key("ctrl+shift+d")`、`key("ctrl+shift+z")`、
    `key("ctrl+shift+=")`，每次之间 `wait_stable`。
-4. 读日志，**用 PowerShell 而不是 `findstr`**：
+4. 读日志，**用 PowerShell 而不是 `findstr`**（先将实际日志文件路径赋给 `$logPath`）：
 
    ```powershell
-   Select-String -Path <日志> -SimpleMatch 'host accelerator'
-   Select-String -Path <日志> -SimpleMatch '[key]'
+   Select-String -Path $logPath -SimpleMatch 'host accelerator'
+   Select-String -Path $logPath -SimpleMatch '[key]'
    ```
 
    **`findstr /c:"host accelerator"` 在这里不成立**：带空格的串外层引号会被剥掉，

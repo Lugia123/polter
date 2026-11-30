@@ -1,5 +1,9 @@
 # Development Preview Manual
 
+> Current product names: `src/build/exe_name.zig` defines `polter`; `src/build/bundle_id.zig` defines the application bundle ID; `GhosttyXcodebuild.zig` and Xcode project settings use `Polter.app/Contents/MacOS/polter`. The Xcode scheme/target, C ABI, shell-integration and resource directory still retain upstream Ghostty names. Systemd unit names are installation/session dependent; the journal command is a matching filter, not a guarantee that a unit exists.
+
+> **v0.11.2492 command policy (see `AGENTS.md`):** everyday work uses filtered tests via `tools/zig-test-watchdog`, with `--summary all` and a `-Dtest-filter=zz-nothing` baseline. On macOS run every build/test at background priority using `taskpolicy -b nice -n 19`, Zig with `-j4`, Cargo with `CARGO_BUILD_JOBS=4`. Shared-tree builds need exclusive access; large builds belong to designated platform test workers. Full release testing uses `tools/pre-push-full-test`. See [Windows development](../windows/development.md). Existing example readings are historical, not fresh tests of this version.
+
 > Last updated against git commit: `f81dcadc8`
 > (`f81dcadc82ea2afdcf2dc92929037701122f05b5`, 2026-08-14)
 > How to check: `git log -1 --format='%H %h %ad %s'`
@@ -7,6 +11,13 @@
 > English translation of [`../preview-manual.md`](../preview-manual.md), which
 > is the original and wins if the two disagree. Terminology follows
 > [`GLOSSARY.md`](GLOSSARY.md).
+
+Example filtered tests on macOS (replace the filter with the actual test name; command form checked, these builds were not run for this audit):
+
+```sh
+taskpolicy -b nice -n 19 tools/zig-test-watchdog -- zig build test -j4 -Dtest-filter=zz-nothing --summary all
+taskpolicy -b nice -n 19 tools/zig-test-watchdog -- zig build test -j4 -Dtest-filter=3499 --summary all
+```
 
 ## What this document covers
 
@@ -174,7 +185,7 @@ installed on the system.
 
 Where the products and resources land:
 
-- The executable, `zig-out/bin/ghostty` (the name is defined at
+- The executable, `zig-out/bin/polter` (the name is defined at
   `src/build/GhosttyExe.zig:15`, installed at `:27`).
 - `zig-out/share/ghostty/shell-integration`
   (`src/build/GhosttyResources.zig:117-124`).
@@ -195,7 +206,7 @@ zig build run -- --font-size=20
 ### macOS: zig build run works too
 
 ```sh
-zig build run
+taskpolicy -b nice -n 19 zig build run -j4
 ```
 
 On macOS this command takes an entirely different branch. Hop by hop:
@@ -215,7 +226,7 @@ On macOS this command takes an entirely different branch. Hop by hop:
 5. PlistBuddy writes `Add :NSQuitAlwaysKeepsWindows bool false` into the app's
    `Info.plist` (`:132-137`).
 6. It then executes
-   `macos/build/<configuration>/Ghostty.app/Contents/MacOS/ghostty` directly
+   `macos/build/<configuration>/Polter.app/Contents/MacOS/polter` directly
    (path assembly at `:52`, execution at `:145-148`).
 7. It forces `GHOSTTY_LOG=stderr,macos` (`:156`) and
    `GHOSTTY_MAC_LAUNCH_SOURCE=zig_run` (`:159`), and passes through anything
@@ -229,11 +240,11 @@ least-effort way to preview a change. There is no need to open a separate
 ### macOS: the two-stage build, for Swift-only changes or a complete app
 
 ```sh
-zig build -Demit-macos-app=false
+taskpolicy -b nice -n 19 zig build -j4 -Demit-macos-app=false
 ```
 
 ```sh
-macos/build.nu --scheme Ghostty --configuration Debug --action build
+taskpolicy -b nice -n 19 macos/build.nu --scheme Ghostty --configuration Debug --action build
 ```
 
 Sources: the first is from `AGENTS.md:7-10` and `macos/AGENTS.md:4-6`; the
@@ -242,15 +253,15 @@ three arguments to the second have their defaults defined at
 `--configuration` takes `Debug`, `Release` or `ReleaseLocal`), and the usage is
 at `macos/AGENTS.md:9`.
 
-The product is `macos/build/<configuration>/Ghostty.app` — for example
-`macos/build/Debug/Ghostty.app` (`macos/AGENTS.md:10`; `SYMROOT` is set at
+The product is `macos/build/<configuration>/Polter.app` — for example
+`macos/build/Debug/Polter.app` (`GhosttyXcodebuild.zig` and Xcode project; `SYMROOT` is set at
 `macos/build.nu:12` and `macos/build.nu:29`). Launch it with the macOS `open`
 command. That command is not itself documented anywhere in this repository; the
-usage text at `src/main_ghostty.zig:86-87` shows the `open -na Ghostty.app`
+usage text at `src/main_ghostty.zig:86-87` shows the `open -na Polter.app`
 form:
 
 ```sh
-open macos/build/Debug/Ghostty.app
+open macos/build/Debug/Polter.app
 ```
 
 Why not type `xcodebuild` yourself: `macos/AGENTS.md:7-8` requires `build.nu`.
@@ -263,6 +274,9 @@ this has to be run outside" (`.github/workflows/test.yml:1158-1160`).
 
 The intermediate product is `macos/GhosttyKit.xcframework`
 (`src/build/GhosttyXCFramework.zig:40-41`).
+
+
+App builds above belong to the designated macOS platform test worker with exclusive tree access; routine development uses the targeted tests above.
 
 ### libghostty-vt
 
@@ -308,8 +322,8 @@ Where you changed something, and what to run:
 | Changed         | Command                            | Product                                    |
 | --------------- | ---------------------------------- | ------------------------------------------ |
 | `src/` core     | `zig build -Demit-macos-app=false` | `zig-out/`, `macos/GhosttyKit.xcframework` |
-| `macos/` Swift  | `macos/build.nu`                   | `macos/build/Debug/Ghostty.app`            |
-| `src/apprt/gtk` | `zig build run` (on Linux/FreeBSD) | `zig-out/bin/ghostty`                      |
+| `macos/` Swift  | `macos/build.nu`                   | `macos/build/Debug/Polter.app`            |
+| `src/apprt/gtk` | `zig build run` (on Linux/FreeBSD) | `zig-out/bin/polter`                      |
 | `src/terminal`  | `zig build -Demit-lib-vt`          | `libghostty-vt.a` and friends              |
 | `src/build`     | `zig build`                        | depends on which step you touched          |
 
@@ -424,14 +438,15 @@ disabled so it cannot contaminate the output (`src/global.zig:141`).
 - The macOS unified log:
 
 ```sh
-sudo log stream --level debug --predicate 'subsystem=="com.mitchellh.ghostty"'
+bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' /Applications/Polter.app/Contents/Info.plist)
+sudo log stream --level debug --predicate "subsystem==\"$bundle_id\""
 ```
 
 - A Linux systemd user service (the unit template is
   `dist/linux/systemd.service.in`):
 
 ```sh
-journalctl --user --unit app-com.mitchellh.ghostty.service
+journalctl --user --unit 'app-*polter*.service'
 ```
 
 As already noted, starting with `zig build run` on macOS already forces
@@ -464,8 +479,12 @@ inspect and modify terminal state (`src/inspector/AGENTS.md:3-5`).
 
 ## Testing
 
+Current build.zig also exposes test-build (compile the full suite without running it; a nonempty -Dtest-filter is refused), test-lib-vt-build (compile VT tests), and test-lib-vt-schema. Compiling is not running assertions. Full-suite compilation belongs to designated platform test workers, not everyday development.
+
+
+
 ```sh
-zig build test -Dtest-filter=<test name>
+taskpolicy -b nice -n 19 tools/zig-test-watchdog -- zig build test -j4 -Dtest-filter="3499" --summary all
 ```
 
 Source: the step is declared at `build.zig:67`. `AGENTS.md:11-14` explicitly
@@ -477,23 +496,25 @@ The test executable is called `ghostty-test` and is built with a baseline CPU
 target, `.Debug`, and `use_llvm = true` (`build.zig:344-357`); the comment
 notes that leaving `use_llvm` off crashes on x86_64.
 
-**macOS trap**: without `-Dtest-filter`, `zig build test` also pulls in an
+**macOS trap**: when the macOS app/xcframework build branch is enabled and no `-Dtest-filter` is set, `zig build test` also pulls in an
 xctest dependency (`build.zig:292-295`) and goes off to run
 `xcodebuild test -scheme Ghostty -skip-testing GhosttyUITests`
 (`src/build/GhosttyXcodebuild.zig:103-108`). To run only the Zig unit tests,
 pass an empty filter, which is exactly what CI does
 (`.github/workflows/test.yml:1246-1248`):
 
-```sh
+```text
 zig build test -Dtest-filter=""
 ```
+
+This is a historical CI example that selects the full Zig suite, **not an everyday targeted-test command**; follow the repository AGENTS.md release or platform-test workflow.
 
 libghostty-vt has its own test step, which runs the two modules `mod.vt` and
 `mod.vt_c` (`build.zig:68-71`, `:325-338`). Prefer it when the change lands in
 a libghostty-vt file (`AGENTS.md:23-24`):
 
 ```sh
-zig build test-lib-vt -Dtest-filter=<filter>
+taskpolicy -b nice -n 19 tools/zig-test-watchdog -- zig build test-lib-vt -j4 -Dtest-filter="get wrap" --summary all
 ```
 
 The Swift unit tests on the macOS side (`macos/AGENTS.md:11`). When the action
@@ -501,7 +522,7 @@ is `test` the script appends `-skip-testing GhosttyUITests` automatically,
 because the UI tests need special permissions (`macos/build.nu:14-20`):
 
 ```sh
-macos/build.nu --action test
+taskpolicy -b nice -n 19 macos/build.nu --action test
 ```
 
 Some slow tests are gated behind an environment variable — the exhaustive LZ4
@@ -719,12 +740,12 @@ The rest:
   startup (`src/main_ghostty.zig:61-65`). Never measure performance on a debug
   build; performance work is always `-Doptimize=ReleaseFast`
   (`src/benchmark/AGENTS.md:36-38`).
-- **`zig-out/bin/ghostty` is not the terminal on macOS** — `app_runtime`
+- **`zig-out/bin/polter` is not the terminal on macOS** — `app_runtime`
   defaults to `.none` (`src/apprt/runtime.zig:20-23`), so running it directly
-  prints `Usage: ghostty +<action> [flags]` and a block of explanation, then
+  prints `Usage: polter +<action> [flags]` and a block of explanation, then
   `exit(0)` (`src/main_ghostty.zig:77-96`). The real terminal is in
-  `Ghostty.app`, and the command line form given in that explanation is
-  `open -na Ghostty.app --args --foo=bar --baz=qux`
+  `Polter.app`, and the command line form given in that explanation is
+  `open -na Polter.app --args --foo=bar --baz=qux`
   (`src/main_ghostty.zig:86-87`).
 - **You changed `src/` and the macOS app behaves the same** — you forgot to run
   `zig build -Demit-macos-app=false` first to refresh

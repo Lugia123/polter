@@ -1,5 +1,7 @@
 # 设置窗口：角色、项目、插件合进一个窗口
 
+> **版本注（v0.11.2492）：** 下面开头的占位窗与旧文件是 2026-09-28 设计快照，不是当前界面状态。现版 mac 设置入口有 `macos/Sources/Features/Settings/SettingsWindow.swift` 与 `SettingsRootView.swift`；Windows 见 `windows/host/src/settings_win.rs` 及 `general_ui.rs`，规则层 `windows/settings-shell/`。保留各轮规格；未对本版界面逐项真机验收。
+
 > 状态：设计已定（2026-09-28），开发中。本文是 mac 与 Windows **共用的一份规格**，
 > 两边实现都以这里为准；两边有出入时，先改这份文档，再改代码。
 

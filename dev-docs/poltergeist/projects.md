@@ -1,5 +1,7 @@
 # 群与项目：一一绑定，以及两端怎么说话
 
+> **v0.11.2492 版本注：** 下面的「mac 尚未进主线」是 #1490/#1496 当时状态。当前 mac 宿主已有 `macos/Sources/Features/Projects/ProjectLink.swift` 解析 `project_orders`，核心 `src/App.zig:projectsWork` 组装输入。此处只证明源码接线存在，不升级当时的真机验收结论。
+
 > 状态：**核心与契约做完并有测试（任务 #1490）。Windows 宿主接了（任务 #1496，`dev-docs/windows/projects.md`：
 > 规则有测试、接线只编译过、没在真机上跑过）；mac 宿主的这一半还没进主线。** 宿主不发 `projects` 之前，核心对
 > 项目是「不知道」，什么都不自动做。
@@ -73,7 +75,7 @@
 
 另外三句：
 
-```json
+```jsonl
 {"act":"project_failed","name":"web-app","why":"not_found"}
 {"act":"project_remove","terminal":"0x…b2"}
 {"act":"project_rename","from":"web-app","to":"storefront"}
@@ -92,7 +94,7 @@
 
 也不加新的动作。快照多了：
 
-```json
+```text
 "projects_known": true,
 "project_orders": [
   {"order":"open",     "project":"web-app","group":"web-app","to":null,"terminal":null},
@@ -130,7 +132,7 @@
 
 每个群的行上多了 `project`：
 
-```json
+```text
 "project": {"tie":"bound","name":"web-app","pages":3,"open":false,"start":"project","why":"none"}
 ```
 
@@ -209,7 +211,7 @@
 
 **每一格里是谁**：快照 `terminals[]` 每项多了
 
-```json
+```text
 "who": {"is":"agent","role":"dev-worker","cli":"claude-code","session":"…","worker_of":"0x…a1"}
 ```
 

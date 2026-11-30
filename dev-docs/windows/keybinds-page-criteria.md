@@ -3,7 +3,7 @@
 这一页是**只读清单**：`class=PolterKeybinds` 的窗口，一个 `ControlType=List` 的根
 （`AutomationId=keybinds-list`），底下每个动作一个 `ListItem`。实现在
 `windows/host/src/uia.rs` 的 `KeybindsRoot` / `KeybindsItem`，几何和行数据由
-`windows/host/src/settings_ui.rs` 的 `kb_row_rect_at` / `kb_row_count` /
+`windows/host/src/general_ui.rs` 的 `kb_row_rect`（内部调用规则层 `kb_row_rect_at`）/ `kb_row_count` /
 `kb_row` 发布。
 
 ⚠️ **这份判据原来只活在群消息里**（`windows-port`，log_seq 2252）。同一个晚上已经

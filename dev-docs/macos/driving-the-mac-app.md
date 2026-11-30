@@ -11,7 +11,7 @@ structure, and clicks one of its menu items. Everything below was measured on
 **macOS 26.5.1 (25F80)** on 2026-09-18; where something was *not* measured
 this document says so rather than guessing.
 
-```sh
+```text
 tools/mac-drive.sh <pid> shot <out.png>
 tools/mac-drive.sh <pid> tree [<menu-bar-item>]
 tools/mac-drive.sh <pid> click <menu-bar-item> <menu-item>

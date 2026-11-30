@@ -1,5 +1,7 @@
 # Windows 可访问性（UI Automation）
 
+> **v0.11.2492 静态复核：** 旧首段「Windows 一样都没有」是实现前的需求背景；现有 uia.rs 的 provider、read_viewport、runtime_id 与 main.rs 的 WM_GETOBJECT 接线。旧自动化判据维持证据边界，不推导 Narrator/NVDA 已验证。
+
 macOS 有 AppKit 的可访问性，Linux 有 ATK，**Windows 版一样都没有**。这不是少了一个
 锦上添花的功能：它意味着**屏幕阅读器读不了这个终端**。这一篇记这块补上了什么、
 没补上什么、以及怎么从外部证明它成立。
@@ -227,7 +229,7 @@ powershell.exe -File windows\tools\uia-tree-dump.ps1 -Mode concurrent
 这条是付过代价的。`6d1ad109e` 里一次**只改注释**的提交让 `uia-tree-dump.ps1` **整个解析不过**（15 个语法错，任何模式都跑不了），而提交前做过检查：块注释配对、大括号平衡，两项都是脚本核的、都绿。
 
 **它们在构造上看不见这一类错。** 它们数符号，而这是上下文相关的：
-```powershell
+```text
 $x = @{ Type = $e.Name -replace '^A\.', '' }               # 0 错
 $s.Add([pscustomobject]@{ Type = $e.Name -replace ... })    # 5 错
 $s.Add([pscustomobject]@{ Type = ($e.Name -replace ...) })  # 0 错

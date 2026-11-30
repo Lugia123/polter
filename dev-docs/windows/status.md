@@ -1,5 +1,7 @@
 # Windows 移植 · 当前状态
 
+> **版本注（v0.11.2492）：** 下文各日期真机读数仅证明当时构建，不是本次版本重新验证结果；最新任务记录 v2 的共享键/参数见 [契约](../poltergeist/task-records-v2-contract.md)。平台实现以本版宿主源码和实际运行结果为准。
+
 > ⚠️ **本篇里出现的宿主命令行 flag（`--selftest`、`--striptest`、`--selfresize`、
 > `--panic-test`、`--qttest`、`--clock`、`--draw-on-paint`、`--ops-delay`、
 > `--menu-selftest`、`--write-settings-fixture`、`--write-project-fixture`）都是改名前的写法。**

@@ -1,5 +1,7 @@
 # 渲染管线与字体栈
 
+> **版本注（v0.11.2492）：** 本文继承层的模块计数/行号属于下列历史提交；当前后端分派入口 src/renderer.zig:Renderer，导出 Metal/OpenGL/WebGL，后端选择以 src/renderer/backend.zig 和构建配置为准；旧渲染读数未复测。
+
 > 最后更新对应的 git commit：`f81dcadc8`（`f81dcadc82ea2afdcf2dc92929037701122f05b5`，2026-08-14）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 

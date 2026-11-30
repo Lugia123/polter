@@ -4,132 +4,189 @@ This page is for developers who want to know where the edges of Polter's MCP sur
 
 Polter is a terminal with an MCP server built in. An agent running in one tab connects to it and can read other terminals' screens, type into them, press keys, open new tabs, post in a group chat and hand out tasks. Every tool name and parameter name below was copied from the source. Each section ends with where it came from.
 
-Checked against product-repo commit `42addcf` (read 2026-10-11, clean working tree). The surface still moves, so treat `src/cli/mcp.zig` at your commit as the authority.
+Checked against commit `76f9170f0` (v0.11.2492). Source code and the runtime tool list are authoritative.
 
 ## The short version
 
 - A terminal with no mark on it can be read, typed into and sent keys by anyone. A marked one (it is a supervisor, or somebody is watching it) is reachable only by a supervisor. One the user has shielded is reachable by nobody, supervisors included.
 - Arranging the work belongs to the supervisor: opening terminals, making groups, assigning tasks, choosing what to watch.
 - Polter reports how long a screen has been still. Whether that means stuck is a call it leaves to the supervisor reading the number.
-- When another terminal stops on a permission prompt, a supervisor can by default answer it only in terminals it opened itself. For any other terminal the user has to switch that on, per terminal, from that terminal's right-click menu. No tool can flip the switch.
-- Only tested on Claude Code. The server is standard MCP and other clients should connect, but none of them has been tested.
+- The permission-prompt switch defaults to on for every terminal; per-terminal user settings override the global setting. Supervisor standing and target reach checks still apply. No agent tool changes this switch.
+- MCP clients and CLI adapters are separate: see Connecting for the implemented adapters; source support is not a live compatibility test.
 
 ## The tools
 
-The `tools` table in `src/cli/mcp.zig` has 60 entries at this commit. The `Method` enum in `src/poltergeist/rpc.zig` has 63. The extra three (`agent_event`, `persona_slot`, `persona_wait`) exist for other processes, and `offeredAsTool` keeps them out of the tool list, so an agent never sees them.
+This version registers 85 MCP tools; another 12 RPC methods are not offered as MCP tools: `persona_slot`, `persona_wait`, `session_file`, `agent_event`, `hook_context`, `file_guard`, `files_open`, `files_resolve`, `files_list`, `files_propose`, `files_commit`, `files_close`.
 
-The "Who" column comes from `requiresSupervisor` in `rpc.zig`. "Any terminal" only means the method doesn't need supervisor standing. Whether the target lets you touch it is a separate check, covered in the next section. A trailing `?` marks an optional parameter.
+The table follows the `tools` schemas in `src/cli/mcp.zig` and `requiresSupervisor` / `offeredAsTool` in `src/poltergeist/rpc.zig`; the `notify_user` schema comes from `notify.zig`. A ? denotes a field not required by the schema; conditional requirements and value ranges still apply. Any terminal means no supervisor standing required, not unconditional visibility or authority: role filtering, target and group scope, and host support still apply.
 
-### terminal_*: seeing and driving terminals
+### Terminal operations
 
-| Tool | Parameters | Returns | Who |
+| Tool | Parameters | Purpose / return | Who |
 | --- | --- | --- | --- |
-| `terminal_list` | none | One row per terminal: `cwd`, `title`, `role`, `shielded`, `held`, `window`, `tab`, `agent`. Watched terminals also get `quiet_ms`, `rounds`, `sampling`. Terminals that have called a tool also get `call_silent_ms` | Any terminal |
-| `terminal_read` | `id` | The text on that terminal's visible screen. No scrollback | Any terminal |
-| `terminal_turn` | `id` | The full answer the agent there ended its last turn with (`turn.text`, up to 16 KB kept) plus its `agent` state. `turn` is null for a terminal without hooks | Any terminal |
-| `terminal_send` | `id`, `text`, `submit?` | Success or a refusal code. `submit` defaults to true and presses return after the text | Any terminal |
-| `terminal_key` | `id`, `key` | Success or a refusal code. `key` is written the way a config file writes a keybinding trigger: `ctrl+c`, `escape` | Any terminal |
-| `terminal_keys` | none | The modifier and key names `terminal_key` accepts | Any terminal |
-| `terminal_action` | `id`, `action` | Success or a refusal code. `action` is a keybinding action: `new_tab`, `close_surface`, `new_split:right` | Any terminal |
-| `terminal_actions` | none | Every action `terminal_action` takes, and which want a value after the colon | Any terminal |
-| `terminal_answer_prompt` | `id`, `choice?`, `state_at_ms?`, `event_at_ms?` | Success, `AuthoriseOff`, or `PromptGone`. `choice` counts down from the highlighted option, default 1. With the two moments from `terminal_list` (both or neither), no key is sent unless the prompt you saw is still the one there | Supervisor only, and the target's authorise switch must be on (it is, unless the user turned it off) |
-| `terminal_open` | `cwd`, `watch?`, `place?` | `placed` (split or tab) and `watch` (not_asked / watching / refused). Carries `id` when the terminal is ready. A split carries `pending: true` and no `id` | Supervisor only |
-| `terminal_layout` | `id`, `layout` | The resulting layout tree with a terminal id in every cell. Answers `Unsupported` on Linux | Supervisor only |
-| `terminal_capabilities` | `id` | That terminal's `role`, `started`, `cli`, `polter` and `standing` (which includes `watched_by`, `may_authorise`, `shielded`, `held`) | Supervisor only |
+| `terminal_list` | None | Terminal inventory and observed state | Any terminal |
+| `terminal_turn` | `id`: string | Last completed agent turn and agent state | Any terminal |
+| `terminal_read` | `id`: string | Visible screen text | Any terminal |
+| `terminal_send` | `id`: string, `text`: string, `submit`?: boolean | Submit text; report success or refusal | Any terminal |
+| `terminal_capabilities` | `id`: string | Target role and effective capabilities | Supervisor |
+| `terminal_limits` | `id`: string, `limits`: object | Set or clear resource limits | Supervisor |
+| `terminal_open` | `cwd`: string, `watch`?: boolean, `place`?: string, `worktree`?: string, `limits`?: object | Open shell; report placement and readiness | Supervisor |
+| `terminal_action` | `id`: string, `action`: string | Perform named binding action | Any terminal |
+| `terminal_actions` | None | Catalogue allowed actions | Any terminal |
+| `terminal_key` | `id`: string, `key`: string | Send named key or chord | Any terminal |
+| `terminal_answer_prompt` | `id`: string, `choice`?: integer, `state_at_ms`?: integer, `event_at_ms`?: integer | Answer target prompt subject to guards | Supervisor |
+| `terminal_layout` | `id`?: string, `layout`: object, `into`?: object | Arrange panes; return resulting IDs | Supervisor |
+| `terminal_tab_move` | `id`: string, `index`: integer, `window`?: string | Move tab to index/window | Supervisor |
+| `terminal_stack` | `id`: string, `onto`: string | Move terminal into stack | Supervisor |
+| `terminal_highlight` | `id`: string, `seconds`?: integer, `label`?: string | Visually identify target without typing | Any terminal |
+| `terminal_keys` | None | Catalogue key vocabulary | Any terminal |
 
-`place` takes `auto`, `tab` or `here`. Leaving it out means `auto`. What `terminal_open` gives you is an empty shell, so whatever should run there is a separate `terminal_send`.
+### Group and task panel
 
-### group_*: the group chat
-
-| Tool | Parameters | Returns | Who |
+| Tool | Parameters | Purpose / return | Who |
 | --- | --- | --- | --- |
-| `group_create` | `group` | Makes the group and puts the creator in it | Supervisor only |
-| `group_destroy` | `group` | Takes the group off the list. The record on disk stays. Answers `GroupActive` while any open terminal is still in it | Supervisor only (the person at the keyboard can also do it from the conversations view) |
-| `group_rename` | `group`, `to` | Renames it. Task numbers and members are kept. Failure codes include `NoSuchGroup`, `GroupExists`, `RenameBlocked`, `BadName`, `NotYours` | Supervisor only, and only a group it made |
-| `group_add` | `group`, `id`, `history?` | Puts a terminal in. `history` is `none` (default) or `all` | Supervisor only |
-| `group_remove` | `group`, `id` | Takes a terminal out | Supervisor only |
-| `group_set_brief` | `group`, `text` | Records what the group is for. Everyone in the group can read it | Supervisor only |
-| `group_compact` | `group`, `through`, `summary` | Replaces everything up to `through` with one summary | Supervisor only |
-| `group_members` | `group` | Who is in the group and what each terminal is called now | Any terminal |
-| `group_list` | `group?` | Which groups exist. A worker sees the ones it is in. A supervisor sees all, with `joined: false` on those it isn't in | Any terminal |
-| `group_post` | `group`, `text`, `mention?` | The result of the post. If the message was cut for length, how much was written and how much was kept. One row in `deliveries` per id in `mention` | Any terminal (must be in the group) |
-| `group_read` | `group`, `since?` | Unread messages, with `next`. `more: true` means there are more right now | Any terminal |
-| `group_history` | `group`, `before_seq?`, `limit?`, `since_ms?`, `until_ms?`, `match?` | Older messages from the log on disk, including ones `group_compact` replaced | Any terminal |
+| `group_set_brief` | `group`: string, `text`: string | Set group brief | Supervisor |
+| `group_project` | `group`: string, `action`: string | Set group-project association | Supervisor |
+| `group_members` | `group`: string | Group membership | Any terminal |
+| `group_create` | `group`: string | Create group | Supervisor |
+| `group_destroy` | `group`: string | Remove inactive group from list | Supervisor |
+| `group_rename` | `group`: string, `to`: string | Rename group, retaining task numbers | Supervisor |
+| `group_add` | `group`: string, `id`: string, `history`?: string | Add member | Supervisor |
+| `group_remove` | `group`: string, `id`: string | Remove member | Supervisor |
+| `group_compact` | `group`: string, `through`: integer, `summary`: string, `task`?: integer | Summarise channel through sequence | Supervisor |
+| `group_list` | `group`?: string | List visible groups | Any terminal |
+| `group_post` | `group`: string, `text`: string, `mention`?: array[string], `task`?: integer | Post and report mention deliveries | Any terminal |
+| `group_read` | `group`: string, `since`?: integer | Read new group messages | Any terminal |
+| `group_history` | `group`: string, `before_seq`?: integer, `limit`?: integer, `since_ms`?: integer, `until_ms`?: integer, `match`?: string | Page historical group log | Any terminal |
+| `task_create` | `group`: string, `title`: string, `body`: string, `acceptance`: string, `related`?: array[integer], `squad`?: string, `members`?: array[string], `kind`: string, `worktree`?: string | Create task and report plan | Supervisor |
+| `task_edit` | `task`: integer, `title`?: string, `kind`?: string, `body`?: string, `acceptance`?: string, `related`?: array[integer] | Edit fields without renumbering | Supervisor |
+| `task_assign` | `task`: integer, `id`: string, `alias`?: string, `fresh`?: boolean | Assign owner or seat | Supervisor |
+| `task_close` | `task`: integer, `conclusion`: string, `release`?: string | Close with recorded conclusion | Supervisor |
+| `task_cancel` | `task`: integer, `reason`: string | Cancel with recorded reason | Supervisor |
+| `task_progress` | `task`: integer, `progress`: string, `reason`?: string | Update task progress | Any terminal |
+| `task_dispatch` | `task`: integer, `text`: string, `seat`?: string | Deliver and record task instruction | Supervisor |
+| `task_detail` | `task`: integer, `channel_before`?: integer, `channel_limit`?: integer, `history_before_seq`?: integer, `history_limit`?: integer | Read task detail and paged record | Any terminal |
+| `task_history` | `group`: string, `before_seq`?: integer, `limit`?: integer | Page task event history | Any terminal |
+| `task_list` | `group`: string, `limit`?: integer, `before`?: integer, `state`?: string, `owner`?: integer, `match`?: string | List scoped tasks | Any terminal |
 
-A post doesn't interrupt a watched terminal. The recipient reads it when it chooses to. To put a message in front of a terminal right away, name its id in `mention` and the message is typed into that terminal.
+### Roles, launchers, squads and worktrees
 
-### task_*: the task panel
-
-| Tool | Parameters | Returns | Who |
+| Tool | Parameters | Purpose / return | Who |
 | --- | --- | --- | --- |
-| `task_create` | `group`, `title`, `kind` | A task number. `kind` is required: `feature`, `bug`, `research`, `other` | Supervisor only, and only in a group it made |
-| `task_edit` | `task`, `title?`, `kind?` | Changes the title or kind. The number stays. History records it as `edited` | Supervisor only |
-| `task_assign` | `task`, `id` | Types a line into that terminal saying the task is theirs, and records the assignment only if that landed. The reply says whether the terminal was told. `id` 0 takes it back | Supervisor only |
-| `task_close` | `task` | Closes it. Nobody is notified | Supervisor only |
-| `task_cancel` | `task` | Types a line into the owner's terminal telling it to stop, then removes the task from its list | Supervisor only |
-| `task_progress` | `task`, `progress` | Moves one of your own open tasks. `progress` is `queued`, `working`, `blocked` or `done` | Any terminal |
-| `task_list` | `group`, `limit?`, `before?`, `state?`, `owner?`, `match?` | A supervisor gets the whole panel. Anyone else gets its own open tasks. 50 rows by default, `more: true` when there are older ones | Any terminal |
-| `task_history` | `group`, `before_seq?`, `limit?` | What happened on the panel, each event with a timestamp | Any terminal |
+| `role_list` | None | List roles | Supervisor |
+| `launcher_list` | None | List launchers | Supervisor |
+| `launcher_put` | `launcher`: object | Create or update launcher | Supervisor |
+| `launcher_delete` | `key`: string | Delete launcher | Supervisor |
+| `squad_list` | None | List squad templates | Supervisor |
+| `squad_put` | `squad`: object | Create/update supervisor-owned template | Supervisor |
+| `squad_delete` | `key`: string | Delete supervisor-owned template | Supervisor |
+| `role_launcher_set` | `role`: string, `launcher`: string, `on`: boolean | Set role-launcher association | Supervisor |
+| `role_put` | `role`: object | Create/update permitted role | Supervisor |
+| `role_delete` | `key`: string | Delete permitted role | Supervisor |
+| `role_clis` | `refresh`?: boolean | Discover CLI and available skills/MCP slots | Supervisor |
+| `role_launch` | `key`?: string, `task`?: integer, `member`?: string, `group`?: string, `cli`?: string, `cwd`?: string, `place`?: string, `in`?: string, `beside`?: string, `worktree`?: string, `limits`?: object | Launch role or fill task seat | Supervisor |
+| `worktree_status` | `name`?: string, `task`?: integer, `repo`?: string | Inspect task/named worktree status | Supervisor |
+| `worktree_remove` | `name`?: string, `task`?: integer, `repo`?: string | Remove worktree subject to guards | Supervisor |
 
-The panel holds who is on what and whether it's done. Acceptance criteria and the rest of the detail are for the supervisor to send separately.
+### Records, logs and screenshots
 
-### Everything else
-
-**Identity and watching**
-
-| Tool | Parameters | Returns | Who |
+| Tool | Parameters | Purpose / return | Who |
 | --- | --- | --- | --- |
-| `me` | none | Which terminal you are, whether you supervise or are watched, plus `sampling` and `call_silent_ms` | Any terminal |
-| `persona_face` | none | Which Polter tools you can see right now | Any terminal |
-| `skill_read` | `name` | One usage guide. The source names three: `supervising`, `operating-a-terminal`, `reading-a-terminal` | Any terminal |
-| `become_supervisor` | none | Makes the caller a supervisor. Refused for a terminal that is being watched | Any terminal (when nobody is minding it) |
-| `stand_down` | none | Stops being a supervisor. `StillMinding` while it still watches terminals, `StandingInstruction` when the user has reserved that decision | Supervisor only |
-| `set_watch` | `id`, `watch` | Claims a terminal or lets it go. `NotYours` if another supervisor has it, `NotWatched` for `false` on an unwatched terminal | Supervisor only |
-| `set_quiescence_threshold` | `id`, `ms` | Sets how long that terminal must be still before it is reported | Supervisor only |
-| `clock_out` | `id`, `reason?` | Marks a terminal done for the day so its quiet spells stop being reported. `TerminalHeld` for one the user is holding | Supervisor only |
-| `clock_in` | `id` | Puts a terminal back on duty | Supervisor only |
-| `notices` | none | Reports not yet seen: which terminals went quiet and for how long, which came back. Reading clears them | Supervisor only |
-| `notify_user` | `reason`, `title`, `body?`, `id?` | Whether the message went anywhere. `reason` is `authorisation` or `scheduling`. With `authorisation` the operating system's own notification is raised too, and the reply says so separately from the plugins | Supervisor only |
-| `session_recall` | none | The arrangement written down before a restart: groups, and where each terminal was working and what it was called | Supervisor only |
-| `config_get` | `key?` | The user's configuration, read only | Supervisor only |
+| `record_list` | `group`?: string, `project`?: string, `task`?: integer, `terminal`?: string, `session_id`?: string, `since_ms`?: integer, `until_ms`?: integer, `cursor`?: integer, `limit`?: integer | List accessible terminal records | Any terminal |
+| `record_search` | `query`: string, `group`?: string, `project`?: string, `task`?: integer, `terminal`?: string, `session_id`?: string, `since_ms`?: integer, `until_ms`?: integer, `after_file`?: integer, `after_line`?: integer | Search accessible records | Any terminal |
+| `record_read` | `terminal`: string, `day`: string, `part`?: integer, `from_line`?: integer, `limit`?: integer | Read a record by terminal and date | Any terminal |
+| `log_list` | None | List Polter logs | Supervisor |
+| `log_read` | `name`: string, `from_line`?: integer, `limit`?: integer | Read Polter log | Supervisor |
+| `screenshot_windows` | None | List capturable displays/windows | Any terminal |
+| `screenshot_capture` | `target`: string, `display`?: integer, `window_id`?: integer, `rect`?: array, `terminal`?: string, `annotations`?: array | Capture image and metadata paths | Any terminal |
+| `screenshot_annotate` | `path`: string, `annotations`: array | Make new annotated image | Any terminal |
+| `screenshot_long` | `window_id`?: integer, `display`?: integer, `rect`?: array, `pages`: integer | Capture stitched scrolling image and tiles | Any terminal |
+| `screenshot_interactive` | None | Start interactive capture | Any terminal |
+| `screenshot_info` | `path`?: string, `latest`?: boolean | Read metadata | Any terminal |
+| `screenshot_list` | `limit`?: integer | List recent screenshots | Any terminal |
 
-**Role library**
+### Other tools
 
-| Tool | Parameters | Returns | Who |
+| Tool | Parameters | Purpose / return | Who |
 | --- | --- | --- | --- |
-| `role_list` | none | Every role in the library, in the shape `role_put` takes | Supervisor only |
-| `role_put` | `role` | Adds or replaces a role. A write that changes `supervisor`, `may_authorise` or `shielded` is refused with `NotPermitted`. A built-in role answers `BuiltinRole` | Supervisor only |
-| `role_delete` | `key` | Deletes a role. Built-ins can't be deleted | Supervisor only |
-| `role_clis` | `refresh?` | Which agent CLIs a role can start on this machine, and the skills and MCP servers each has installed | Supervisor only |
-| `role_launch` | `key`, `cli?`, `cwd?`, `place?` | Opens a terminal and starts an agent CLI in it wearing the role. `placed` says where it went. Carries `id` when the terminal already exists | Supervisor only |
+| `me` | None | Caller identity, standing, groups | Any terminal |
+| `notices` | None | Consume unseen supervisor notices | Supervisor |
+| `notify_user` | `reason`: string, `title`: string, `body`?: string, `id`?: string | Request user notification | Supervisor |
+| `session_recall` | None | Saved session arrangement | Supervisor |
+| `clock_out` | `id`: string, `reason`?: string | Stop duty notices for target | Supervisor |
+| `clock_in` | `id`: string | Resume duty notices | Supervisor |
+| `persona_face` | None | Caller's effective tool face | Any terminal |
+| `skill_read` | `name`: string | Read one named usage guide | Any terminal |
+| `plugin_list` | `key`?: string | List plugins and settings status | Supervisor |
+| `plugin_configure` | `key`: string, `enabled`?: boolean, `params`?: object | Enable/configure plugin | Supervisor |
+| `plugin_test` | `key`: string | Test plugin | Supervisor |
+| `set_quiescence_threshold` | `id`: string, `ms`?: integer, `no_tool_call_ms`?: integer/null | Set stillness or tool-silence threshold | Supervisor |
+| `set_watch` | `id`: string, `watch`: boolean | Claim or release watch | Supervisor |
+| `resource_overview` | `group`?: string, `pid`?: integer | Resource usage overview or process history | Any terminal |
+| `config_get` | `key`?: string | Read user configuration | Supervisor |
+| `stand_down` | None | Relinquish supervision | Supervisor |
+| `become_supervisor` | None | Request supervisor standing | Any terminal |
+| `alarm_set` | `group`: string, `minutes`: integer, `note`?: string | Schedule reminder | Supervisor |
+| `alarm_list` | `group`: string | List scheduled reminders | Supervisor |
+| `alarm_cancel` | `group`: string, `id`: integer | Cancel scheduled reminder | Supervisor |
 
-**Plugins**
+### Parameter types and schema constraints
 
-| Tool | Parameters | Returns | Who |
-| --- | --- | --- | --- |
-| `plugin_list` | `key?` | Installed plugins, whether each is on, what parameters it takes. A secret typed in plainly is reported only as set | Supervisor only |
-| `plugin_configure` | `key`, `enabled?`, `params?` | Switches a plugin on and sets parameters. Switching one off is refused. A `cmd:` reference is refused | Supervisor only |
-| `plugin_test` | `key` | For a notification plugin this sends a real one | Supervisor only |
+The schema uses JSON types. This table lists explicit enums, bounds and nested into fields; business constraints not encoded in the schema still come from tool descriptions and RPC handlers. The actual inputSchema comes from tools/list.
 
-**Screenshots**
+| Field | Schema type / constraints |
+| --- | --- |
+| `notify_user.reason` | string; enum: `needs_user`, `authorisation`, `scheduling` |
+| `group_project.action` | string; enum: `use`, `drop` |
+| `group_add.history` | string; enum: `none`, `all` |
+| `set_quiescence_threshold.ms` | integer; minimum: 0 |
+| `set_quiescence_threshold.no_tool_call_ms` | integer / null; minimum: 0 |
+| `terminal_open.place` | string; enum: `auto`, `tab`, `here`, `stack` |
+| `role_launch.place` | string; enum: `auto`, `tab`, `here`, `stack` |
+| `terminal_layout.into` | object; `new_tab_beside`: string, `new_window`: boolean |
+| `terminal_tab_move.index` | integer; minimum: 0 |
+| `terminal_highlight.seconds` | integer; minimum: 0; maximum: 120 |
+| `terminal_highlight.label` | string; maxLength: 40 |
+| `task_create.kind` | string; enum: `feature`, `bug`, `research`, `other` |
+| `task_create.worktree` | string; enum: `auto`, `none` |
+| `task_edit.kind` | string; enum: `feature`, `bug`, `research`, `other` |
+| `task_close.release` | string; enum: `close_idle`, `keep` |
+| `task_progress.progress` | string; enum: `queued`, `working`, `blocked`, `done` |
+| `alarm_set.minutes` | integer; minimum: 1; maximum: 60 |
+| `alarm_set.note` | string; maxLength: 160 |
+| `task_list.state` | string; enum: `open`, `closed`, `cancelled` |
+| `screenshot_capture.target` | string; enum: `display`, `window`, `region`, `terminal` |
+| `screenshot_long.pages` | integer; minimum: 1; maximum: 20 |
+| `screenshot_list.limit` | integer; minimum: 1; maximum: 50 |
 
-| Tool | Parameters | Returns | Who |
-| --- | --- | --- | --- |
-| `screenshot_windows` | none | Every display and window: `window_id`, `app`, `title`, `rect` and so on | Any terminal |
-| `screenshot_capture` | `target`, `display?`, `window_id?`, `rect?`, `terminal?`, `annotations?` | The PNG path, the path of the `.json` beside it, and its size. `target` is `display`, `window`, `region` or `terminal` | Any terminal |
-| `screenshot_annotate` | `path`, `annotations` | A new annotated file. The original is untouched | Any terminal |
-| `screenshot_long` | `pages`, `window_id?`, `display?`, `rect?` | The stitched image and its `tiles`. `stopped` says why it ended | Any terminal |
-| `screenshot_interactive` | none | Returns `started` at once. The user then picks the region and annotates it | Any terminal |
-| `screenshot_info` | `path?`, `latest?` | The whole `.json` recorded beside one screenshot | Any terminal |
-| `screenshot_list` | `limit?` | The newest screenshots, newest first | Any terminal |
+### Reading terminal and result state
 
-The screenshot family is governed by the user's `screenshot-agent-access` setting, and standing plays no part. It defaults to allow. Set to `deny`, the calls answer `NotPermitted`. A shielded terminal can't be a capture target, and where one shows up in a wider capture it is painted black.
+- `terminal_list.agent_present` distinguishes a connected agent from a plain shell; `agent.hooks` is none / expected / live, and `sampling` is starting / running / failed. An absent quiet_ms means not watched, not zero; an absent call_silent_ms means no call yet. Missing window/tab fields mean the host did not supply them, not separate windows.
+- `terminal_read` reads the screen; `terminal_turn` reads the retained previous completed answer, not current output. Do not conflate live state and the last completed turn.
+- `terminal_send.submit` defaults to true; look up key and action names using `terminal_keys` and `terminal_actions`. `terminal_open` returns placement and watch outcome; if not ready, obtain its ID later from terminal_list.
+- `terminal_open.cwd` must be an existing absolute directory; place defaults to auto. macOS/Windows automatic worker placement follows `App.zig:WorkerPlacement.decide`: split beside the supervisor for the first worker, stack later workers with its own worker in that tab, wait for a pending worker, or open a tab when the host cannot report pane count. The older tool-description wording about a full column is not the current algorithm. watch=true does not guarantee successful watch; check the result.
+- `terminal_limits` is for a supervisor's own opened workers only; memory uses a size or percentage, processes a count, each with up to four warn lines and one kill line, for defaults to 10s. An empty object clears lines; there are no default limits. A kill line may end worker processes and must be used only within explicit task authorization.
+- Before answering a permission prompt, read the complete request, check target permission and current state. Paired timestamps for `terminal_answer_prompt` protect against a stale prompt (PromptGone); an unrecognised prompt returns PromptUnknown. If the user has denied authorisation, ask the user to handle the prompt.
+- `terminal_layout` takes exactly one of id and into; all existing panes of a destination tab must be included, and moving is not restarting. Stacks are implemented on macOS and Windows; Linux layout returns Unsupported. Rearrangement checks all affected terminals, not merely id.
+- Omitting since from `group_read` advances the unread cursor; explicitly giving 0 reads from the beginning of accessible history.
+- `record_*` is not arbitrary file access: record scope is decided by `RecordTools.reachOf`. Polter's own `log_*` methods are supervisor-only.
 
-Source: the `tools` table in `src/cli/mcp.zig` (names, parameter schemas, what each returns), and `Request`, `requiresSupervisor` and `offeredAsTool` in `src/poltergeist/rpc.zig`.
+### Current task, group and role contracts
+
+- `task_create` requires body (at least 60 Unicode characters, not the repeated title), acceptance and kind; related tasks, squad members and worktree are optional. Feature/bug tasks plan a worktree by default; the first member launch creates it.
+- `task_assign` assigns a seat; `task_dispatch` sends and records the instruction, with seat required for squads. A task with a body requires a successful dispatch to the current terminal/session before working; only the squad lead reports progress. Blocked requires reason.
+- Dispatch first validates group, task and seat. A delivery failure after target resolution is recorded; precondition refusals need not be. A failed delivery may return ordinary NOT sent text rather than a protocol error; inspect the text and task_detail, not merely call success.
+- `task_close` requires conclusion and releases idle squad terminals by default; `task_cancel` requires reason. `task_detail` pages the body, dispatches, timeline and task channel, including closed tasks.
+- Closing defaults to close_idle for eligible idle squad terminals opened by the supervisor; release=keep closes none. Worktree cleanup is decided separately according to unlanded changes and terminals still in the tree; inspect worktree_status before closing/removing, since deletion removes directory contents. Research/other tasks do not plan a worktree by default.
+- `group_post` with task=0 posts to the public channel; a squad member defaults to its single open task channel, subject to channel scope. Mentions have separate deliveries.
+- `role_launch` takes a key or a task/member pair identifying a seat. Worktree management and role, launcher and squad libraries have their own tools.
+- `notify_user.reason` is needs_user, authorisation or scheduling. The first two are not subject to the scheduling notification window.
+- Screenshot functionality is implemented on macOS and Windows only (Config.zig). screenshot-agent-access defaults to allow; deny refuses agent capture requests without affecting user-initiated capture. macOS also needs OS Screen Recording permission. Shielded terminals are not capture targets and their visible regions are redacted in wider captures.
+
 
 ## Where the permission lines are
 
-This is the part that matters most. The rules live in `authorize` in `rpc.zig`, and they are given here in the order it checks them.
+This is the part that matters most. The rules live in `authorize` in `rpc.zig`; additional named terminals in arrangement requests are checked too (`authorizeNamed`).
 
 ### The marks a terminal can carry
 
@@ -170,16 +227,16 @@ One more rule has nothing to do with standing: most tools can't be aimed at the 
 | `UnknownTerminal` | No terminal by that id |
 | `BadLayout` | A `terminal_layout` names a `pane` that is not a terminal id (an empty string, say), or nests too deep. About the call, not the caller's standing |
 
-All twelve are in the `Error` set in `rpc.zig`, each with a comment saying why it exists.
+These are examples, not the complete `Error` set in `rpc.zig`.
 
 ### Permission granted, text still refused
 
 After `terminal_send` passes the checks above, the host has its own. Each cause wants a different response, which is why they have separate codes:
 
 | Code | Cause | What to do |
-| --- | --- | --- |
+| --- | --- | --- | --- |
 | `UserPresent` | A key reached that terminal in the last ten seconds. It says a key arrived, not that anyone is there | It clears on its own. Retry in a moment |
-| `DraftInLine` | That terminal's input line holds characters that were typed and never submitted | Waiting won't clear it. Something has to press a key there, for example `terminal_key(id, "ctrl+u")` |
+| `DraftInLine` | That terminal's input line holds characters that were typed and never submitted | Waiting will not clear it; let the person who typed it handle the draft. |
 | `UnbracketedMultiline` | The text has line breaks and that terminal hasn't asked for bracketed paste, so each line would run as a command | Send one line, or one line per call |
 | `UnsafeText` | The text carries an end-of-paste sequence | Take it out |
 | `ChildExited` | The process in that terminal has exited | Pick another terminal |
@@ -197,13 +254,13 @@ Source: `authorize`, `Error`, `selfPermitted`, `planMention`, `mentionFailure`, 
 
 ### It doesn't decide who is stuck
 
-Polter measures two durations: how long a screen has been unchanged (`quiet_ms`) and how long since the agent in that terminal last called a Polter tool (`call_silent_ms`). It parses no CLI's output format.
+Polter measures screen stillness (`quiet_ms`) and time since the last agent tool call (`call_silent_ms`). CLI hooks also report agent state; absence of live hooks is not proof that a worker is idle.
 
 Both numbers land in the supervisor's `notices`. The tool's own description is blunt about what they are: arithmetic and no verdict, and twenty minutes without a tool call doesn't mean the terminal is dead. It may be in a retry loop, waiting on a prompt a person has to answer, or running a long build. The description tells the supervisor to `terminal_read` and decide from the screen, and not to close, restart or interrupt a terminal on that line alone.
 
 `poltergeist-watch` is off by default, so nothing is sampled until somebody asks. A screen is reported after 3 minutes still and an agent after 15 minutes without a tool call. Both are defaults the user can change.
 
-The cost is that the supervisor has to read the screen and make the call every time. If you want a ready-made "busy / done / needs you" state, this tool doesn't give you one.
+Live hooks provide `agent.state` (including `in_turn`, `ended`, `awaiting_approval`, `awaiting_input` and `retrying`); the supervisor still judges whether intervention is needed.
 
 ### It doesn't press "yes" for another agent where the user said no
 
@@ -217,7 +274,7 @@ The cost is that the supervisor has to read the screen and make the call every t
 
 With the switch off, `terminal_key` also refuses the six keys that move through and take an option in a list (return, numpad return, the four arrows). ctrl+c and escape still go through, since those are how a stuck worker gets rescued.
 
-There is a gap here and the source states it openly. With the switch off, `terminal_send` can still put a `1` and a return into that terminal and answer the box. That can't be closed: assigning a task is itself text plus a return, and refusing one refuses the other. In the source's words, the switch stops the dedicated tool and the casual keypress and leaves a bypass that is published and logged. That is a weaker claim than "can't be done."
+The switch guards the dedicated tool and ordinary confirmation keys, not all effects of general text input. It is not a complete isolation boundary. When the user turns authorization off, respect that decision and ask the user to handle prompts.
 
 With the switch on — the default, for every terminal that is not shielded — a supervisor can take either option, including "don't ask again." That one writes a standing permission into the directory's configuration, so agents that run there afterwards stop being asked. Polter sends keys and can't tell which option the supervisor took.
 
@@ -225,9 +282,9 @@ With the switch on — the default, for every terminal that is not shielded — 
 
 The tool surface has no method to lift a shield, lift a hold, or turn the authorise switch back on once the user has turned it off. `role_put` refuses a write that touches `supervisor`, `may_authorise` or `shielded`. `config_get` is read only. Changing settings is the user's.
 
-### It doesn't isolate files or talk to a model
+### Git worktree isolation, not a filesystem sandbox
 
-Workers share one checkout. Polter gives them no worktree of their own. It also connects to no model and needs no API key. The thinking is done by whatever agent CLI the user already has installed.
+Polter can plan an isolated git worktree for a task and create it on its first member launch; squad members share that worktree. Worktree status and removal have dedicated tools. This separates checkouts, not OS file access. Polter itself does not connect to models or require a model API key: the installed agent CLI does the thinking.
 
 Source: the descriptions of `notices`, `terminal_answer_prompt` and `terminal_open` in the `tools` table of `src/cli/mcp.zig`; `authorize`, `answersAPrompt` and `promptReach` in `src/poltergeist/rpc.zig`; `Entry.may_authorise` in `src/poltergeist/Bus.zig`; `poltergeist-watch`, `poltergeist-quiescence-after` and `poltergeist-calls-silent-after` in `src/config/Config.zig`; the "Guardrails" and "Compared to Alternatives" sections of the product README.
 
@@ -241,13 +298,11 @@ The server is a stdio MCP process speaking protocol revision `2024-11-05`. The c
 
 It has to be started from inside a Polter terminal. Polter puts `GHOSTTY_POLTER_SOCKET` and `GHOSTTY_POLTER_TOKEN` in every terminal's environment, and `+mcp` uses them to find the terminal it belongs to. Identity comes from that token alone, so an agent can't ask to be treated as a different terminal. Run by hand outside Polter, `polter +mcp` exits and says on stderr which variable is missing.
 
-Most people never write that line. The master switch `poltergeist-mcp` is on by default (set it to `false` for a plain terminal that opens no socket), `poltergeist-register-mcp` is on by default too, and Polter registers the server for installed agent CLIs at startup. Once connected, ask the agent to call `me`. If it answers with a terminal id, you're connected. If it says there is no such tool, the README's FAQ lists the three usual causes.
+Most people never write that line. The master switch `poltergeist-mcp` is on by default (set it to `false` for a plain terminal that opens no socket), `poltergeist-register-mcp` is on by default too, and enabled provisioning plugins register the server at startup; only Claude Code is enabled in the bundled defaults. Once connected, ask the agent to call `me`. If it answers with a terminal id, you're connected. If it says there is no such tool, the README's FAQ lists the three usual causes.
 
-On what has been tested: the server is standard MCP, so any MCP client should be able to connect, and four provisioning plugins ship with it (`claude-code`, `codex`, `opencode`, `antigravity`). Only Claude Code has been tested in depth. Treat the other three as untested. `deepseek`, `kimi` and `qwen-code` shipped until 2026-10-25 and were removed rather than left in a list like this one: none of the three had ever been run against the CLI it registers with, so "untested" was the whole of what could be said about them.
+The source includes provisioning and hook adapters for Claude Code, Codex, OpenCode, OpenCode v2 and Antigravity (see `plugins/*/adapter.py`). Hook availability depends on launch configuration and the detected CLI version. A configured hook can be expected before it has reported live; use `agent.hooks`, `terminal_turn` and screen sampling accordingly. This documentation audit does not establish live compatibility for every adapter.
 
-Hooks are Claude Code only for now. A Claude Code started from a role reports its state and its final answer through `polter +hook` when a turn ends, so the supervisor sees "turn ended" in `notices` and can fetch the full text with `terminal_turn`. Other CLIs have no such path. Their `agent.hooks` reads `none` in `terminal_list`, and what's left is the still-screen timer and `terminal_read`.
-
-On platforms: macOS and Windows have binaries, Linux is build-from-source, and `terminal_layout` isn't available on Linux.
+On platforms: macOS and Windows have binaries; Linux is build-from-source. Linux does not implement `terminal_layout`. On Windows, the same GHOSTTY_POLTER_SOCKET variable carries a named-pipe address, not a Unix socket (see the Windows transport in `src/cli/mcp.zig`).
 
 Source: the comment above `run`, plus `Options`, `protocol_version` and `complain` in `src/cli/mcp.zig`; `src/poltergeist/agent_cli.zig`; the "Key Features", "Download & Install" and "FAQ" sections of the product README.
 

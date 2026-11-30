@@ -1,7 +1,6 @@
 # Developer documentation (English)
 
-> Last updated against git commit: `f81dcadc8`
-> (`f81dcadc82ea2afdcf2dc92929037701122f05b5`, 2026-08-14)
+> Current index baseline: `76f9170f0` (v0.11.2492).
 > How to check: `git log -1 --format='%H %h %ad %s'`
 
 These documents are for **people working in this repository**, coding agents
@@ -13,64 +12,21 @@ point at the wrong line number after a refactor. Where a document and the
 source disagree, the source wins — and while you are there, update the commit
 stamp at the top of the document.
 
-## Most of `dev-docs/` is in Chinese
+## Current references (v0.11.2492)
 
-38 of the 39 files under `dev-docs/` were written in Chinese — the exception is
-[`../tools.md`](../tools.md), which was written in English and has a Chinese
-translation beside it as `tools_CN.md`. The gap matters for exactly two files,
-because [`CONTRIBUTING.md`](../../CONTRIBUTING.md) names those two as the
-authority on how to build and how the pieces fit together. Both are translated
-here:
+The source baseline is `76f9170f0`. Chinese and English references coexist; historical measurements keep their original versions.
 
-| English                                  | Chinese original                               | What it is                                                                                       |
-| ---------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| [`preview-manual.md`](preview-manual.md) | [`../preview-manual.md`](../preview-manual.md) | How to build, run, iterate, read the logs and debug. **The single authority on build commands.** |
-| [`architecture.md`](architecture.md)     | [`../architecture.md`](../architecture.md)     | The module map, the startup chain, the per-surface thread model and the mailboxes.               |
-| [`GLOSSARY.md`](GLOSSARY.md)             | no counterpart                                 | The English spelling of every term both halves of the tree have to agree on, with its source.    |
+| English | Chinese | Scope |
+| --- | --- | --- |
+| [MCP reference](../../docs/mcp-terminal-control.md) | [中文](../../docs/mcp-terminal-control_CN.md) | All 85 registered tools, parameter types, constraints and permissions |
+| [Operating notes](../tools.md) | [中文](../tools_CN.md) | Common tools, not an exhaustive inventory |
+| [Development preview manual](preview-manual.md) | [中文](../preview-manual.md) | Build, run and debugging; follow repository AGENTS.md |
+| [Architecture](architecture.md) | [中文](../architecture.md) | Ghostty core, Polter supervision layer and native hosts |
+| [Glossary](GLOSSARY.md) | — | Shared vocabulary |
+| — | [Per-file audit](../audit-v0.11.2492.md) | Source evidence and static verification, with limits |
 
-The Chinese file is the original in each case. If the two disagree, the Chinese
-one is right and the translation is stale — say so in an issue, or fix it.
-
-## Everything else is Chinese only
-
-These have no English version yet — with the one exception noted above,
-[`../tools.md`](../tools.md), which is **written for users rather than
-developers**: the complete reference for Polter's forty MCP tools, what each
-one does, what it refuses, and which are the supervisor's alone. It is already
-in English and needs no translation.
-
-Links to the Chinese files from the translated documents point at them
-deliberately, so that nothing dead-ends; they are listed here so a reader knows
-what they are about to open.
-
-- [`../terminal-core.md`](../terminal-core.md) — `src/terminal`: VT parsing,
-  the `Screen`/`PageList`/`Page` storage, OSC/DCS/APC and the kitty protocols,
-  and the libghostty-vt C API.
-- [`../rendering-and-font.md`](../rendering-and-font.md) — the Metal/OpenGL/WebGL
-  backends in `src/renderer` and their shaders; font discovery, faces, shapers
-  and the atlas in `src/font`.
-- [`../platform-and-config.md`](../platform-and-config.md) — the `src/apprt`
-  application runtime abstraction, the Swift app under `macos/`, the
-  `src/config` configuration system, and `src/input` keybindings and key
-  encoding.
-- [`../poltergeist/README.md`](../poltergeist/README.md) — the design of the
-  Poltergeist capability layer, which is what lets one supervisor terminal mind
-  several agent terminals. The other chapters in that directory answer to this
-  one, and [`../poltergeist/gaps.md`](../poltergeist/gaps.md) is what is still
-  missing.
-- [`../windows/design.md`](../windows/design.md),
-  [`../windows/development.md`](../windows/development.md),
-  [`../windows/status.md`](../windows/status.md) — the Windows port: why it is
-  shaped this way, how to work on it, and how far it has got.
-- [`../readme-reviews/README.md`](../readme-reviews/README.md) — the record of
-  stranger-reads-the-README reviews, including the feedback that was **not**
-  acted on and why.
-- [`../_conventions.md`](../_conventions.md) — the writing rules every file
-  under `dev-docs/` follows: citation format, the anti-hallucination rule, and how
-  to mark something unverified. Read it before adding or changing anything in
-  `dev-docs/`; [`GLOSSARY.md`](GLOSSARY.md) is its English-side companion.
-
-The index to all of it, also in Chinese, is [`../README.md`](../README.md).
+The Chinese index is [../README.md](../README.md). Prefer source over either translation.
+The Chinese [Poltergeist index](../poltergeist/README.md) links to task records v2, roles, squads, plugins and preview/editing. Its design history is not a current feature-gap list. Windows development and historical readings are in [design](../windows/design.md), [development](../windows/development.md) and [status](../windows/status.md).
 
 ## Where to start
 

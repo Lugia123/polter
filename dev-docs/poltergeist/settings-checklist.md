@@ -1,5 +1,7 @@
 # 设置窗口：两边对照清单
 
+> **版本注（v0.11.2492）：** 这是历史双宿主核对清单；各项旧读数不重新声明为通过。mac 现行设置入口 SettingsWindow.swift / SettingsRootView.swift，Windows settings_win.rs / general_ui.rs；配置键以 Config.zig 为准。
+
 规格是 [settings.md](settings.md)（§8：每条是一个可观察的行为，两列各记核对结果与证据）。
 每个阶段交付时更新本表。
 

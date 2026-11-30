@@ -1,5 +1,7 @@
 # 插件
 
+> **v0.11.2492 版本注：** 插件 manifest/进程边界的现行入口 `Plugin.zig:load`、`Resident.zig`、`agent_cli.zig`；随包清单由 `src/build/GhosttyResources.zig` 决定（包含独立 opencode-v2）。旧六家/七家统计或单宿主 hook 假设不是现状。工具权限见 [MCP 清单](../../docs/mcp-terminal-control_CN.md)，本章保留协议演进与旧示例，完整 manifest 仍以解析代码为准。 现行安装位置、五注册插件/六预览插件及默认开关见 [plugin/README.md](plugin/README.md)；`Plugin.zig` 先扫描用户配置目录，再扫随包目录，用 SHIPPED 区分旧包残留；用户设置 `<config>/polter/plugins/<key>.json` 优先于插件目录自带 settings.json。
+
 > 最后更新对应的 git commit：`0592d045a`（拆掉 `Kind`、合成一个常驻协议、
 > 插件接上工具面这一轮改动尚在工作树里，未提交）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
@@ -72,7 +74,7 @@ bundle 里、在跑，而设置界面里根本没有它。**只加一个分支�
 
 ## 换成：清单里声明订阅什么
 
-```json
+```text
 "wants": {
   "events": ["chat", "terminal.quiet", "provision"],
   "calls":  ["terminal_read", "terminal_list"],

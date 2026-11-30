@@ -1,5 +1,7 @@
 # 判据：总管开出来的 worker 落在哪
 
+> **v0.11.2492 静态复核：** App.zig 的 WorkerPlacement.decide 仍区分 wait、new_tab、onto_worker、beside_supervisor；panes=0 表示宿主没给数，按身份而非位置找自己的 worker。原动作判据尚未重跑，不能以源码读取代替真机焦点/几何验证。
+
 > **#1797 起规则换了，先读这一节；下面的旧节只作历史记录。**
 > 用户定的规则：总管的标签只有两格，左边总管，右边一摞 worker。核心的
 > `WorkerPlacement.decide`（`App.zig`）只剩四个结果：

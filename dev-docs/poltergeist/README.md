@@ -1,8 +1,22 @@
 # Poltergeist 设计总览
 
+> 现行入口基准：v0.11.2492（`76f9170f0`）。下面各阶段实验和原设计保留原日期与证据等级，不代表本版重新验收。
+
+## v0.11.2492 现行事实
+
+- [MCP 中文参考](../../docs/mcp-terminal-control_CN.md) / [English](../../docs/mcp-terminal-control.md)：源码注册 85 项，RPC 97 项，12 项不公开。方法级身份、角色工具面和目标可达性是不同守卫。
+- [任务记录 v2](task-records-v2-contract.md)：任务标题与正文分开，创建要求正文和验收；指派与派单分开，工作进度绑定当前席位/终端/session；小队仅 lead 报进度，取消需理由，关闭需结论。任务频道有独立范围与历史记录。工程任务默认计划 Git worktree，首次成员启动才建；工作树不是文件系统沙盒。
+- [角色](roles.md)、[CLI adapters](adapters.md)、[插件清单](plugin/README.md)：角色、启动器、小队模板已实现。Claude Code、Codex、OpenCode 1.x/2.x、Antigravity 均有 adapter，实际 hooks 可用性看 CLI 与运行状态。
+- [监督与授权](supervisor.md)：静止时长、工具调用时钟、CLI hooks 是不同证据。用户控制护盾、按住和权限确认开关，专用确认工具受总管身份、目标许可及 prompt 守卫约束；默认开关开启不等于授权所有动作。
+- [控制室](control-room.md)、[项目](projects.md)、[编辑与预览](editing.md)、[截图](screenshot.md)：macOS/Windows 有宿主接线。文本、Markdown、CSV 支持有条件编辑，经核心 proposal 和宿主确认保存；图片、文档和工作簿预览只读。GTK 功能不能由 mac/Windows 实现推定。
+- [版本审核](../audit-v0.11.2492.md) 记录逐文件证据与验证边界；[开发手册](../preview-manual.md) 和仓根 AGENTS.md 给当前命令规则。
+
+## 初期设计及验证史
+
+
 > 最后更新对应的 git commit：`0592d045a`（可达性规则改写、`terminal_key`、护盾、终端转录、插件框架重写这几轮改动部分尚在工作树里，未提交）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
-> 状态：**S0–S4 全部落地并在真机上验证过**。见 `src/poltergeist/`、`src/cli/mcp.zig`、`src/cli/chat.zig`。界面绕过一圈：macOS 原生窗口做出来后被否掉，改回终端内 TUI，见 [chatui.md](chatui.md)「决策变更」。
+> 初期状态（旧记录）：**S0–S4 全部落地并在真机上验证过**。见 `src/poltergeist/`、`src/cli/mcp.zig`、`src/cli/chat.zig`。界面绕过一圈：macOS 原生窗口做出来后被否掉，改回终端内 TUI，见 [chatui.md](chatui.md)「决策变更」。
 > 此后又落地了四件本文各节已就地更新的事：**可达性规则整个换掉**（只看被干涉那一方的标记，见 P5 与 [supervisor.md](supervisor.md)）、**护盾 `shielded`**、**终端转录**（[transcript.md](transcript.md)）、**插件框架重写**（[plugins.md](plugins.md)）。
 > 整条链路已用真实 Claude Code CLI 跑过一轮，并因此改掉了两个单元测试结构上发现不了的致命 bug —— 见「验证到什么程度」。GTK 侧的聊天窗口未做。
 
@@ -19,7 +33,7 @@
 - 屏幕静止怎么测、成本多少、阈值怎么定 —— 见 [sensing.md](sensing.md)。
 - 监督关系、上班 / 下班、按住、确认策略、通知时间段 —— 见 [supervisor.md](supervisor.md)。
 - MCP 工具清单、sidecar、身份识别、skill 体系 —— 见 [mcp.md](mcp.md)。
-- 插件的一切（协议、声明、凭据、身份、怎么照着写一个）—— 见 [plugins.md](plugins.md)；随构建装出去的那两个插件各自的说明在 [plugin/](plugin/)。
+- 插件的一切（协议、声明、凭据、身份、怎么照着写一个）—— 见 [plugins.md](plugins.md)；随构建插件清单及说明在 [plugin/](plugin/)。
 - 群聊与私信界面的承载方式选型 —— 见 [chatui.md](chatui.md)。
 - tab 合并与状态标记的平台差异 —— 见 [tabs.md](tabs.md)。
 - 终端里跑了什么、输出了什么怎么留痕 —— 见 [transcript.md](transcript.md)。
@@ -29,11 +43,11 @@
 
 ## 一句话概括
 
-Poltergeist 是加在 Ghostty 之上的能力层（命令名 / 短名 polter），让用户把**已经自己开好、自己派好活**的多个 AI 终端交给一个「总管」终端去照看；Ghostty 侧只当传感器和管道，所有语义判断交给总管 AI。
+Poltergeist 是加在 Ghostty 之上的能力层（命令名 polter），让用户把多个 AI 终端交给总管照看；现在总管还能经角色、小队和任务面板安排工作，程序提供状态、记录和机械守卫，语义判断归 agent。
 
 ## 真实使用场景
 
-用户并行处理多摊事 —— 一边开发，一边做研究，每摊各占一个终端里的一个 AI agent。**agent 是用户自己逐个打开的，任务也是用户自己分配的**，Poltergeist 不代劳这两件事。
+用户并行处理多摊事 —— 一边开发，一边做研究，每摊各占一个终端里的一个 AI agent。**早期设计**由用户逐个开 agent、分配任务；现行也支持 role_launch、task_create/assign/dispatch，见上方入口。
 
 典型场景是「白天没干完，晚上挂机继续」：工作了一天，有几个终端里的任务还没收尾，用户下班前把它们托管给总管，人去睡觉，机器继续跑。
 
@@ -53,15 +67,15 @@ Poltergeist 是加在 Ghostty 之上的能力层（命令名 / 短名 polter）�
 
 ### P1 程序只当传感器（R1）
 
-Poltergeist 只测一个量：**这个终端的屏幕有多久没变化了**。达到配置的静止阈值就按配置通知总管。**由总管 AI 去看对方的界面内容，自己判断该叫一下对方还是继续等。**
+最初 Poltergeist 只测一个量：**这个终端的屏幕有多久没变化了**；现行还读取工具调用时长、CLI hooks 和资源等事实，不把静止等同卡住。达到配置的静止阈值就按配置通知总管。**由总管 AI 去看对方的界面内容，自己判断该叫一下对方还是继续等。**
 
 理由有二。其一，测「变没变」比解析「变成了什么」便宜得多，量级差在一个哈希和一次全屏文本理解之间。其二，语义判断本来就是 AI 擅长、程序不擅长的事 —— 程序侧写死的判据会随被监督程序的 UI 改版一起烂掉。
 
 因此程序侧**不再做** spinner 剔除、四态推断这类判断。展开在 [sensing.md](sensing.md)。
 
-### P2 不做自动点 yes（R2）
+### P2 早期不做自动点 yes（R2，后续已修订）
 
-Claude Code 自己有自动模式，没必要重复造；更重要的是，替对方按下工具授权的「yes」等于废掉对方的安全模型。本设计**明确不做这件事**，只在 [supervisor.md](supervisor.md) 的安全一节保留这条说明。
+Claude Code 自己有自动模式，没必要重复造；更重要的是，替对方按下工具授权的「yes」等于废掉对方的安全模型。早期设计据此不做专用确认工具；现行已有 terminal_answer_prompt，受用户开关及目标守卫约束，见 [supervisor.md](supervisor.md) 和现行 MCP 参考。
 
 ### P3 需要人确认时二选一（R3）
 
@@ -133,9 +147,9 @@ Poltergeist 里、可维护——用户能改、能加、能版本化，而不�
 
 同时删掉的还有 skill frontmatter 里的 `mode` 字段。展开在 [mcp.md](mcp.md)。
 
-### P7 边界铁律：不管理任务（R8）
+### P7 原边界：不管理任务（R8，#3499 已改写）
 
-Poltergeist 本身不管理任务。任务由其他系统 / 载体承载，AI 自己去读。Poltergeist 不干涉任务内容、不存任务、不排任务。
+原设计不存任务、不排任务。现行任务记录 v2 存任务正文、验收、负责人、小队、派单、进度和结论，不引入依赖图或自动任务排序。
 
 理由：一旦开始存任务，就要处理任务状态、依赖、冲突、持久化，能力层会长成一个任务系统，而市面上已有的任务载体比我们做得好。落实方式展开在 [mcp.md](mcp.md)。
 
@@ -143,7 +157,7 @@ Poltergeist 本身不管理任务。任务由其他系统 / 载体承载，AI �
 
 群聊与私信要有界面（[chatui.md](chatui.md)）；多终端可合并到 tab 菜单显示并打状态标记（[tabs.md](tabs.md)）。
 
-打 tab 标记在现状代码里有先例可循：GTK 侧响铃时走 `page.setNeedsAttention(true)`（`src/apprt/gtk/class/tab.zig:459`），macOS 侧已有 per-tab 颜色标记 `TerminalTabColor`（`macos/Sources/Features/Terminal/TerminalTabColor.swift:4`）。
+打 tab 标记在现状代码里有先例可循：GTK 侧响铃时走 `page.setNeedsAttention(true)`（`src/apprt/gtk/class/tab.zig:459`），macOS 原有 per-tab 颜色标记；当前已换 per-pane 的 `PaneColor.swift`（见 [tabs.md](tabs.md) 版本注）。
 
 ## 架构图
 
@@ -187,19 +201,19 @@ Poltergeist 本身不管理任务。任务由其他系统 / 载体承载，AI �
 | [mcp.md](mcp.md)               | R7、R8     | MCP 工具面、sidecar、身份识别、skill 体系、不管任务的边界 | sidecar 而非把 MCP 塞进核心；现成 IPC 不可复用（`src/apprt/embedded.zig:349-360`） |
 | [chatui.md](chatui.md)         | R9         | 群聊与私信界面的承载方式                                  | 原生 UI（参照 command palette）对比 imgui（参照 `src/inspector/Inspector.zig`）    |
 | [plugins.md](plugins.md)       | R3 的一半  | 插件的全部：一个常驻协议、订阅声明取代 `Kind`、插件与 agent 共用一个能力面、凭据、权限、照着写一个 | 拆掉 `Kind`（它同时管生命周期和契约，出过两次同一个 bug）；不写 SDK，让插件直接说 MCP 那套线协议 |
-| [plugin/](plugin/)             | —          | 随构建装出去的两个插件各自的说明（`archive`、`claude-code`） | 官方插件的说明和插件框架分开，改一个不牵动另一个 |
-| [projects.md](projects.md)    | —          | 群与项目一一绑定：谁为准、宿主的整份陈述、快照里的待办单、旧群补全 | 核心做完有测试，两个宿主都还没接 |
+| [plugin/](plugin/)             | —          | 随构建插件清单（归档、注册和预览） | 官方插件的说明和插件框架分开，改一个不牵动另一个 |
+| [projects.md](projects.md)    | —          | 群与项目一一绑定：谁为准、宿主的整份陈述、快照里的待办单、旧群补全 | 核心及两宿主均有接线，历史读数见各章 |
 | [storage.md](storage.md)      | —          | 核心自己的存储：流与记录两种形状、按天布局、往回翻       | 核心的存储是核心功能，不作为插件的数据源——插件那一半整个搬去了 plugins.md |
-| [roles.md](roles.md)           | —          | 角色：按终端决定 agent 手上有哪些工具、技能、提示词；哪几家宿主能在跑着的时候改 | **设计，未实现。** 不聚合上游 MCP（聚合会把宿主按服务器授权的能力吞掉）；角色技能走工具面而非文件（文件不按终端分） |
+| [roles.md](roles.md)           | —          | 角色：按终端决定 agent 手上有哪些工具、技能、提示词；哪几家宿主能在跑着的时候改 | 角色库与启动已实现；热换装原设计保留。不聚合上游 MCP（聚合会把宿主按服务器授权的能力吞掉）；角色技能走工具面而非文件（文件不按终端分） |
 | [surface.md](surface.md)      | —          | 菜单栏逐条盘点：哪些该经 MCP 开放给 AI，哪些故意不给    | 判据是「会不会让读到一段文字变成在这台机器上做一件事」 |
-| [gaps.md](gaps.md)            | —          | 作为 AI 原生终端还差什么：感知、记录、双向渠道、成本、注入 | 记录那两条已落地，论证保留；还缺的排在「排序」一节 |
+| [gaps.md](gaps.md)            | —          | 早期缺口清单：感知、记录、双向渠道、成本、注入 | 历史排序不是本版待办 |
 | [transcript.md](transcript.md) | —         | 终端转录：录滚出去的行，按终端按天落盘                    | 录第 2 层而不是原始字节流，量由内容决定而不是由重绘决定 |
 | [boundary.md](boundary.md)    | —          | 什么是功能、什么是扩展：核心存储不作为插件的数据源，预装不是特权 | 拆掉耦合而不是给耦合打补丁；`.claude` 产出退成插件，失败必须发给用户而非 agent |
-| [tasks.md](tasks.md)          | —          | 任务面板：存「谁在做哪件事」不存那件事；取消先说话再消失；通知按收件人的角色分 | 改写了 P7 的一半（P5 的同一个论证：只在设定那一刻存在的状态等于没有状态）；被监管的终端不因群消息被叫醒 |
+| [tasks.md](tasks.md)          | —          | 任务面板原设计及小队补记；现行正文/验收/派单见任务记录 v2 | 改写了 P7 的一半（P5 的同一个论证：只在设定那一刻存在的状态等于没有状态）；被监管的终端不因群消息被叫醒 |
 | [stats.md](stats.md)          | —          | 统计页（第三个 tab）：程序摆事实、总管做判断；八格布局；不做定时强制总结 | 判据是「这句话程序说得了吗」；真实数据否掉了按自然日切和按 `progress` 分段两种画法 |
 | [tabs.md](tabs.md)             | R10        | tab 合并与状态标记                                        | macOS 用 NSWindow tabbing，GTK 用 libadwaita，两套各写一份                         |
 
-## 分阶段路线
+## 分阶段路线（历史）
 
 全部落地。「验证方式」一栏写的是**实际做到的**，不是当初计划的。
 
@@ -214,7 +228,7 @@ Poltergeist 本身不管理任务。任务由其他系统 / 载体承载，AI �
 
 **共 152 个 poltergeist 单测**，加上 Ghostty 自身 3500+ 个测试的全量回归。
 
-## 验证到什么程度
+## 当时验证到什么程度
 
 诚实地讲清楚每一层：
 
@@ -255,39 +269,13 @@ zig build -Dapp-runtime=gtk -Dtarget=x86_64-linux-gnu -Demit-macos-app=false
 
 **注意不要走 `-Dapp-runtime=gtk` 而不带 `-Dtarget`**：那是「macOS 上的 GTK」，上游不支持这个组合，会在 `Surface.encodeKey` 里撞上 `keyboardLayout()`（macOS 分支要的方法 GTK 的 App 没有）。这不是本项目的问题，也不能当成 GTK 构建失败的证据 —— 真实目标是 Linux。
 
-## 怎么试
+## 怎么试（现行入口）
 
-需要一台装了 **Xcode 26** 的 macOS（构建 app 必需），或者一台 Linux（GTK 侧没有聊天窗口，其余可用）。
-
-```sh
-# 1. 构建
-zig build -Demit-macos-app=false
-macos/build.nu --scheme Ghostty --configuration Debug --action build
-open macos/build/Debug/Ghostty.app
-```
-
-配置里打开两个开关：
-
-```ini
-poltergeist-watch = true
-poltergeist-mcp = true
-```
-
-然后：
-
-1. 开两个终端，都跑起 agent。
-2. 在其中一个上执行菜单 **Agents → Make This Terminal a Supervisor**（命令面板里也有）。
-3. 在另一个上执行 **Agents → Supervise This Terminal**。
-4. 让被监督那个静置超过 `poltergeist-quiescence-after`（默认 3 分钟）。
-5. 看总管终端有没有收到 `[polter] terminal 0x... has gone quiet`。
-
-要试 MCP，把 `polter +mcp` 配给总管里的 agent 当 MCP server（socket 与 token 已经在它的环境变量里，不用配）。要试群聊，让总管调 `group_create` / `group_add`，再在总控台的「群聊」页签里看，或者在任意终端里敲 `polter +chat`（菜单项「Terminal Conversations」在任务 2080 去掉了）。
-
-**没跑通的话**：先看日志（`GHOSTTY_LOG` 的用法见 [preview-manual.md](../preview-manual.md)），`poltergeist:` 前缀的行会说明它认为自己在做什么。
+按 [开发预览手册](../preview-manual.md) 与仓根 AGENTS.md 选择平台、后台优先级和点名测试。mac/Windows 参加总控台与预览功能；Linux 由源码构建，不假设同等宿主功能。MCP 从 Polter 终端启动，使用 `polter +mcp`，环境中的 socket/pipe 与 token 已由宿主提供。启用的注册插件负责注册，默认只启用 Claude Code 注册插件。调用 `me` 可核对自己的身份。现行工具与权限查上方双语参考。
 
 ## 安全边界
 
-- **明确不做自动点 yes**（P2）。理由见上：替对方按授权键等于废掉对方的安全模型，且 Claude Code 自己已有自动模式。
+- 专用确认受总管身份、目标可达、用户授权开关及当前确认框状态限制；用户关闭开关时遵照其意图。原 P2 设计理由留在上方。
 - 注入路径复用现有的粘贴通道 `Surface.textCallback`（`src/Surface.zig:3308`）→ `completeClipboardPaste`（`src/Surface.zig:5914`），从而继承 bracketed paste 封装与控制字节剥除（`src/input/paste.zig:46-91`），不另开一条绕过既有编码的旁路。**但继承的不是不安全粘贴确认** —— 调用点传的是 `allow_unsafe = true`（`src/Surface.zig:3313`），确认分支据此直接放行（`src/Surface.zig:5936-5938`），所以长度上限与内容白名单必须由 Poltergeist 自带，见 [mcp.md](mcp.md)。
 - 通知要限流。现状代码里已有可直接参照的写法：`showDesktopNotification`（`src/Surface.zig:6038`）用 Wyhash 摘要 + 时间戳做「每秒最多一条」「相同内容短期抑制」。
 - 完整的权限矩阵、审计日志、鉴权与竞态守卫展开在 [supervisor.md](supervisor.md) 与 [mcp.md](mcp.md)。
@@ -324,7 +312,7 @@ poltergeist-mcp = true
 | 聊天界面平台 | **一期只做 macOS 原生 UI**，GTK 推后到二期                       | [chatui.md](chatui.md)「选型结论与分期」       |
 | Skill 形态   | **给总管 AI 读的提示词**，不是程序侧状态机；约束部分仍是程序硬闸 | [mcp.md](mcp.md)「skill 是提示词，不是状态机」 |
 
-## 未决问题
+## 早期未决问题及后续记录
 
 1. 静止阈值的默认值取多少，以及是否需要按被监督程序类型给不同预设 —— 待实测数据。默认 3 分钟是猜的。
 2. ~~采样来源落在哪一层~~ —— **已定并落地**：termio 线程的 libxev 定时器，每秒一次（`src/termio/Thread.zig`）。选它而不是渲染线程，是因为窗口不可见时渲染线程根本不跑，而挂机过夜正是窗口不可见的时候。

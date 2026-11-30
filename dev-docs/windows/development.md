@@ -1,5 +1,7 @@
 # Windows：怎么动手
 
+> **v0.11.2492 命令补充：** 本章开头的移植实验和后续测量保留原记录。今天执行构建/测试以前先按仓根 `AGENTS.md` 的限并发、后台优先级、点名测试基线及 watchdog 规则；开发 worker 不独自冷编 WINCROSS 或出包。大构建由 Windows 真机测试 worker 负责；本章旧示例不覆盖该规则。
+
 设计和取舍在 [design.md](design.md)；这里只讲怎么做，以及每一步做完拿什么证明它成了。
 
 ## 本章覆盖什么
@@ -377,7 +379,7 @@ CARGO_TARGET_DIR=/tmp/host-tgt cargo test  --no-run --target x86_64-pc-windows-g
 
 便宜的补法是直接在 exe 里找测试名：
 
-```sh
+```text
 strings -a <测试 exe> | grep -c d2_a_wait_that_times_out_names_the_holder
 ```
 
@@ -1376,7 +1378,7 @@ failed command: ./.zig-cache/o/.../ghostty-test --cache-dir=... --listen=-
 
 **判据**：别看这行，也别只信退出码，**加 `--summary all` 看计数**：
 
-```sh
+```text
 zig build test -Demit-xcframework=false --summary all > full.log 2>&1; echo "EXIT=$?"
 → Build Summary: 86/86 steps succeeded; 3975/3991 tests passed (16 skipped)
 ```

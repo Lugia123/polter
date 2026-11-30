@@ -1,5 +1,7 @@
 # Windows：新建标签页时选 shell（任务 #1778 ②、#1804）
 
+> **v0.11.2492 静态复核：** 规则仍在 shell_profiles.rs:profiles，Host 发现于 shell_menu.rs:detected；`default_shell.zig:pick` 只选 PowerShell 7/Windows PowerShell，找不到时实际是 Config.zig 的调用者回退 cmd.exe，并非 pick 自己返回 cmd。
+
 用户定的是 1778 v1 设计图里的 **B**（`polter-artifacts/1778-shell-profile/v1/`）：标签栏「+」右边紧挨一个 14px 的下拉三角。
 
 | 操作 | 结果 |

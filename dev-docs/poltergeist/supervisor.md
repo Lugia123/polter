@@ -1,5 +1,7 @@
 # 总管、监督关系与「按住」
 
+> **v0.11.2492 版本注：** 现行参数权限见 [MCP 双语参考](../../docs/mcp-terminal-control_CN.md)；授权由 `rpc.zig:authorize/authorizeNamed` 与 `Bus.zig:mayAuthorise` 决定。默认 poltergeist-may-authorise=true（Config.zig），单终端用户设置优先；这不是文件或模型沙盒。任务派发、频道及正文采用 [v2 契约](task-records-v2-contract.md)，旧任务「只写一行」不再是新任务规范。
+
 > 最后更新对应的 git commit：`0592d045a`（可达性规则改写、`terminal_key`、护盾、`terminal_action` 的治理拒绝、终端转录这几轮改动部分尚在工作树里，未提交）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 > 状态：**大部分已实现**。已落地：监督关系与上班/下班状态（`src/poltergeist/Bus.zig`）、「被按住的终端禁止下班」与「只有用户能按住」两条程序硬闸、静止通知注入（`src/Surface.zig` 的 `typePoltergeistText`）、五个键绑定 action（`poltergeist_supervisor` / `poltergeist_toggle_watch` / `poltergeist_toggle_held` / `poltergeist_toggle_shielded` / `poltergeist_toggle_chat`，`src/input/Binding.zig:694-735`）、护盾 `Entry.shielded`（`src/poltergeist/Bus.zig:219`）、「连续 n 次」的 rounds 计数（随 `terminal_list` 给总管）、skill 体系（`src/poltergeist/skills/`）。

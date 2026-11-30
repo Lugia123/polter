@@ -51,7 +51,7 @@ These are specific and each one has a place in the code.
   implemented, which is why the number is published as three; every one of the
   72 now gets a named answer and none falls through to a bare tag number. Both numbers are measured rather than
   remembered, and the commands are in
-  [`dev-docs/windows/status.md`](dev-docs/windows/status.md) — **an earlier version of
+  [`dev-docs/windows/status.md`](windows/status.md) — **an earlier version of
   this line said 24, from a command anchored to line numbers that had moved.**
 - **The `archive` plugin's Windows script — done, and left here for the way
   this line was wrong.** It said the plugin shipped only `archive.py` and was

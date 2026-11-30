@@ -1,5 +1,7 @@
 # Roadmap
 
+> **Historical roadmap:** The 0.9/0.10 status and future plans below describe the planning snapshot, not the v0.11.2492 capability list. For the current release overview see [README](README.md).
+
 [中文版](ROADMAP_CN.md)
 
 Polter's aim, stated once so the rest can be measured against it: **a

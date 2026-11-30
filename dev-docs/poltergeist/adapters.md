@@ -1,5 +1,7 @@
 # CLI 适配器：hook 优先，屏幕兜底
 
+> **版本注（v0.11.2492，`76f9170f0`）：** 下文顶部「设计，未实现」是 v0.9 原始设计状态，非本版本状态。现有 `plugins/{claude-code,codex,opencode,opencode-v2,antigravity}/adapter.py` 均实现 hook 配置路径，`src/poltergeist/agent_cli.zig` 的 `Launch`、`HooksHeard` 和 `src/poltergeist/agent_event.zig` 承接事件。是否实际接通由版本、启动配置与已收到事件决定。本次只核对源码，未对各 CLI 做真机复验；保留下文原始调研与未决项。
+
 > 状态：**设计，未实现**。分支 `feature/v0.9`，起点 `acb2cd090`。
 > 事实源：Claude Code 官方文档 hooks / agent-teams / cross-session-messaging 与
 > anthropics/claude-code `CHANGELOG.md`（2026-09-27 取原文）；其它六家见第八节。

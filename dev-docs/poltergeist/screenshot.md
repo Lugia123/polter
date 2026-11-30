@@ -1,5 +1,7 @@
 # 截图：全局快捷键、框选与标注、粘进 AI CLI
 
+> **v0.11.2492 版本注：** 下文按设计轮次保留。当前源码 MCP 注册已有七项 `screenshot_*`；平台宿主分别为 `macos/Sources/Features/Screenshot/ShotAgentHost.swift` 与 `windows/host/src/shot_agent.rs`；公共类型在 `src/poltergeist/screenshot.zig`。工具权限、参数见 [MCP 参考](../../docs/mcp-terminal-control_CN.md)。源码存在不等于本文每个设计点均已完成或本版本经过真机验证。
+
 > 状态：设计已定（2026-10-06），开发中。本文是 mac 与 Windows **共用的一份规格**，
 > 两边实现都以这里为准；两边有出入时，先改这份文档，再改代码。GTK 本轮不做。
 

@@ -1,5 +1,7 @@
 # Windows 宿主的「项目」：哪页是哪页、随改随存、整个打开
 
+> **版本注（v0.11.2492）：** 下文 2026-10-13 的真机／交叉编译证据保持原归属；mac 已有 `ProjectLink.swift`，项目不再只有 Windows 接线。当前两宿主源码与共享 `src/poltergeist/Projects.zig` 是事实源。
+
 > 状态（任务 #1496 两批都交了，2026-10-13）：**规则有测试；宿主接线交叉编译通过，一次都没有在 Windows 上跑过。**
 > 设计：`control-room-design/v20/DESIGN.md`；两端契约：[`../poltergeist/projects.md`](../poltergeist/projects.md)。
 > 还没做的在第 4 节，上测试机要看的在第 5 节。

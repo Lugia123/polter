@@ -1,5 +1,7 @@
 # Windows：用 Rust 做壳，走 embedded 这条缝
 
+> **历史设计边界：** 本文的「今天」和成本读数指移植选型阶段，不是 v0.11.2492 的功能清单。当前 Rust 宿主仍在 windows/host/，核心接口仍在 src/apprt/embedded.zig 与 include/ghostty.h；现行操作另见 development.md。
+
 ## 本章覆盖什么
 
 - 为什么是 Rust 写壳 + `embedded` apprt，而不是复用 GTK、也不是再写一个 Zig `Runtime`

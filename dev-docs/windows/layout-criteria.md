@@ -1,5 +1,7 @@
 # 判据：`terminal_layout` —— 一次调用给出整份形状
 
+> **v0.11.2492 静态复核：** 旧二参签名仍是现有标签用法；新 schema 支持 into（与 id 互斥）、stack。Windows 路径仍经 layout.rs、tabs.rs 的 drain_for_layout；现行参数见 [MCP 清单](../../docs/mcp-terminal-control_CN.md)。原六格是历史测试设计，未重新跑。
+
 这一族是 346：`terminal_layout(id, layout)` 把一棵树的形状**一次性**交给宿主，宿主
 解析、校验、排队、**返回前排空队列**，再从出参把每一格的 id 读回来。实现在
 `windows/host/src/layout.rs`（解析 / 校验 / 回执）、`windows/host/src/tabs.rs`

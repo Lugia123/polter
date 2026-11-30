@@ -1,5 +1,7 @@
 # Ghostty 整体架构
 
+> **v0.11.2492（`76f9170f0`）架构补充：** 本文原始模块规模、行号与测试读数固定于下列历史提交，勿作当前计数。Polter 在继承的 Ghostty 核心之上增加 `src/poltergeist/`（`main.zig` 为导出入口，`Bus.zig` 监督，`Chat.zig` 群聊，`Tasks.zig` 任务，`ControlRoom.zig` 总控台，`rpc.zig` 授权及分发）；`src/cli/mcp.zig` 是 stdio sidecar。Windows 还有 Rust 宿主（`windows/host/`）经 embedded apprt 调核心，[Windows 设计](windows/design.md)；GTK 与 macOS 仍使用各自已有宿主，并不承诺同等功能。现行 MCP 见 [双语参考](../docs/mcp-terminal-control_CN.md)。
+
 > 最后更新对应的 git commit：`f81dcadc8`（`f81dcadc82ea2afdcf2dc92929037701122f05b5`，2026-08-14）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 
@@ -45,7 +47,7 @@ Ghostty 是一个与平台无关的 Zig 核心，加一层在编译期选定的�
 | `src/config/`            | 20 个 `.zig`         | 配置系统，`src/config/Config.zig` 单文件 11120 行                |
 | `src/input/`             | 17 个 `.zig`         | 按键编码与键绑定，`src/input/Binding.zig` 单文件 4924 行         |
 | `src/inspector/`         | 13 个 `.zig`         | 终端检查器（inspector）                                          |
-| `src/cli/`               | 28 个 `.zig`         | `ghostty +<action>` 形式的 CLI action                            |
+| `src/cli/`               | 28 个 `.zig`         | `polter +<action>` 形式的 CLI action                            |
 | `src/os/`                | 33 个 `.zig`         | 操作系统适配层                                                   |
 | `src/datastruct/`        | 11 个 `.zig`         | 通用数据结构，含 `BlockingQueue`                                 |
 | `src/build/`             | 37 个 `.zig`         | 构建脚本包（产物、xcframework、i18n 等）                         |
@@ -132,7 +134,7 @@ Ghostty 在编译期一次性钉死三样东西：用哪个 apprt、用哪个渲
 ### macOS：Swift 应用驱动 Zig 库
 
 1. Swift 的 `main.swift` 先调 `ghostty_init`（`macos/Sources/App/main.swift:8`），C 侧实现同样是 `global.init`，失败返回 1（`src/main_c.zig:110-135`）。
-2. 再调 `ghostty_cli_try_action()`（`macos/Sources/App/main.swift:31`）：有 action 就执行并退出进程，没有则直接返回（`src/main_c.zig:139-148`）。这是 `ghostty +version` 一类命令在 macOS 上仍然可用的原因。
+2. 再调 `ghostty_cli_try_action()`（`macos/Sources/App/main.swift:31`）：有 action 就执行并退出进程，没有则直接返回（`src/main_c.zig:139-148`）。这是 `polter +version` 一类命令在 macOS 上仍然可用的原因。
 3. 然后才进 `NSApplicationMain`（`macos/Sources/App/main.swift:33`）。
 4. Swift 侧构造运行时配置（含 `wakeup_cb`、`action_cb`）并调 `ghostty_app_new`（`macos/Sources/Ghostty/Ghostty.App.swift:61-71`），C 侧 `app_new_` 先 `CoreApp.create`，再创建并 `init` embedded 的 `App`（`src/apprt/embedded.zig:1426-1440`）。
 5. Swift 的 `appTick()` 调 `ghostty_app_tick`（`macos/Sources/Ghostty/Ghostty.App.swift:107-109`）→ `v.core_app.tick(v)`（`src/apprt/embedded.zig:1444-1448`）→ `App.tick` 的全部工作就是排空 app mailbox（`src/App.zig:156-159`）。

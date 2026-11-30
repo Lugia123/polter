@@ -1,5 +1,7 @@
 # Windows 菜单的中文字面量，和它们该用的 msgid
 
+> **v0.11.2492 版本注：** 本文是迁移批次的字面量对照记录。旧 `settings_ui.rs` 已拆分；当前 `Reset Terminal` 在 `windows/host/src/ctxmenu.rs`，颜色当前事实源是 `macos/Sources/Features/Terminal/PaneColor.swift` 的 `englishName` / `localizedName`，不再是 `TerminalTabColor.swift`。下面旧批次定位保留。
+
 ## 先说一条格式上的偏离
 
 561 要求每行写成「文件:行号 | 中文原文 | 英文 msgid | 来源」。**这份表没有行号**，

@@ -1,5 +1,7 @@
 # 项目自动保存：结构与 scrollback
 
+> **版本注（v0.11.2492）：** 下文「tab 和项目绑定还不存在」属于设计起点；当前 `ProjectLink.swift` 处理项目订单，mac `ProjectScrollback.swift` 与 Windows `project_session.rs` 实现快照及项目会话。旧设计推导保留，未对每条恢复行为做真机复测。
+
 > 最后更新对应的 git commit：`3714cf132`
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 

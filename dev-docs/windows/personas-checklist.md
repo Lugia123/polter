@@ -1,5 +1,7 @@
 # 角色界面（Windows）：给人看的核对清单
 
+> **v0.11.2492 版本注：** 保留 #571/#701 检查历史；当前角色菜单仍见 personas.rs，角色库及启动器、小队库以实际角色注册和 [MCP 清单](../../docs/mcp-terminal-control_CN.md) 为准，旧编辑器条目不作为当前判据。
+
 > 任务 571。对应代码 `windows/host/src/personas.rs`（当时还有 `personas_ui.rs`），
 > 自动化部分是那里的测试。
 >

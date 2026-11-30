@@ -1,11 +1,6 @@
 # The tool surface
 
-Every one of Polter's forty MCP tools, what it does, and which are the
-supervisor's alone. This is a reference — read it when you want to know exactly
-what a call does. [The README](../README.md#what-it-does) has the shape of it in
-a short list, which is enough to use the thing.
-
-Tools marked 🔑 are the supervisor's alone.
+For the current 85-tool inventory, parameters and standing, see the [MCP reference](../docs/mcp-terminal-control.md) (`76f9170f0` / v0.11.2492). This page retains operating notes for earlier tools; it is not an exhaustive list. 🔑 marks supervisor-only methods; target permissions are separate.
 
 ### Seeing and driving a terminal
 
@@ -33,28 +28,16 @@ anyone, watched ones and supervisors to a supervisor, shielded ones to nobody.
 | `group_add` 🔑      | Put a terminal in a group. `history: none` starts it from now, `all` hands it everything still on the log.                                                                                                      |
 | `group_remove` 🔑   | Take a terminal out of a group.                                                                                                                                                                                 |
 | `group_members`     | Who is in a group and what each terminal is currently called. Worth reading before handing out work: a group can't reach a terminal that isn't in it.                                                            |
-| `group_post`        | Say something in a group you're in. Others are told there's a message; when they read it is theirs to decide.                                                                                                   |
-| `group_read`        | The messages you haven't seen. Pass the last `seq` as `since` to carry on. A message marked `summary` stands in for older ones that were compacted away.                                                        |
-| `group_list`        | Which groups you're in.                                                                                                                                                                                         |
+| `group_post`        | Post to a group or task channel; a plain post wakes only the supervisor, while a mention requests delivery and reports its outcome.                                                                                                   |
+| `group_read`        | The messages you haven't seen. Omit `since` to advance your unread cursor; explicit `since` pages from that exclusive seq without advancing. A message marked `summary` stands in for older ones that were compacted away.                                                        |
+| `group_list`        | Workers see joined groups; supervisors see all, with joined status.                                                                                                                                                                                         |
 | `group_history`     | Further back than memory holds, read from the day files. Page with `before_seq`, using the smallest `log_seq` you've seen; `more: false` means you're at the beginning. The in-group `seq` is always 0 here — the log doesn't record it. **Searchable**: `match` is a substring of the message text with ASCII case ignored, `since_ms` and `until_ms` bound it in wall-clock time. This is the road back to what a compaction took out of the group — without it, finding one sentence from last night means paging back through the whole night into the context the compaction existed to free. |
 | `group_compact` 🔑  | Replace everything up to `through` with a summary you write. `/compact`, for a conversation.                                                                                                                    |
-| `group_set_brief` 🔑 | Say what a group is for, in your own words. Write it right after creating one — in eight hours `group_list` shows a name you no longer recognise, and that's exactly when you have to decide whether it still needs minding. Only you and the person at the keyboard see it. |
+| `group_set_brief` 🔑 | Say what a group is for, in your own words. Write it right after creating one — in eight hours `group_list` shows a name you no longer recognise, and that's exactly when you have to decide whether it still needs minding. Everyone in the group can read it; only the supervisor writes it. |
 
 ### The task panel
 
-The panel is the only thing that survives a restart, a compaction and the night.
-Handing out work is four steps: `task_create` → `group_post` for the record →
-`terminal_send` with the actual instruction → `task_assign`.
-
-| Tool              | What it does                                                                                                                                                                                                          |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `task_create` 🔑  | Put one line on a group's panel; it answers with a task number. The acceptance test and the detail go in the message you send the worker, not here. Only in a group you made.                                          |
-| `task_assign` 🔑  | Say which terminal is doing it. A line is typed into that terminal saying the task is theirs, and only then does the panel record it — an assignment nobody was told about is one only you can see, and the group cannot carry it because a watched terminal isn't woken by a post. **Read the reply**: if the terminal could not be told, nothing was assigned. What the work *is* still goes in your own `terminal_send`. id `0` takes it back off somebody without cancelling it, and types nothing. |
-| `task_close` 🔑   | The work is done and you've checked it. Nothing is sent to the worker: it finished, it reported, this is you agreeing. It stays on the panel to read back in the morning and leaves the worker's own `task_list`.       |
-| `task_cancel` 🔑  | Call a task off. A line is typed into the worker's terminal telling it to stop, and only then does the task leave its list — otherwise it has no reason to look at the panel again and carries on with work nobody wants. **Read the reply**: it says whether the worker was actually told. If its terminal has gone, this refuses and the task stays open rather than pretending. |
-| `task_progress`   | Move one of your own along: `queued`, `working`, `blocked`, `done`. Yours only, and only while it's open — a closed or cancelled one refuses, which is how you find out you missed a cancellation. Set `blocked` the moment it's true; that's the one a supervisor is watching for. `done` says you believe it's finished, not that it's closed. Report in the group too, naming the number. |
-| `task_list`       | The tasks in a group. A supervisor is handed the whole panel, closed and cancelled included; anybody else is handed its own still-open tasks and nothing else — what your peers are doing isn't yours to spend context on. |
-| `task_history`    | Not what the panel says now, but **when it came to say it**: every create, assign, progress, close and cancel, with its time. `task_list` answers "where does this stand"; this answers "what happened overnight" — which of the two you want is usually obvious once you've asked the wrong one. Pages the same way the conversation does. |
+Task creation requires a stored body and acceptance criterion. Assigning and dispatching are separate actions: `task_create` → `group_post` for the record → `task_assign` → `task_dispatch`. A task with a body must be successfully dispatched to the current seat/terminal/session before working; only a squad lead sets progress, and blocked requires reason. Closing requires conclusion and cancellation requires reason. `task_detail` reads task contents, dispatches, task-channel messages and the timeline.
 
 ### Who you are, and whether you're on duty
 
@@ -71,7 +54,7 @@ Handing out work is four steps: `task_create` → `group_post` for the record �
 | Tool                           | What it does                                                                                                                                                                                          |
 | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `set_watch` 🔑                 | Take a terminal under your eye, or let it go. Watching puts its quiet spells in your `notices` and marks the terminal, which is what puts it out of a non-supervisor's reach. It is _not_ why you can read it — any supervisor can read and type into any terminal. `watch` is required and must be spelled exactly; a wrong argument is refused rather than ignored, because the two directions are not equally easy to undo. |
-| `set_quiescence_threshold` 🔑  | How long a given terminal must sit still before it counts as quiet, in milliseconds.                                                                                                                  |
+| `set_quiescence_threshold` 🔑  | Set stillness (ms) or tool-call silence (no_tool_call_ms); 0 disables the latter, null restores the configured value.                                                                                                                  |
 | `terminal_limits` 🔑           | Resource lines for a terminal you opened as your worker: memory as a size or a share of the machine, process count, up to four warn lines and one kill line, each counting once a reading has stayed over it for `for` (10 s). `{}` clears them; there are no defaults. `role_launch` and `terminal_open` take the same `limits`. Every terminal's reading is in `terminal_list` under `resources`. |
 | `notices` 🔑                   | What you haven't been shown yet: who went quiet and for how long, who came back. Reading clears them, so nothing arrives twice. You're handed this on a timer too, but calling it yourself each time you finish something beats being interrupted. |
 | `notify_user` 🔑               | Ask for the person to be told. `reason: needs_user` when the work is stopped on a human decision or action; `reason: authorisation` for a terminal stopped on a permission prompt — the same path as `needs_user` (plugins are still handed `authorisation`), and both go out at any hour. `reason: scheduling` for a question you could answer yourself (keep going, change tack, give up); those are held back during the hours the user set aside and handed back to you to decide. An unknown reason is refused with `BadReason`. **Read the reply**: it says whether the message went anywhere. |

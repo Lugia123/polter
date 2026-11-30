@@ -1,5 +1,7 @@
 # archive
 
+> **版本注（v0.11.2492）：** 随包清单仍包含 archive（GhosttyResources.zig）；此页的事件/落点示例是附加归档设计，主记录不依赖其启动。完整 manifest、settings 以 `plugins/archive/` 当前文件为准。
+
 **订阅 `chat`**：把每条群聊消息另存一份到文件系统，**一天一个文件，所有群排在
 一条时间线上**。
 
@@ -37,7 +39,7 @@
 
 ## 订阅声明
 
-```json
+```text
 "wants": { "events": ["chat"], "calls": [], "groups": ["*"], "network": false, "exec": [] }
 ```
 

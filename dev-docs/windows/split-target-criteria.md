@@ -1,5 +1,7 @@
 # 判据：分屏动作作用在**指名的**那一格
 
+> **v0.11.2492 静态复核：** tabs.rs 当前 `acting_pane` 9 行、`unwrap_or(tab.focused)` 1 行，满足下方文本形状地板（按匹配行计数）；这不是行为测试通过。
+
 **这份文件覆盖 382 那一族四条动作**：`new_split` / `goto_split` / `resize_split` /
 `toggle_split_zoom`。它们从前一律作用在**当前有焦点**的那一格，所以一个指名了 pane 的
 工具调用会改到别的 pane 上，**而日志说它成功了**。

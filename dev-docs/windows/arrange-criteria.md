@@ -1,5 +1,7 @@
 # 判据：整理标签与分屏——只移动，不关掉重开（任务 1571，Windows 真机清单）
 
+> **v0.11.2492 静态复核：** tabs.rs 中 `arrange_layout`、`move_tab_for_tool` 仍在；layout.rs 中 `parse_envelope`、`perform_tab_move` 仍在。现行 schema 的 `id` 与 `into` 二选一，涉及的全部 pane 均过授权检查；保留原真机判据及历史读数，不宣称本版实测。
+
 这份清单给 Windows 测试员用。要验证的是 1571 在 Windows 宿主上的三件事：
 
 - `terminal_layout` 可以把别的标签、别的窗口里的终端**移**进来；

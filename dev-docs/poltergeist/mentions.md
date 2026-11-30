@@ -1,5 +1,7 @@
 # 群里点名（mention）与直投
 
+> **版本注（v0.11.2492）：** 本文最初是公共频道点名契约；如今 `group_post` 还有可选 task，0 为公共频道，单一开放任务小队默认进入自己的频道。点名必须是群成员、且能读取该频道；`task_detail` 的 channel_visible 区分不可见与空。其余送达守卫继续以 `src/poltergeist/rpc.zig` 与 `src/cli/mcp.zig:group_post` 为准。
+
 > 任务 575。这份是契约，动手前整份读完。与代码冲突以代码为准，
 > 与这份冲突的旧说法作废。
 

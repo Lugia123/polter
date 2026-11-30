@@ -1,5 +1,7 @@
 # 边界：什么是功能，什么是扩展
 
+> **版本注（v0.11.2492）：** 下文是早期核心与插件分界的决策记录；注册 的当前实现见 provisioning.md 版本注及 GhosttyResources.zig 的随包清单，原已删除 register.zig 只作历史出处。
+
 > 最后更新对应的 git commit：`e172cd2ed`（第四节的多语言边车这一轮改动尚在工作树里，未提交）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 > 状态：**四条决定都已拍板，也都落了地。**落地分散在 `Plugin.zig`、

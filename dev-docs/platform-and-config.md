@@ -17,7 +17,7 @@
 - VT 解析、`Screen`/`PageList`、kitty 协议的终端侧状态、libghostty-vt —— 见 `dev-docs/terminal-core.md`。
 - 渲染后端、着色器、字体栈 —— 见 `dev-docs/rendering-and-font.md`。
 - 所有构建、运行、调试命令的完整用法 —— 见 `dev-docs/preview-manual.md`。
-- 具体配置项的取值语义。那属于 Ghostty 官方文档与 `ghostty +show-config --docs` 的范围，本文只讲配置系统本身的机制。
+- 具体配置项的取值语义。那属于 Ghostty 官方文档与 `polter +show-config --docs` 的范围，本文只讲配置系统本身的机制。
 
 ## 一句话概括
 
@@ -234,7 +234,7 @@ pub const must_draw_from_app_thread = true;
 2. `ghostty_cli_try_action()` 执行 `+xxx` 形式的 CLI action 并在命中时退出（`macos/Sources/App/main.swift:29-31`）。
 3. 最后才是 `NSApplicationMain(CommandLine.argc, CommandLine.unsafeArgv)`（`macos/Sources/App/main.swift:33`）。
 
-这解释了为什么 macOS 上 `Ghostty.app/Contents/MacOS/ghostty` 同时是 GUI 入口和 CLI 入口。
+这解释了为什么 macOS 上 `Polter.app/Contents/MacOS/polter` 同时是 GUI 入口和 CLI 入口。
 
 ### 边界不是 bridging header
 
@@ -267,16 +267,16 @@ macOS 的全局键绑定用 `CGEventTap` 实现，`GlobalEventTap` 是单例并�
 
 1. 用 `swiftlint` 格式化与检查 Swift 代码。
 2. 若修改了 `macos/` 之外的代码，先跑 `zig build -Demit-macos-app=false` 更新底层库，再构建 macOS 应用。
-3. 用 `macos/build.nu` 构建应用而不是 `zig build`；产物在 `macos/build/<configuration>/Ghostty.app`。
+3. 用 `macos/build.nu` 构建应用而不是 `zig build`；产物在 `macos/build/<configuration>/Polter.app`。
 4. 单元测试用 `macos/build.nu --action test`。
 
 `build.nu` 的机制：用 `env -i` 清空环境（注释说明是为了避免 Nix shell 的 `NIX_LDFLAGS`/`NIX_CFLAGS_COMPILE` 干扰）后调 `xcodebuild`，`SYMROOT` 指向 `macos/build`；`--action test` 时自动追加 `-skip-testing GhosttyUITests`，因为 UI 测试需要特殊权限（`macos/build.nu:3-31`）。
 
 ### AppleScript 与 App Intents
 
-`macos/Polter.sdef:5-297` 的 Ghostty Suite 含 4 个 class（`application`/`window`/`tab`/`terminal`）、1 个 record-type（`surface configuration`）、4 个 enumeration（split direction/input action/mouse button/scroll momentum）和 16 条 command；`:298` 之后是 Standard Suite。
+`macos/Polter.sdef:5-297` 的 Polter Suite 含 4 个 class（`application`/`window`/`tab`/`terminal`）、1 个 record-type（`surface configuration`）、4 个 enumeration（split direction/input action/mouse button/scroll momentum）和 16 条 command；`:298` 之后是 Standard Suite。
 
-`macos/AGENTS.md:19-23` 硬性规定 sdef 顶层定义顺序必须是 Classes → Records → Enums → Commands。入口与对象访问器要用 `NSApp.isAppleScriptEnabled` 与 `NSApp.validateScript(command:)` 守卫（`macos/AGENTS.md:16-18`，实际用法可见 `macos/Sources/Features/AppleScript/ScriptTerminal.swift:37`），整体受配置项 `macos-applescript` 控制，默认 `true`（`src/config/Config.zig:3489`）。测试时 `osascript` 必须用 app bundle 的绝对路径而不是应用名，以免打到错误的应用（`macos/AGENTS.md:24-34`）。
+`macos/AGENTS.md:19-23` 硬性规定 sdef 顶层定义顺序必须是 Classes → Records → Enums → Commands。入口与对象访问器要用 `NSApp.isAppleScriptEnabled` 与 `NSApp.validateScript(command:)` 守卫（`macos/AGENTS.md:16-18`，实际用法可见 `macos/Sources/Features/AppleScript/ScriptTerminal.swift:37`），整体受配置项 `macos-applescript` 控制，默认 `true`（`src/config/Config.zig` 的 macos-applescript 字段）。测试时 `osascript` 必须用 app bundle 的绝对路径而不是应用名，以免打到错误的应用（`macos/AGENTS.md:24-34`）。
 
 App Intents 是另一套机制，位于 `macos/Sources/Features/App Intents/`，含 8 个 `*Intent.swift` 文件、`GhosttyIntentError.swift`、`IntentPermission.swift`，以及 `Entities/` 下的 `CommandEntity.swift` 与 `TerminalEntity.swift`。
 
@@ -310,12 +310,31 @@ App Intents 是另一套机制，位于 `macos/Sources/Features/App Intents/`，
 
 | 平台              | 新名（1.3.0 起）         | 旧名（<1.3.0）   | 出处                             |
 | ----------------- | ------------------------ | ---------------- | -------------------------------- |
-| 全平台 XDG        | `ghostty/config.ghostty` | `ghostty/config` | `src/config/file_load.zig:12-34` |
-| macOS App Support | `config.ghostty`         | `config`         | `src/config/file_load.zig:63-71` |
+| XDG（Windows 亦用此路径规则） | `polter/config.polter` | `polter/config` | `src/config/file_load.zig:12-34` |
+| macOS App Support | `~/Library/Application Support/<bundle-id>/config.polter` | 同目录 `config` | `file_load.zig` / `src/os/macos.zig:commonDir`；`<bundle-id>` 见 `src/build/bundle_id.zig` |
 
 `preferredDefaultFilePath` 在 macOS 上优先 Application Support，其次 XDG，两者都不存在时返回 Application Support；其他平台只用 XDG（`src/config/file_load.zig:105-130`）。
 
-新旧两份同时存在时会打两条 warn 并按「先旧后新」的顺序都加载（`src/config/Config.zig:4141-4152`）。一份都不存在时会写一个模板配置文件（`:4191-4204`）。
+Windows 的 XDG 基目录先查 XDG_CONFIG_HOME，再查 LOCALAPPDATA（`src/os/xdg.zig:config/dir`）；未提供才走 home 下的 .config。新旧两份同时存在时会打两条 warn 并按「先旧后新」的顺序都加载（`src/config/Config.zig:4141-4152`）。一份都不存在时会写一个模板配置文件（`:4191-4204`）。
+
+### Polter 现行高影响配置（v0.11.2492）
+
+以下是 `src/config/Config.zig` 的字段默认值，不代表用户覆盖后的值。运行时可通过 `config_get`（总管只读）或 `polter +show-config --default --docs` 查阅。
+
+| 配置 | 默认 | 边界 |
+| --- | --- | --- |
+| poltergeist-mcp | true | 宿主 MCP 总开关 |
+| poltergeist-register-mcp | true | 只让启用的注册插件工作，不保证所有 CLI 已注册 |
+| poltergeist-watch | false | 默认不主动采样 |
+| poltergeist-quiescence-after | 3min | 静止阈值 |
+| poltergeist-calls-silent-after | 15min | 未调工具时钟，与静止不同 |
+| poltergeist-may-authorise | true | 单终端用户设置可覆盖；仍受方法和目标权限约束 |
+| poltergeist-notify-window | 空字符串 | 调度通知时间窗；needs_user/authorisation 不受其约束 |
+| poltergeist-worktree-location | beside | 新树在仓库旁；inside 在 .polter-worktrees；已有树不移动 |
+| polter-control-room-at-launch | true | 开机总控台，取决于宿主实现 |
+| screenshot-agent-access | allow | 仅 macOS/Windows 实现；deny 禁止 agent 截图，不影响用户亲自截图 |
+
+Windows XDG 回退 LOCALAPPDATA；Windows 的 MCP transport 是命名管道，macOS/Linux 使用 POSIX socket。应用界面功能不因 core 注册同一方法就自动跨平台等价。
 
 ### 条件配置
 
@@ -414,7 +433,7 @@ CLI 参数也能通过 `zig build run` 转发：`app_runtime` 非 `.none` 时走
 
 默认表硬编码在 `Config.Keybinds.init` 里并按平台分支。以 inspector 为例：通用/Linux 侧是 `ctrl+shift+i`（`src/config/Config.zig:6875-6880`），macOS 侧是 `cmd+opt+i`（`:7222-7227`），两处注释都写着 "Inspector, matching Chromium"。
 
-查看当前生效的绑定用 `ghostty +list-keybinds`，选项是 `--default`、`--docs`、`--plain`（`src/cli/list_keybinds.zig:15-25`）；列出全部可用动作用 `ghostty +list-actions`（`src/cli/ghostty.zig:51`）。
+查看当前生效的绑定用 `polter +list-keybinds`，选项是 `--default`、`--docs`、`--plain`（`src/cli/list_keybinds.zig:15-25`）；列出全部可用动作用 `polter +list-actions`（`src/cli/ghostty.zig:51`）。
 
 ### 输入栈的手工验证矩阵
 
@@ -442,7 +461,7 @@ CJK 用例：按 `Ctrl+Shift` 切到平假名，美式物理布局下输入 `kon
 5. `Config` 的 `_` 前缀字段是 API 契约不是私有习惯，`key.zig` 与 `helpgen.zig` 都靠它过滤（`src/config/key.zig:15`、`src/helpgen.zig:39`）。
 6. `finalize()` 里的 `loadTheme` 会 deinit 并整体替换 config，此前拿到的所有指针失效——源码里有大写 Warning 注释（`src/config/Config.zig:4625-4626`）。
 7. `change_config` 与 `config_change` 传的都是只在消息期间有效的指针（`src/apprt/surface.zig:40-43`、`src/apprt/action.zig:284-296`）。
-8. 新旧配置文件名（`config` 与 `config.ghostty`）会被同时加载，容易出现「改了没生效」的错觉（`src/config/Config.zig:4144-4147`）。
+8. 新旧配置文件名（`config` 与 `config.polter`）会被同时加载，容易出现「改了没生效」的错觉（`src/config/Config.zig:4144-4147`）。
 9. `performable:` 键绑定不会出现在菜单快捷键里，这是设计如此（`src/config/Config.zig:1789-1793`、`src/input/Binding.zig:2112-2117`）。
 10. GTK 侧改 UI 需要 `blueprint-compiler` 0.16.0 或更新版本，且 `.blp` 要放进对应 libadwaita 版本目录并在 `gresource.zig` 的 `blueprints` 数组里登记，否则 comptime 报错（`src/apprt/gtk/build/gresource.zig:33-55`、`:103-123`）。
 

@@ -1,5 +1,7 @@
 # Ghostty Architecture
 
+> **Architecture update for v0.11.2492 (`76f9170f0`):** The original line/file counts and test readings below are pinned to the historical commit, not current counts. Polter adds `src/poltergeist/` (exports in `main.zig`, supervision in `Bus.zig`, groups in `Chat.zig`, tasks in `Tasks.zig`, control room in `ControlRoom.zig`, authorization and dispatch in `rpc.zig`) and the stdio sidecar `src/cli/mcp.zig` to the inherited Ghostty core. Windows has a Rust host (`windows/host/`) through the embedded app runtime; see [Windows design](../windows/design.md). GTK and macOS retain their own hosts and do not promise identical functionality. See the [current MCP reference](../../docs/mcp-terminal-control.md).
+
 > Last updated against git commit: `f81dcadc8`
 > (`f81dcadc82ea2afdcf2dc92929037701122f05b5`, 2026-08-14)
 > How to check: `git log -1 --format='%H %h %ad %s'`
@@ -70,7 +72,7 @@ application links against it and drives it (`src/apprt/runtime.zig:14-24`).
 | `src/config/`                    | 20 `.zig`            | The configuration system; `src/config/Config.zig` alone is 11120 lines             |
 | `src/input/`                     | 17 `.zig`            | Key encoding and keybindings; `src/input/Binding.zig` alone is 4924 lines          |
 | `src/inspector/`                 | 13 `.zig`            | The terminal inspector                                                             |
-| `src/cli/`                       | 28 `.zig`            | CLI actions of the form `ghostty +<action>`                                        |
+| `src/cli/`                       | 28 `.zig`            | CLI actions of the form `polter +<action>`                                        |
 | `src/os/`                        | 33 `.zig`            | The operating system adaptation layer                                              |
 | `src/datastruct/`                | 11 `.zig`            | General-purpose data structures, including `BlockingQueue`                         |
 | `src/build/`                     | 37 `.zig`            | The build script package (products, xcframework, i18n, …)                          |
@@ -224,7 +226,7 @@ unchanged (`src/main.zig:4-16`). Only the `.ghostty` branch is described below.
 2. Then `ghostty_cli_try_action()`
    (`macos/Sources/App/main.swift:31`): if there is an action it runs it and
    exits the process, otherwise it returns (`src/main_c.zig:139-148`). This is
-   why `ghostty +version` and its relatives still work on macOS.
+   why `polter +version` and its relatives still work on macOS.
 3. Only then does it enter `NSApplicationMain`
    (`macos/Sources/App/main.swift:33`).
 4. The Swift side builds a runtime configuration — including `wakeup_cb` and

@@ -1,5 +1,7 @@
 # 任务记录 v2：共享契约（#3499 冻结版 v1，2026-11-27）
 
+> **版本注（v0.11.2492）：** 冻结契约原文保留。源码中 `Tasks.zig:markDispatched/setProgress` 已检查当前席位、终端和 session；不能沿用旧 session 的派单投递。核心工具注册及 schema 在 `src/cli/mcp.zig` 对应 `task_*` 项，mac 详情解析在 `ControlRoomTasks.swift`，本版对两宿主显示及交互仍应以实际验收读数为准。
+
 > 本文件是 **#3499（核心/MCP/Skill）与 #3500（mac/Windows 界面）之间的唯一接口契约**。
 > 3500 只依赖这里列出的 JSON 键与 MCP 参数；键名改动必须先改本文件并通知。
 > 旧数据**不回填**：所有新字段对旧任务读作空值，界面按 `body_source` 区分「真有的原文」和「旧数据的兼容显示」。
@@ -59,6 +61,8 @@
 - 重放仍是「每行覆盖整任务」，不靠 op 分支；旧行缺新键 → 空值/0/[]。
 - 旧读取器忽略未知键；新读取器读旧行不报错。**不回填**：旧任务只有被编辑/关单/取消时才写出新键。
 - `dispatched` 加入 `TaskLog.Op`（`TaskPage` 的穷举 switch 必须加词，编译器会点名）。
+
+> **v0.11.2492 落地差异（不要按冻结稿错误码猜）：** `rpc.zig` 的 task_dispatch 首先检查群所有权、open、非空 text 和 seat 形状，`App.zig:taskDispatch` 解析填好的席位或 owner；在这些前置检查被拒时没有实际投递事件。解析成功之后送达失败会记录 `sent=false/why`；成功才标记 dispatched。当前 RPC 的后者返回普通文本 `NOT sent …`，不是必然 JSON-RPC error；结论应查文本与 task_detail，不只看传输 success。空席位/未知席位返回 NoSuchMember（前置 seat 形状不对为 NoSuchSeat），无 owner 为 OwnerGone 经 taskFailure 映射；此处保留 §3.3 原冻结词汇，不作为实际返回码表。频道和 history 默认分别 50/100，最大各 200（rpc.zig 的 default/max_task_*_limit）。
 
 ## 3. MCP 工具面（只增不删）
 

@@ -1,5 +1,7 @@
 # `ghostty_surface_*`：导出了什么，宿主接了什么，剩下的那些是什么
 
+> **v0.11.2492 静态复核（非 ABI 闸）：** 以 include/ghostty.h 的 GHOSTTY_API 声明、函数名匹配计数得 53 个不同的 ghostty_surface_*；在 windows/host/src/*.rs 中有 34 个名字字面出现。字面出现不证明已绑定、调用或可用。下文 ac197ec5f 的逐条四档表保持旧基线；新接口要重新分类。
+
 ## ⚠️ 这份文件此刻是什么
 
 **一次定性，不是一道闸。** 它把 C 头文件导出的 `ghostty_surface_*` 逐条分了四档，

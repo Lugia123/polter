@@ -1,5 +1,7 @@
 # 角色：一个终端里的 agent 手上有什么
 
+> **版本注（v0.11.2492）：** 现版角色库、启动器、小队模板和工作树各有独立工具。角色是跨项目通用定义；项目专用名称、指令、CLI、模型和 MCP/skill 差异放小队成员 override，不能借此改 polter 权限。见 `src/poltergeist/{PersonaStore,Launchers,SquadStore}.zig` 与现行 [MCP 清单](../../docs/mcp-terminal-control_CN.md)。本文各轮试验按原日期保留，不用旧 probe 取代当前 CLI 注册表。
+
 > 最后更新对应的 git commit：`6899e05aa`
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 > 状态：**第一至第十节是热换装那一半的设计；第十一节是角色库与「用角色
@@ -1085,7 +1087,7 @@ Windows 测试机上，隔离配置目录 + 一个 PowerShell 写的假 CLI 插�
 
 `role_list` 与角色库目录里，官方角色带 `builtin: true` 和
 
-```json
+```text
 "official": {"state": "pristine|modified|modified_stale|unknown",
              "overridden": ["字段…"], "stale": ["字段…"], "reason": null}
 ```

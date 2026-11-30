@@ -1,7 +1,18 @@
 # 开发预览手册
 
+> 现行产物名：`src/build/exe_name.zig` 定义 `polter`，`src/build/bundle_id.zig` 定义应用 Bundle ID，`GhosttyXcodebuild.zig` 与 Xcode project settings 使用 `Polter.app/Contents/MacOS/polter`。Xcode scheme/target、C ABI、shell integration 与资源目录仍保留 Ghostty 名。journal unit 取决于安装/会话，示例是匹配过滤，不保证该 unit 已存在。
+
+> **v0.11.2492 开发命令补充（`AGENTS.md` 为准）：** 常规工作不得用无 filter 全量测试；点名测试须套 `tools/zig-test-watchdog`、带 `--summary all` 并用 `-Dtest-filter=zz-nothing` 作基线。macOS 所有构建/测试加 `taskpolicy -b nice -n 19`，Zig 加 `-j4`，Cargo 设 `CARGO_BUILD_JOBS=4`。多个 agent 共树时构建独占；大构建归真机测试 worker。完整发布测试走 `tools/pre-push-full-test`。Windows 宿主另见 [开发手册](windows/development.md)。旧示例及实测读数保留为原日期记录。
+
 > 最后更新对应的 git commit：`f81dcadc8`（`f81dcadc82ea2afdcf2dc92929037701122f05b5`，2026-08-14）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
+
+常规点名测试示例（macOS；以实际测试名替换 filter；本次仅核对命令形状，未运行构建）：
+
+```sh
+taskpolicy -b nice -n 19 tools/zig-test-watchdog -- zig build test -j4 -Dtest-filter=zz-nothing --summary all
+taskpolicy -b nice -n 19 tools/zig-test-watchdog -- zig build test -j4 -Dtest-filter=3499 --summary all
+```
 
 ## 本文覆盖什么
 
@@ -105,7 +116,7 @@ zig build run
 
 产物与资源位置：
 
-- 可执行文件 `zig-out/bin/ghostty`（名字定义在 `src/build/GhosttyExe.zig:15`，安装见 `:27`）。
+- 可执行文件 `zig-out/bin/polter`（名字定义在 `src/build/GhosttyExe.zig:15`，安装见 `:27`）。
 - `zig-out/share/ghostty/shell-integration`（`src/build/GhosttyResources.zig:117-124`）。
 - `zig-out/share/ghostty/themes`（`src/build/GhosttyResources.zig:129-138`，受 `-Demit-themes` 控制）。
 
@@ -120,7 +131,7 @@ zig build run -- --font-size=20
 ### macOS：zig build run 同样可用
 
 ```sh
-zig build run
+taskpolicy -b nice -n 19 zig build run -j4
 ```
 
 macOS 上这条命令走的是完全不同的分支，逐跳如下：
@@ -130,7 +141,7 @@ macOS 上这条命令走的是完全不同的分支，逐跳如下：
 3. `run` step 依赖 `macos_app_native_only.open`（`build.zig:290`）。
 4. `open` 依赖的 build step 执行 `xcodebuild -target Ghostty -configuration <配置>`，cwd 为 `macos/`（`src/build/GhosttyXcodebuild.zig:62-72`）；配置名映射是 Debug→`Debug`、其余优化级别→`ReleaseLocal`（`:29-35`）。
 5. 用 PlistBuddy 往 app 的 `Info.plist` 写 `Add :NSQuitAlwaysKeepsWindows bool false`（`:132-137`）。
-6. 直接执行 `macos/build/<配置>/Ghostty.app/Contents/MacOS/ghostty`（路径拼装见 `:52`，执行见 `:145-148`）。
+6. 直接执行 `macos/build/<配置>/Polter.app/Contents/MacOS/polter`（路径拼装见 `:52`，执行见 `:145-148`）。
 7. 强制设置 `GHOSTTY_LOG=stderr,macos`（`:156`）与 `GHOSTTY_MAC_LAUNCH_SOURCE=zig_run`（`:159`），并透传 `--` 之后的参数（`:161-163`）。
 
 **结论：macOS 上 `zig build run` 天然把日志打到当前终端**（第 7 跳强制开了 stderr 目标），是最省事的预览方式，不必另开 `log stream`。
@@ -138,24 +149,27 @@ macOS 上这条命令走的是完全不同的分支，逐跳如下：
 ### macOS：只改 Swift 或需要完整 app 的两段式
 
 ```sh
-zig build -Demit-macos-app=false
+taskpolicy -b nice -n 19 zig build -j4 -Demit-macos-app=false
 ```
 
 ```sh
-macos/build.nu --scheme Ghostty --configuration Debug --action build
+taskpolicy -b nice -n 19 macos/build.nu --scheme Ghostty --configuration Debug --action build
 ```
 
 出处：第一条见 `AGENTS.md:7-10` 与 `macos/AGENTS.md:4-6`；第二条的三个参数默认值定义在 `macos/build.nu:6-10`（`--scheme` 可选 `Ghostty`/`DockTilePlugin`，`--configuration` 可选 `Debug`/`Release`/`ReleaseLocal`），用法见 `macos/AGENTS.md:9`。
 
-产物在 `macos/build/<configuration>/Ghostty.app`，例如 `macos/build/Debug/Ghostty.app`（`macos/AGENTS.md:10`；`SYMROOT` 设定见 `macos/build.nu:12` 与 `macos/build.nu:29`）。启动它可以用 macOS 系统命令 `open`（该命令本身不在仓库任何文档里，`src/main_ghostty.zig:86-87` 的用法说明里出现的是 `open -na Ghostty.app` 形式）：
+产物在 `macos/build/<configuration>/Polter.app`，例如 `macos/build/Debug/Polter.app`（`GhosttyXcodebuild.zig` 与 Xcode 工程；`SYMROOT` 设定见 `macos/build.nu:12` 与 `macos/build.nu:29`）。启动它可以用 macOS 系统命令 `open`（该命令本身不在仓库任何文档里，`src/main_ghostty.zig:86-87` 的用法说明里出现的是 `open -na Polter.app` 形式）：
 
 ```sh
-open macos/build/Debug/Ghostty.app
+open macos/build/Debug/Polter.app
 ```
 
 为什么不要自己敲 `xcodebuild`：`macos/AGENTS.md:7-8` 明确要求用 `build.nu`。根因是 Nix 环境变量会污染 xcodebuild —— `macos/build.nu:3-4` 的注释点名了 `NIX_LDFLAGS`、`NIX_CFLAGS_COMPILE`，脚本用 `env -i` 只保留 `HOME` 和一个干净 `PATH`（`macos/build.nu:22-24`）；`src/build/GhosttyXcodebuild.zig:56-60` 做的是同一件事；CI 注释也写着「Nix breaks xcodebuild so this has to be run outside」（`.github/workflows/test.yml:1158-1160`）。
 
 中间产物是 `macos/GhosttyKit.xcframework`（`src/build/GhosttyXCFramework.zig:40-41`）。
+
+
+以上含 app 构建仅由指定 mac 真机测试 worker 在共享树独占时执行；开发 worker 的常规交付使用前面的点名测试。
 
 ### libghostty-vt
 
@@ -187,8 +201,8 @@ zig build -Demit-macos-app=false
 | 改动位置        | 命令                                   | 产物                                       |
 | --------------- | -------------------------------------- | ------------------------------------------ |
 | `src/` 核心     | `zig build -Demit-macos-app=false`     | `zig-out/`、`macos/GhosttyKit.xcframework` |
-| `macos/` Swift  | `macos/build.nu`                       | `macos/build/Debug/Ghostty.app`            |
-| `src/apprt/gtk` | `zig build run`（在 Linux/FreeBSD 上） | `zig-out/bin/ghostty`                      |
+| `macos/` Swift  | `macos/build.nu`                       | `macos/build/Debug/Polter.app`            |
+| `src/apprt/gtk` | `zig build run`（在 Linux/FreeBSD 上） | `zig-out/bin/polter`                      |
 | `src/terminal`  | `zig build -Demit-lib-vt`              | `libghostty-vt.a` 等                       |
 | `src/build`     | `zig build`                            | 视所改 step 而定                           |
 
@@ -259,13 +273,14 @@ GHOSTTY_LOG=stderr,no-macos zig build run
 - macOS 统一日志：
 
 ```sh
-sudo log stream --level debug --predicate 'subsystem=="com.mitchellh.ghostty"'
+bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' /Applications/Polter.app/Contents/Info.plist)
+sudo log stream --level debug --predicate "subsystem==\"$bundle_id\""
 ```
 
 - Linux systemd user service（单元文件模板是 `dist/linux/systemd.service.in`）：
 
 ```sh
-journalctl --user --unit app-com.mitchellh.ghostty.service
+journalctl --user --unit 'app-*polter*.service'
 ```
 
 如前所述，macOS 上用 `zig build run` 启动时已强制 `GHOSTTY_LOG=stderr,macos`（`src/build/GhosttyXcodebuild.zig:156`），一般不需要再开 `log stream`。
@@ -282,30 +297,36 @@ inspector 的作用类似浏览器开发者工具，可以检视并修改终端�
 
 ## 测试
 
+当前 build.zig 还提供 `test-build`（只编译全套，拒绝非空 -Dtest-filter）、`test-lib-vt-build`（仅编译 VT 测试）和 `test-lib-vt-schema`。这不同于实际运行 `test`：编过不证明断言通过。全套编译仍属于指定测试 worker，不是日常开发命令。
+
+
+
 ```sh
-zig build test -Dtest-filter=<test name>
+taskpolicy -b nice -n 19 tools/zig-test-watchdog -- zig build test -j4 -Dtest-filter="3499" --summary all
 ```
 
 出处：step 声明在 `build.zig:67`，`AGENTS.md:11-14` 明确要求优先用 `-Dtest-filter`，因为全量测试很慢。`-Dtest-filter` 是 `[][]const u8`，可以给多个（`build.zig:43-47`）。
 
 测试可执行文件叫 `ghostty-test`，用 baseline CPU target、`.Debug`、`use_llvm = true` 构建（`build.zig:344-357`）；注释写明不开 `use_llvm` 在 x86_64 上会崩。
 
-**macOS 坑**：不带 `-Dtest-filter` 时，`zig build test` 会额外挂上 xctest 依赖（`build.zig:292-295`），实际去跑 `xcodebuild test -scheme Ghostty -skip-testing GhosttyUITests`（`src/build/GhosttyXcodebuild.zig:103-108`）。想只跑 Zig 单元测试就传空 filter，CI 正是这么做的（`.github/workflows/test.yml:1246-1248`）：
+**macOS 坑**：macOS app/xcframework 构建条件成立且不带 `-Dtest-filter` 时，`zig build test` 会额外挂上 xctest 依赖（`build.zig:292-295`），实际去跑 `xcodebuild test -scheme Ghostty -skip-testing GhosttyUITests`（`src/build/GhosttyXcodebuild.zig:103-108`）。想只跑 Zig 单元测试就传空 filter，CI 正是这么做的（`.github/workflows/test.yml:1246-1248`）：
 
-```sh
+```text
 zig build test -Dtest-filter=""
 ```
+
+这是旧 CI 示例，会选中全量 Zig 测试，**不是日常点名测试的命令**；按当前仓根 AGENTS.md 使用发布/真机测试流程。
 
 libghostty-vt 的测试单独有 step，它跑 `mod.vt` 与 `mod.vt_c` 两个模块（`build.zig:68-71`、`:325-338`）。改动落在 libghostty-vt 文件里时优先用它（`AGENTS.md:23-24`）：
 
 ```sh
-zig build test-lib-vt -Dtest-filter=<filter>
+taskpolicy -b nice -n 19 tools/zig-test-watchdog -- zig build test-lib-vt -j4 -Dtest-filter="get wrap" --summary all
 ```
 
 macOS 侧的 Swift 单元测试（`macos/AGENTS.md:11`）；脚本在 action 为 `test` 时自动追加 `-skip-testing GhosttyUITests`，因为 UI 测试需要特殊权限（`macos/build.nu:14-20`）：
 
 ```sh
-macos/build.nu --action test
+taskpolicy -b nice -n 19 macos/build.nu --action test
 ```
 
 有些慢测试由环境变量门控，例如 LZ4 的穷尽差分测试（`src/terminal/compress/AGENTS.md:86`）：
@@ -483,7 +504,7 @@ shellcheck --check-sourced --severity=warning $(find . \( -name "*.sh" -o -name 
 ## 常见坑与排错
 
 - **Debug 构建性能极差** — 启动就会打三行 warn（`src/main_ghostty.zig:61-65`）。不要拿 debug 构建测性能，测性能一律 `-Doptimize=ReleaseFast`（`src/benchmark/AGENTS.md:36-38`）。
-- **macOS 上 `zig-out/bin/ghostty` 不是终端本体** — `app_runtime` 默认 `.none`（`src/apprt/runtime.zig:20-23`），直接跑只会打印 `Usage: ghostty +<action> [flags]` 和一段说明然后 `exit(0)`（`src/main_ghostty.zig:77-96`）。真正的终端在 `Ghostty.app`，说明里给出的命令行启动方式是 `open -na Ghostty.app --args --foo=bar --baz=qux`（`src/main_ghostty.zig:86-87`）。
+- **macOS 上 `zig-out/bin/polter` 不是终端本体** — `app_runtime` 默认 `.none`（`src/apprt/runtime.zig:20-23`），直接跑只会打印 `Usage: polter +<action> [flags]` 和一段说明然后 `exit(0)`（`src/main_ghostty.zig:77-96`）。真正的终端在 `Polter.app`，说明里给出的命令行启动方式是 `open -na Polter.app --args --foo=bar --baz=qux`（`src/main_ghostty.zig:86-87`）。
 - **改了 `src/` 但 macOS app 行为没变** — 忘了先跑 `zig build -Demit-macos-app=false` 刷新 `macos/GhosttyKit.xcframework`（`macos/AGENTS.md:4-6`、`src/build/GhosttyXCFramework.zig:40-41`）。
 - **手敲 `xcodebuild` 报怪错** — Nix 环境变量污染。用 `macos/build.nu`（`env -i`，`macos/build.nu:22-24`），或参考 `src/build/GhosttyXcodebuild.zig:56-60` 只保留 `PATH`；CI 注释同样警告（`.github/workflows/test.yml:1158-1160`）。
 - **Xcode 版本选错** — 用 `sudo xcode-select --switch /Applications/Xcode.app` 切换；main 分支需要 Xcode 26 与 macOS 26 SDK。

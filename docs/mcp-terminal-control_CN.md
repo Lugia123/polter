@@ -4,128 +4,185 @@
 
 Polter 是一个内置 MCP server 的终端。跑在某个标签页里的 agent 连上它之后，能读别的终端的屏幕、往里打字、按键、开新标签页，还能拉群和派任务。下面每个工具名、参数名都是从源码里抄的，出处写在各节末尾。
 
-核对的是产品仓提交 `42addcf`（2026-10-11 读取，工作区无未提交改动）。接口还在动，要用请以当时的 `src/cli/mcp.zig` 为准。
+核对版本：`76f9170f0`（v0.11.2492）。以源码和运行时工具清单为准。
 
 ## 先说结论
 
 - 没有任何标记的终端，谁都能读、能打字、能按键。带标记的（它自己是总管，或者正被人监视），只有总管碰得到。用户屏蔽掉的，谁都碰不到，总管也不行。
 - 安排工作的那一半只归总管：开终端、建群、派任务、决定监视谁。
 - Polter 只报告一块屏幕多久没动。这算不算卡住，它不回答，由读到这个数的总管自己看屏幕判断。
-- 别的终端停在权限确认框上的时候，总管默认只能替自己打开的那些终端回答。其余终端要用户在那个终端的右键菜单里逐个放开，没有任何工具能替用户打开这个开关。
-- 只在 Claude Code 上实测过。server 是标准 MCP，别的客户端照理能连，但都没测过。
+- 权限确认开关对所有终端默认开启，用户可逐终端覆盖全局配置。仍需总管身份及目标可达；没有 agent 工具能修改该开关。
+- MCP 客户端与 CLI 适配器是两回事，适配器见「怎么接」；源码支持不等于真机验证。
 
 ## 工具清单
 
-`src/cli/mcp.zig` 的 `tools` 表在这个提交上有 60 项。`src/poltergeist/rpc.zig` 的 `Method` 枚举有 63 个方法，多出来的 3 个（`agent_event`、`persona_slot`、`persona_wait`）是给别的进程用的，`offeredAsTool` 把它们排除在工具表之外，agent 看不到。
+本版本源码注册表有 85 项；RPC 另有 12 个不作为 MCP 工具公开的方法：`persona_slot`, `persona_wait`, `session_file`, `agent_event`, `hook_context`, `file_guard`, `files_open`, `files_resolve`, `files_list`, `files_propose`, `files_commit`, `files_close`.
 
-「谁能调」一栏来自 `rpc.zig` 的 `requiresSupervisor`。「任何终端」只说明这个方法不要求总管身份，目标终端让不让碰是另一回事，看下一节。参数后面带 `?` 的是可选。
+下表逐项取自 `src/cli/mcp.zig` 的 `tools` schema 与 `src/poltergeist/rpc.zig` 的 `requiresSupervisor`、`offeredAsTool`；`notify_user` schema 来自 `notify.zig`。? 表示 schema 未要求该字段；条件必填及值域仍见工具描述。任何终端仅指不要求总管身份：实际可见性还受角色工具面限制，调用仍受目标、群范围及宿主支持限制。
 
-### terminal_*：看和操作终端
+### 终端操作
 
-| 工具 | 参数 | 返回 | 谁能调 |
+| 工具 | 参数 | 用途 / 返回 | 谁能调 |
 | --- | --- | --- | --- |
-| `terminal_list` | 无 | 每个终端一行：`cwd`、`title`、`role`、`shielded`、`held`、`window`、`tab`、`agent`。被监视的另有 `quiet_ms`、`rounds`、`sampling`。调用过工具的另有 `call_silent_ms` | 任何终端 |
-| `terminal_read` | `id` | 那个终端当前可见的屏幕文字，拿不到滚动回看区 | 任何终端 |
-| `terminal_turn` | `id` | 对方 agent 上一轮结束时的完整回答（`turn.text`，最多留 16 KB）和 `agent` 状态。没有 hooks 的终端 `turn` 是 null | 任何终端 |
-| `terminal_send` | `id`, `text`, `submit?` | 成功或拒绝码。`submit` 默认 true，打完按回车 | 任何终端 |
-| `terminal_key` | `id`, `key` | 成功或拒绝码。`key` 按配置文件里快捷键的写法，如 `ctrl+c`、`escape` | 任何终端 |
-| `terminal_keys` | 无 | `terminal_key` 认的修饰键名和键名 | 任何终端 |
-| `terminal_action` | `id`, `action` | 成功或拒绝码。`action` 是快捷键动作名，如 `new_tab`、`close_surface`、`new_split:right` | 任何终端 |
-| `terminal_actions` | 无 | `terminal_action` 认的全部动作，以及哪些要带冒号后的值 | 任何终端 |
-| `terminal_answer_prompt` | `id`, `choice?`, `state_at_ms?`, `event_at_ms?` | 成功、`AuthoriseOff` 或 `PromptGone`。`choice` 从高亮项往下数，默认 1。带上 `terminal_list` 里读到的两个时刻（要么都给要么都不给），你看到的那个提示不在了就一个键都不发 | 仅总管，且目标终端的授权开关要开着（默认开着，除非用户关掉） |
-| `terminal_open` | `cwd`, `watch?`, `place?` | `placed`（split 或 tab）、`watch`（not_asked / watching / refused）。新终端已就绪时带 `id`，分屏带 `pending: true` 不带 `id` | 仅总管 |
-| `terminal_layout` | `id`, `layout` | 排好之后的布局树，每格带终端 id。Linux 上答 `Unsupported` | 仅总管 |
-| `terminal_capabilities` | `id` | 那个终端的 `role`、`started`、`cli`、`polter`、`standing`（含 `watched_by`、`may_authorise`、`shielded`、`held`） | 仅总管 |
+| `terminal_list` | 无 | 终端清单及观察到的状态 | 任何终端 |
+| `terminal_turn` | `id`: string | agent 最近完成的一轮及状态 | 任何终端 |
+| `terminal_read` | `id`: string | 可见屏幕文字 | 任何终端 |
+| `terminal_send` | `id`: string, `text`: string, `submit`?: boolean | 送入文本；返回成功或拒绝 | 任何终端 |
+| `terminal_capabilities` | `id`: string | 目标角色及实际能力 | 总管 |
+| `terminal_limits` | `id`: string, `limits`: object | 设置或清除资源限制 | 总管 |
+| `terminal_open` | `cwd`: string, `watch`?: boolean, `place`?: string, `worktree`?: string, `limits`?: object | 打开 shell；报告放置位置和就绪状态 | 总管 |
+| `terminal_action` | `id`: string, `action`: string | 执行具名绑定动作 | 任何终端 |
+| `terminal_actions` | 无 | 列出允许的动作 | 任何终端 |
+| `terminal_key` | `id`: string, `key`: string | 发送具名按键或组合键 | 任何终端 |
+| `terminal_answer_prompt` | `id`: string, `choice`?: integer, `state_at_ms`?: integer, `event_at_ms`?: integer | 在守卫允许时回答目标确认框 | 总管 |
+| `terminal_layout` | `id`?: string, `layout`: object, `into`?: object | 排布分屏；返回结果 ID | 总管 |
+| `terminal_tab_move` | `id`: string, `index`: integer, `window`?: string | 移动标签到序号或窗口 | 总管 |
+| `terminal_stack` | `id`: string, `onto`: string | 将终端移入层叠 | 总管 |
+| `terminal_highlight` | `id`: string, `seconds`?: integer, `label`?: string | 视觉标识目标，不输入文字 | 任何终端 |
+| `terminal_keys` | 无 | 列出按键词汇 | 任何终端 |
 
-`place` 的取值是 `auto`、`tab`、`here`，不传等于 `auto`。`terminal_open` 开出来的是一个空 shell，里面要跑什么得另外 `terminal_send`。
+### 群聊和任务面板
 
-### group_*：群聊
-
-| 工具 | 参数 | 返回 | 谁能调 |
+| 工具 | 参数 | 用途 / 返回 | 谁能调 |
 | --- | --- | --- | --- |
-| `group_create` | `group` | 建群，建的人自动在群里 | 仅总管 |
-| `group_destroy` | `group` | 群从列表里拿掉，磁盘上的记录留着。群里还有开着的终端时答 `GroupActive` | 仅总管（键盘前的用户在对话窗口里也能删） |
-| `group_rename` | `group`, `to` | 改名，任务编号和成员不变。失败码有 `NoSuchGroup`、`GroupExists`、`RenameBlocked`、`BadName`、`NotYours` 等 | 仅总管，且只能改自己建的群 |
-| `group_add` | `group`, `id`, `history?` | 把终端拉进群。`history` 取 `none`（默认）或 `all` | 仅总管 |
-| `group_remove` | `group`, `id` | 把终端请出群 | 仅总管 |
-| `group_set_brief` | `group`, `text` | 写下这个群是干什么的，群里所有人都读得到 | 仅总管 |
-| `group_compact` | `group`, `through`, `summary` | 把 `through` 之前的消息换成一条摘要 | 仅总管 |
-| `group_members` | `group` | 群里有谁，每个终端现在叫什么 | 任何终端 |
-| `group_list` | `group?` | 有哪些群。普通终端只看到自己在的，总管看到全部，没加入的带 `joined: false` | 任何终端 |
-| `group_post` | `group`, `text`, `mention?` | 发言结果。消息过长被截断时会说写了多少、留了多少。`mention` 里每个 id 在 `deliveries` 里有一行 | 任何终端（得在群里） |
-| `group_read` | `group`, `since?` | 没读过的消息，带 `next`。`more: true` 表示还有 | 任何终端 |
-| `group_history` | `group`, `before_seq?`, `limit?`, `since_ms?`, `until_ms?`, `match?` | 磁盘日志里更早的消息，包括被 `group_compact` 换掉的 | 任何终端 |
+| `group_set_brief` | `group`: string, `text`: string | 设置群简介 | 总管 |
+| `group_project` | `group`: string, `action`: string | 设置群与项目关联 | 总管 |
+| `group_members` | `group`: string | 群成员 | 任何终端 |
+| `group_create` | `group`: string | 创建群 | 总管 |
+| `group_destroy` | `group`: string | 将非活跃群从列表移除 | 总管 |
+| `group_rename` | `group`: string, `to`: string | 改群名，保留任务号 | 总管 |
+| `group_add` | `group`: string, `id`: string, `history`?: string | 加入成员 | 总管 |
+| `group_remove` | `group`: string, `id`: string | 移除成员 | 总管 |
+| `group_compact` | `group`: string, `through`: integer, `summary`: string, `task`?: integer | 压缩指定序号之前的频道记录 | 总管 |
+| `group_list` | `group`?: string | 列出可见群 | 任何终端 |
+| `group_post` | `group`: string, `text`: string, `mention`?: array[string], `task`?: integer | 发帖并报告点名送达 | 任何终端 |
+| `group_read` | `group`: string, `since`?: integer | 读取群内新消息 | 任何终端 |
+| `group_history` | `group`: string, `before_seq`?: integer, `limit`?: integer, `since_ms`?: integer, `until_ms`?: integer, `match`?: string | 分页读取历史群日志 | 任何终端 |
+| `task_create` | `group`: string, `title`: string, `body`: string, `acceptance`: string, `related`?: array[integer], `squad`?: string, `members`?: array[string], `kind`: string, `worktree`?: string | 创建任务及返回计划 | 总管 |
+| `task_edit` | `task`: integer, `title`?: string, `kind`?: string, `body`?: string, `acceptance`?: string, `related`?: array[integer] | 编辑字段，不改变任务号 | 总管 |
+| `task_assign` | `task`: integer, `id`: string, `alias`?: string, `fresh`?: boolean | 指派负责人或席位 | 总管 |
+| `task_close` | `task`: integer, `conclusion`: string, `release`?: string | 附记录结论关闭 | 总管 |
+| `task_cancel` | `task`: integer, `reason`: string | 附记录原因取消 | 总管 |
+| `task_progress` | `task`: integer, `progress`: string, `reason`?: string | 更新任务进度 | 任何终端 |
+| `task_dispatch` | `task`: integer, `text`: string, `seat`?: string | 送达并记录任务指令 | 总管 |
+| `task_detail` | `task`: integer, `channel_before`?: integer, `channel_limit`?: integer, `history_before_seq`?: integer, `history_limit`?: integer | 读取任务详情及分页记录 | 任何终端 |
+| `task_history` | `group`: string, `before_seq`?: integer, `limit`?: integer | 分页读取任务事件历史 | 任何终端 |
+| `task_list` | `group`: string, `limit`?: integer, `before`?: integer, `state`?: string, `owner`?: integer, `match`?: string | 列出范围内任务 | 任何终端 |
 
-群里发言不会打断任何被监视的终端，对方什么时候读由它自己定。想让某个终端立刻看到，得把它的 id 写进 `mention`，消息会被直接打进那个终端。
+### 角色、启动器、小队和工作树
 
-### task_*：任务面板
-
-| 工具 | 参数 | 返回 | 谁能调 |
+| 工具 | 参数 | 用途 / 返回 | 谁能调 |
 | --- | --- | --- | --- |
-| `task_create` | `group`, `title`, `kind` | 任务编号。`kind` 必填：`feature`、`bug`、`research`、`other` | 仅总管，且只能在自己建的群里 |
-| `task_edit` | `task`, `title?`, `kind?` | 改标题或类型，编号不变，历史里记为 `edited` | 仅总管 |
-| `task_assign` | `task`, `id` | 先往那个终端里打一行「这个任务归你」，打进去了面板才记。回复里说对方有没有被通知到。`id` 传 0 是收回 | 仅总管 |
-| `task_close` | `task` | 关闭，不通知任何人 | 仅总管 |
-| `task_cancel` | `task` | 先往负责的终端里打一行让它停，再从它的列表里拿掉 | 仅总管 |
-| `task_progress` | `task`, `progress` | 只能动自己名下、还开着的任务。`progress` 取 `queued`、`working`、`blocked`、`done` | 任何终端 |
-| `task_list` | `group`, `limit?`, `before?`, `state?`, `owner?`, `match?` | 总管拿到整个面板，其他终端只拿到自己名下还开着的。默认 50 行，`more: true` 表示还有 | 任何终端 |
-| `task_history` | `group`, `before_seq?`, `limit?` | 面板上发生过什么，每条带时间 | 任何终端 |
+| `role_list` | 无 | 列出角色 | 总管 |
+| `launcher_list` | 无 | 列出启动器 | 总管 |
+| `launcher_put` | `launcher`: object | 新增或更新启动器 | 总管 |
+| `launcher_delete` | `key`: string | 删除启动器 | 总管 |
+| `squad_list` | 无 | 列出小队模板 | 总管 |
+| `squad_put` | `squad`: object | 新增或更新总管自己的模板 | 总管 |
+| `squad_delete` | `key`: string | 删除总管自己的模板 | 总管 |
+| `role_launcher_set` | `role`: string, `launcher`: string, `on`: boolean | 设置角色与启动器关联 | 总管 |
+| `role_put` | `role`: object | 新增或更新允许修改的角色 | 总管 |
+| `role_delete` | `key`: string | 删除允许删除的角色 | 总管 |
+| `role_clis` | `refresh`?: boolean | 发现 CLI 及可用 skill/MCP 槽 | 总管 |
+| `role_launch` | `key`?: string, `task`?: integer, `member`?: string, `group`?: string, `cli`?: string, `cwd`?: string, `place`?: string, `in`?: string, `beside`?: string, `worktree`?: string, `limits`?: object | 启动角色或填任务席位 | 总管 |
+| `worktree_status` | `name`?: string, `task`?: integer, `repo`?: string | 检查任务或具名工作树状态 | 总管 |
+| `worktree_remove` | `name`?: string, `task`?: integer, `repo`?: string | 受守卫约束的工作树移除 | 总管 |
 
-面板只记谁在做什么、做完没有。验收标准之类的细节要总管自己另发给对方。
+### 记录、日志和截图
 
-### 其余
-
-**身份和监视**
-
-| 工具 | 参数 | 返回 | 谁能调 |
+| 工具 | 参数 | 用途 / 返回 | 谁能调 |
 | --- | --- | --- | --- |
-| `me` | 无 | 自己是哪个终端，是总管还是被监视，以及 `sampling`、`call_silent_ms` | 任何终端 |
-| `persona_face` | 无 | 自己现在看得到哪些 Polter 工具 | 任何终端 |
-| `skill_read` | `name` | 一份使用说明。源码里列了三份：`supervising`、`operating-a-terminal`、`reading-a-terminal` | 任何终端 |
-| `become_supervisor` | 无 | 把自己升为总管。正被监视的终端会被拒 | 任何终端（没人监视它的时候） |
-| `stand_down` | 无 | 卸任。手上还监视着终端时答 `StillMinding`，用户不许时答 `StandingInstruction` | 仅总管 |
-| `set_watch` | `id`, `watch` | 把终端收归自己监视，或者放掉。别的总管已经收了的答 `NotYours`，没人监视时传 `false` 答 `NotWatched` | 仅总管 |
-| `set_quiescence_threshold` | `id`, `ms` | 设这个终端静止多久才上报 | 仅总管 |
-| `clock_out` | `id`, `reason?` | 标记这个终端今天收工，之后它静下来不再上报。用户按住的终端答 `TerminalHeld` | 仅总管 |
-| `clock_in` | `id` | 让终端回到在岗状态 | 仅总管 |
-| `notices` | 无 | 还没看过的上报：哪些终端静了多久，哪些又动了。读一次清一次 | 仅总管 |
-| `notify_user` | `reason`, `title`, `body?`, `id?` | 通知有没有真的发出去。`reason` 取 `authorisation` 或 `scheduling`。取 `authorisation` 时还会发一条操作系统自己的通知，返回值里和插件分开说 | 仅总管 |
-| `session_recall` | 无 | 重启前记下的安排：有哪些群，各终端当时在哪干活、叫什么 | 仅总管 |
-| `config_get` | `key?` | 用户的配置，只读 | 仅总管 |
+| `record_list` | `group`?: string, `project`?: string, `task`?: integer, `terminal`?: string, `session_id`?: string, `since_ms`?: integer, `until_ms`?: integer, `cursor`?: integer, `limit`?: integer | 列出可访问的终端记录 | 任何终端 |
+| `record_search` | `query`: string, `group`?: string, `project`?: string, `task`?: integer, `terminal`?: string, `session_id`?: string, `since_ms`?: integer, `until_ms`?: integer, `after_file`?: integer, `after_line`?: integer | 搜索可访问的终端记录 | 任何终端 |
+| `record_read` | `terminal`: string, `day`: string, `part`?: integer, `from_line`?: integer, `limit`?: integer | 按终端及日期读记录 | 任何终端 |
+| `log_list` | 无 | 列出 Polter 日志 | 总管 |
+| `log_read` | `name`: string, `from_line`?: integer, `limit`?: integer | 读取 Polter 日志 | 总管 |
+| `screenshot_windows` | 无 | 列出可截图的显示器和窗口 | 任何终端 |
+| `screenshot_capture` | `target`: string, `display`?: integer, `window_id`?: integer, `rect`?: array, `terminal`?: string, `annotations`?: array | 截图并返回图像及元数据路径 | 任何终端 |
+| `screenshot_annotate` | `path`: string, `annotations`: array | 生成新标注图 | 任何终端 |
+| `screenshot_long` | `window_id`?: integer, `display`?: integer, `rect`?: array, `pages`: integer | 生成滚动拼接图及分块 | 任何终端 |
+| `screenshot_interactive` | 无 | 启动交互截图 | 任何终端 |
+| `screenshot_info` | `path`?: string, `latest`?: boolean | 读取截图元数据 | 任何终端 |
+| `screenshot_list` | `limit`?: integer | 列出近期截图 | 任何终端 |
 
-**角色库**
+### 其余工具
 
-| 工具 | 参数 | 返回 | 谁能调 |
+| 工具 | 参数 | 用途 / 返回 | 谁能调 |
 | --- | --- | --- | --- |
-| `role_list` | 无 | 角色库里的全部角色，形状和 `role_put` 收的一样 | 仅总管 |
-| `role_put` | `role` | 新增或覆盖一个角色。改 `supervisor`、`may_authorise`、`shielded` 三项会被 `NotPermitted` 拒掉，内置角色答 `BuiltinRole` | 仅总管 |
-| `role_delete` | `key` | 删角色。内置的删不了 | 仅总管 |
-| `role_clis` | `refresh?` | 这台机器上角色能启动哪些 agent CLI，各自装了哪些 skill 和 MCP server | 仅总管 |
-| `role_launch` | `key`, `cli?`, `cwd?`, `place?` | 开一个终端并按角色启动 agent CLI。`placed` 说落在哪，终端已存在时带 `id` | 仅总管 |
+| `me` | 无 | 调用者身份、身份关系及群 | 任何终端 |
+| `notices` | 无 | 读取并消费总管未读通知 | 总管 |
+| `notify_user` | `reason`: string, `title`: string, `body`?: string, `id`?: string | 请求通知用户 | 总管 |
+| `session_recall` | 无 | 上次保存的会话安排 | 总管 |
+| `clock_out` | `id`: string, `reason`?: string | 让目标下班，停止值班通知 | 总管 |
+| `clock_in` | `id`: string | 让目标恢复值班 | 总管 |
+| `persona_face` | 无 | 调用者当前工具面 | 任何终端 |
+| `skill_read` | `name`: string | 读取具名使用指南 | 任何终端 |
+| `plugin_list` | `key`?: string | 列出插件及配置状态 | 总管 |
+| `plugin_configure` | `key`: string, `enabled`?: boolean, `params`?: object | 启用或配置插件 | 总管 |
+| `plugin_test` | `key`: string | 测试插件 | 总管 |
+| `set_quiescence_threshold` | `id`: string, `ms`?: integer, `no_tool_call_ms`?: integer/null | 设定静止或未调工具阈值 | 总管 |
+| `set_watch` | `id`: string, `watch`: boolean | 建立或解除监管 | 总管 |
+| `resource_overview` | `group`?: string, `pid`?: integer | 资源用量概览或进程历史 | 任何终端 |
+| `config_get` | `key`?: string | 只读用户配置 | 总管 |
+| `stand_down` | 无 | 卸下总管身份 | 总管 |
+| `become_supervisor` | 无 | 申请总管身份 | 任何终端 |
+| `alarm_set` | `group`: string, `minutes`: integer, `note`?: string | 设定提醒 | 总管 |
+| `alarm_list` | `group`: string | 列出提醒 | 总管 |
+| `alarm_cancel` | `group`: string, `id`: integer | 取消提醒 | 总管 |
 
-**插件**
+### 参数类型与 schema 值域
 
-| 工具 | 参数 | 返回 | 谁能调 |
-| --- | --- | --- | --- |
-| `plugin_list` | `key?` | 装了哪些插件、开没开、收什么参数。明文填的密钥只报「已设置」 | 仅总管 |
-| `plugin_configure` | `key`, `enabled?`, `params?` | 开启插件、设参数。关闭会被拒，`cmd:` 引用会被拒 | 仅总管 |
-| `plugin_test` | `key` | 通知类插件会真发一条 | 仅总管 |
+当前 schema 使用 JSON 类型。下表列出显式 enum、上下限及嵌套 into 字段；没有在 schema 中声明的业务条件仍见工具描述和 RPC 实现。工具实际 inputSchema 以 tools/list 为准。
 
-**截图**
+| 字段 | schema 类型 / 限制 |
+| --- | --- |
+| `notify_user.reason` | string; enum: `needs_user`, `authorisation`, `scheduling` |
+| `group_project.action` | string; enum: `use`, `drop` |
+| `group_add.history` | string; enum: `none`, `all` |
+| `set_quiescence_threshold.ms` | integer; minimum: 0 |
+| `set_quiescence_threshold.no_tool_call_ms` | integer / null; minimum: 0 |
+| `terminal_open.place` | string; enum: `auto`, `tab`, `here`, `stack` |
+| `role_launch.place` | string; enum: `auto`, `tab`, `here`, `stack` |
+| `terminal_layout.into` | object; `new_tab_beside`: string, `new_window`: boolean |
+| `terminal_tab_move.index` | integer; minimum: 0 |
+| `terminal_highlight.seconds` | integer; minimum: 0; maximum: 120 |
+| `terminal_highlight.label` | string; maxLength: 40 |
+| `task_create.kind` | string; enum: `feature`, `bug`, `research`, `other` |
+| `task_create.worktree` | string; enum: `auto`, `none` |
+| `task_edit.kind` | string; enum: `feature`, `bug`, `research`, `other` |
+| `task_close.release` | string; enum: `close_idle`, `keep` |
+| `task_progress.progress` | string; enum: `queued`, `working`, `blocked`, `done` |
+| `alarm_set.minutes` | integer; minimum: 1; maximum: 60 |
+| `alarm_set.note` | string; maxLength: 160 |
+| `task_list.state` | string; enum: `open`, `closed`, `cancelled` |
+| `screenshot_capture.target` | string; enum: `display`, `window`, `region`, `terminal` |
+| `screenshot_long.pages` | integer; minimum: 1; maximum: 20 |
+| `screenshot_list.limit` | integer; minimum: 1; maximum: 50 |
 
-| 工具 | 参数 | 返回 | 谁能调 |
-| --- | --- | --- | --- |
-| `screenshot_windows` | 无 | 每块显示器和每个窗口：`window_id`、`app`、`title`、`rect` 等 | 任何终端 |
-| `screenshot_capture` | `target`, `display?`, `window_id?`, `rect?`, `terminal?`, `annotations?` | PNG 路径、旁边那份 `.json` 的路径、尺寸。`target` 取 `display`、`window`、`region`、`terminal` | 任何终端 |
-| `screenshot_annotate` | `path`, `annotations` | 画好标注的新文件，原图不动 | 任何终端 |
-| `screenshot_long` | `pages`, `window_id?`, `display?`, `rect?` | 拼好的长图和切片 `tiles`，`stopped` 说为什么停 | 任何终端 |
-| `screenshot_interactive` | 无 | 立刻返回 `started`，之后由用户自己框选和标注 | 任何终端 |
-| `screenshot_info` | `path?`, `latest?` | 一张截图旁边那份 `.json` 的全部内容 | 任何终端 |
-| `screenshot_list` | `limit?` | 最近的截图，新的在前 | 任何终端 |
+### 终端与结果的读法
 
-截图这一族不看身份，看用户的 `screenshot-agent-access`。默认是允许，设成 `deny` 之后调用答 `NotPermitted`。被屏蔽的终端不能当截图目标，出现在更大范围的截图里会被涂黑。
+- `terminal_list` 的 `agent_present` 区分仍有 agent 连接的终端与普通 shell；`agent.hooks` 是 none / expected / live，`sampling` 是 starting / running / failed。缺失 `quiet_ms` 表示未监听而非零；缺失 `call_silent_ms` 表示从未调用。窗口/标签字段缺失表示宿主未提供，不表示分处不同窗口。
+- `terminal_read` 读屏；`terminal_turn` 读上一轮保留的回答而非当前输出。实时状态与上一次完成不可混为一谈。
+- `terminal_send.submit` 默认 true；按键名与动作名分别由 `terminal_keys`、`terminal_actions` 查询。`terminal_open` 返回放置位置及监管结果，若尚未就绪则稍后从 terminal_list 读 ID。
+- `terminal_open.cwd` 必须是存在的绝对目录；place 默认 auto。mac/Windows 的 worker 自动落位以 `App.zig:WorkerPlacement.decide` 为准：首个右分，后续叠入当前标签自己的 worker 格；尚未出现则等待，宿主不报分屏数则新标签。不要把旧工具说明里的「格满后开 tab」当作当前算法。watch=true 不保证已经监管成功，查结果再处理。
+- `terminal_limits` 只允许总管设置自己打开的 worker；memory 支持大小/百分比，processes 是计数，各最多四条 warn、一条 kill，for 默认 10s；空对象清除，没有默认限制。kill 可能终止 worker 进程，应由明确任务授权决定。
+- 回答权限框前应读完整请求，确认目标许可和当前状态；`terminal_answer_prompt` 的时间戳必须成对提供，旧确认框返回 PromptGone，无法识别返回 PromptUnknown。用户关掉授权时请用户处理。
+- `terminal_layout` 必须在 id 与 into 中二选一；已有标签内的所有 pane 都要包含，移动不是重启。stack 在 macOS、Windows 实现；Linux 的 layout 返回 Unsupported。重排同时检查所有被涉及的终端，而不只检查 id。
+- `group_read` 省略 since 是推进未读游标；显式 0 是从可见历史开头读取。
+- `record_*` 不是任意文件读取：记录范围由 `RecordTools.reachOf` 决定。Polter 自身日志的 `log_*` 仅总管可调。
 
-出处：`src/cli/mcp.zig` 的 `tools` 表（工具名、参数 schema、返回说明），`src/poltergeist/rpc.zig` 的 `Request`、`requiresSupervisor`、`offeredAsTool`。
+### 任务、群聊与角色的当前契约
+
+- `task_create` 要求正文 `body`（至少 60 Unicode 字符，非标题复述）、验收 `acceptance` 和 `kind`；可选关联任务、小队成员及 worktree。feature/bug 默认计划 worktree，首次启动成员时创建。
+- `task_assign` 定席；`task_dispatch` 发送并记载正文指令，小队必须注明 seat。带正文的任务只有当前终端/session 的派单成功才能报 working；小队仅 lead 能报进度。blocked 必须附 reason。
+- 派单先通过群、任务、席位等前置校验；实际送达失败才形成失败投递记录。响应可能是普通文本 NOT sent 而非协议错误，须读文本与 task_detail 记录，不能只看调用成功。
+- `task_close` 必须附 conclusion，默认释放空闲小队终端；`task_cancel` 必须附 reason。`task_detail` 分页读取正文、派单、执行和任务频道；关闭任务也可查。
+- 关单默认 close_idle 仅关闭符合守卫的自开空闲小队终端，release=keep 不关闭终端。工作树另行判断是否含主线未有的改动、是否仍有终端停留；移除目录可能丢失内容，关闭/移除前检查 worktree_status。研究/其他任务默认不计划工作树。
+- `group_post` 的 task=0 表示公共频道；任务小队默认发自己唯一的开放任务频道，读权限受范围限制。mention 单独返回 deliveries。
+- `role_launch` 可以用 key，或用 task/member 定位小队席位。工作树管理与角色、启动器、小队库各有独立工具。
+- `notify_user.reason` 是 needs_user、authorisation 或 scheduling。前两者不受调度通知时间窗限制。
+- 截图功能仅在 macOS、Windows 实现（Config.zig）；screenshot-agent-access 默认 allow，设 deny 后 MCP 截图调用拒绝，不影响用户亲自截图。macOS 还需系统屏幕录制授权。用户屏蔽的终端不是可截图目标，宽范围截图中将屏蔽区域涂黑。
+
 
 ## 权限边界
 
@@ -170,16 +227,16 @@ Polter 是一个内置 MCP server 的终端。跑在某个标签页里的 agent 
 | `UnknownTerminal` | 没有这个 id 的终端 |
 | `BadLayout` | `terminal_layout` 里有个 `pane` 不是终端 id（比如空串），或嵌套太深。说的是这次调用，不是调用方的身份 |
 
-这十二个都在 `rpc.zig` 的 `Error` 集合里，各有一段注释说明来由。
+以上只是示例，不是 `rpc.zig` 的完整 `Error` 集合。
 
 ### 权限过了，字还是可能打不进去
 
 `terminal_send` 过了上面的检查之后，宿主那边还有一道。这几种拒绝各有各的应对办法，所以分成了不同的码：
 
 | 拒绝码 | 原因 | 该怎么办 |
-| --- | --- | --- |
+| --- | --- | --- | --- |
 | `UserPresent` | 十秒内有按键到过那个终端。只说明有键到过，不说明有人在 | 自己会消，过一会儿重试 |
-| `DraftInLine` | 那个终端的输入行里有打了没提交的字符 | 等不掉。得有人在那边按键，比如 `terminal_key(id, "ctrl+u")` |
+| `DraftInLine` | 那个终端的输入行里有打了没提交的字符 | 等待不会清掉草稿；让输入者先处理。 |
 | `UnbracketedMultiline` | 文本带换行，而那个终端没开 bracketed paste，换行会被当成一条条命令执行 | 改成一行，或者一行一次分开发 |
 | `UnsafeText` | 文本里带「粘贴结束」序列 | 删掉它 |
 | `ChildExited` | 那个终端里的进程已经退出 | 换一个终端 |
@@ -197,13 +254,13 @@ Polter 是一个内置 MCP server 的终端。跑在某个标签页里的 agent 
 
 ### 不判断谁卡住了
 
-Polter 测两个时长：屏幕多久没变（`quiet_ms`），和那个终端里的 agent 多久没调过 Polter 的工具（`call_silent_ms`）。它不解析任何 CLI 的输出格式。
+Polter 测屏幕静止时长（`quiet_ms`）和距 agent 上次调工具的时长（`call_silent_ms`）；CLI hooks 还会上报状态。没有接通 hook 不等于 worker 空闲。
 
 这两个数会进到总管的 `notices` 里。`notices` 的工具说明把话说得很直白：这是算术，不是结论，一个终端二十分钟没调工具不代表它死了。它可能在重试循环里，可能停在一个要人回答的确认框上，也可能在跑一个很长的编译。说明里给总管的做法是先 `terminal_read` 看屏幕，不要只凭这一行就去关它、重启它或者打断它。
 
 `poltergeist-watch` 默认是关的，没人要求的时候什么都不采样。屏幕默认静止 3 分钟上报，agent 默认 15 分钟没调工具上报，两个时长都能在配置里改。
 
-代价是总管每次都得自己读屏、自己判断，Polter 不给现成的状态。想要「忙 / 完成 / 等你」这种直接结论的话，这个工具给不了。
+接通的 hook 提供 `agent.state`（包括 `in_turn`、`ended`、`awaiting_approval`、`awaiting_input`、`retrying`）；是否该干预仍由总管判断。
 
 ### 用户说了不的地方，不替别人的 agent 点「同意」
 
@@ -217,7 +274,7 @@ Polter 测两个时长：屏幕多久没变（`quiet_ms`），和那个终端里
 
 开关关着的时候，`terminal_key` 里能在选项列表上移动和确认的六个键也会被拒（回车、小键盘回车、四个方向键），而 ctrl+c 和 escape 照常放行，因为那是救一个卡死的 worker 要用的键。
 
-这里有个缺口，源码自己公开写着。开关关着的时候，`terminal_send` 发一个 `1` 加回车，仍然能把确认框答掉。它堵不上：派任务本身就是「一段文字加一个回车」，拒掉这个就等于总管什么都说不了。源码的说法是，这个开关拦住了专用工具和随手按键，留下一条公开且有日志的旁路。所以它比「做不到」要弱。
+这是专用工具和常规确认按键的守卫，而不是通用文本输入的完备隔离；不要将它描述成不可绕过的权限边界。用户关闭授权时，应遵守用户意图并请求其处理确认。
 
 开关开着的时候——这是默认状态，对每个没被护住的终端都是——总管两个选项都能选，包括「以后不再询问」。后一个会在那个目录的配置里写下长期许可，之后在那个目录跑的 agent 都不会再被问。Polter 只负责发按键，分不清总管按的是哪一个。
 
@@ -225,9 +282,9 @@ Polter 测两个时长：屏幕多久没变（`quiet_ms`），和那个终端里
 
 工具接口里没有解除屏蔽、解除按住的方法，也没有把用户关掉的授权开关重新打开的方法。`role_put` 改角色时动到 `supervisor`、`may_authorise`、`shielded` 三项也会被拒。`config_get` 只读，改配置是用户的事。
 
-### 不隔离文件，不跟模型说话
+### Git 工作树隔离不是文件系统沙盒
 
-worker 们共用同一份代码目录，Polter 不给它们各开 worktree。它也不接任何模型、不要 API key，思考的是用户已经装好的那个 agent CLI。
+Polter 能为任务计划独立 git worktree，并在首次启动成员时创建；小队成员共用这棵工作树。另有工作树状态和移除工具。这隔离的是检出目录，不是操作系统文件访问权限。Polter 本身不接模型、不要模型 API key，思考的是已安装的 agent CLI。
 
 出处：`src/cli/mcp.zig` 的 `tools` 表里 `notices`、`terminal_answer_prompt`、`terminal_open` 三项的说明，`src/poltergeist/rpc.zig` 的 `authorize`、`answersAPrompt`、`promptReach`，`src/poltergeist/Bus.zig` 的 `Entry.may_authorise`，`src/config/Config.zig` 的 `poltergeist-watch`、`poltergeist-quiescence-after`、`poltergeist-calls-silent-after`，产品仓 README「安全护栏」和「竞品对比」两节。
 
@@ -241,13 +298,11 @@ server 是一个 stdio 的 MCP 进程，协议版本 `2024-11-05`。给 MCP 客�
 
 它得从 Polter 的终端里启动。Polter 往每个终端的环境里放了 `GHOSTTY_POLTER_SOCKET` 和 `GHOSTTY_POLTER_TOKEN`，`+mcp` 靠这两个变量找到自己属于哪个终端。身份只来自这个 token，agent 没法声称自己是另一个终端。在 Polter 之外手动跑 `polter +mcp` 会直接退出，并在 stderr 上说明缺哪个变量。
 
-通常不用手配。服务端的总开关 `poltergeist-mcp` 默认开着（设成 `false` 就是一个不开 socket 的普通终端），`poltergeist-register-mcp` 也默认开着，Polter 启动时会替已装的 agent CLI 注册好。接上之后让 agent 调一次 `me`，能答出终端 id 就是通了。答「没有这个工具」的话，README 的 FAQ 列了三个常见原因。
+通常不用手配。服务端的总开关 `poltergeist-mcp` 默认开着（设成 `false` 就是一个不开 socket 的普通终端），`poltergeist-register-mcp` 也默认开着，启动时由已启用的注册插件负责注册；随包默认仅启用 Claude Code。接上之后让 agent 调一次 `me`，能答出终端 id 就是通了。答「没有这个工具」的话，README 的 FAQ 列了三个常见原因。
 
-**实测范围要说清楚。** server 是标准 MCP，任何 MCP 客户端照理都能连，发行包里带了四个注册插件（`claude-code`、`codex`、`opencode`、`antigravity`）。但只在 Claude Code 上深度验证过，其余三个请按「没测过」对待。`deepseek`、`kimi`、`qwen-code` 到 2026-10-25 之前也随包发过，已经被摘掉，而不是像这样留在名单里：三家谁都没在它登记的那个 CLI 上跑过一次，「没测过」就是关于它们能说的全部。
+源码包含 Claude Code、Codex、OpenCode、OpenCode v2、Antigravity 的注册和 hook 适配器（见 `plugins/*/adapter.py`）。hook 是否可用取决于启动配置和 CLI 版本；已配置但尚未报告不等于已接通。按 `agent.hooks`、`terminal_turn` 和屏幕采样判断。本次文档核对不代表每个适配器都已真机验证。
 
-**hooks 目前只有 Claude Code。** 由角色启动的 Claude Code 会在一轮结束时通过 `polter +hook` 把状态和最后一段回答报给 Polter，总管能在 `notices` 里直接看到「这一轮结束了」，也能用 `terminal_turn` 取全文。别的 CLI 没有这条路，`terminal_list` 里它们的 `agent.hooks` 是 `none`，只能靠屏幕静止时长和 `terminal_read`。
-
-平台方面，macOS 和 Windows 有安装包，Linux 得自己从源码编译，`terminal_layout` 在 Linux 上不可用。
+平台方面，macOS 和 Windows 有安装包，Linux 从源码编译。`terminal_layout` 在 Linux 上不可用。Windows 中同一个 GHOSTTY_POLTER_SOCKET 环境变量载的是命名管道地址而非 Unix socket（见 `src/cli/mcp.zig` Windows transport）。
 
 出处：`src/cli/mcp.zig` 的 `run` 上方注释、`Options`、`protocol_version`、`complain`，`src/poltergeist/agent_cli.zig`，产品仓 README 的「核心功能」「下载安装」「常见问题」三节。
 

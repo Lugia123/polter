@@ -1,5 +1,7 @@
 # 终端转录
 
+> **版本注（v0.11.2492）：** 当前录制实现入口 `src/poltergeist/Transcript.zig:record/flush/finish`；读历史的现行接口受 `RecordTools.reachOf` 范围控制，不是任意文件访问。原设计与当时的保留/性能数据保持版本归属。
+
 > 落地 [gaps.md](gaps.md)「三、终端转录：这本来就是终端的活」。
 > 代码：`src/poltergeist/Transcript.zig`、`src/poltergeist/daylog.zig`、
 > `src/termio/Termio.zig`（抽头点）、`src/config/Config.zig`

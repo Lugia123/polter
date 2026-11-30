@@ -1,5 +1,7 @@
 # 终端核心与 libghostty-vt
 
+> **版本注（v0.11.2492）：** 继承层文件计数与示例读数固定到原基线，当前 C ABI 以 include/ghostty/vt/ 和 src/terminal/c/ 为准。仓根 AGENTS.md 的 C enum 尾部 sentinel 要求、点名测试基线和 watchdog 规则适用于新改动。
+
 > 最后更新对应的 git commit：`f81dcadc8`（`f81dcadc82ea2afdcf2dc92929037701122f05b5`，2026-08-14）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
 
@@ -334,7 +336,7 @@ zig build -Demit-lib-vt -Dtarget=wasm32-freestanding -Doptimize=ReleaseSmall
 跑 libghostty-vt 测试（出处 `AGENTS.md:23`，step 声明在 `build.zig:68-71`）：
 
 ```sh
-zig build test-lib-vt -Dtest-filter=<filter>
+zig build test-lib-vt -Dtest-filter="get wrap"
 ```
 
 跑 LZ4 的穷举差分测试（出处 `src/terminal/compress/AGENTS.md:83-86`）：

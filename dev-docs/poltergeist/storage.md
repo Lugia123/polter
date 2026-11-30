@@ -1,5 +1,7 @@
 # 存储：把对话留下来
 
+> **v0.11.2492 版本注：** 记录读取的现行工具为 record_list/search/read，权限由 `RecordTools.zig:reachOf` 决定；log_list/read 为总管专属。任务日志已按 #3499 扩为正文、验收、派单及结论，见 [共享契约](task-records-v2-contract.md)，旧任务不伪造补全。配置键和保留量以 `src/config/Config.zig` 为准。
+
 > 最后更新对应的 git commit：`0592d045a`（插件那一半搬去 plugins.md 这一轮改动
 > 尚在工作树里，未提交）
 > 校验方式：`git log -1 --format='%H %h %ad %s'`
@@ -227,7 +229,7 @@
 所以日志带**自己的序号**：全局、单调、跨群共用，`ChatLog` 打开时读最后
 一行恢复。写下来的一行长这样：
 
-```json
+```text
 {"seq":10432,"at_ms":…,"group":"build","from":"0x…","author":"…","text":"…"}
 ```
 

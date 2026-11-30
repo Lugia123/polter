@@ -1,5 +1,7 @@
 # 注册：让各家 agent CLI 知道 Polter 在这儿
 
+> **版本注（v0.11.2492）：** 下文宿主数量是分阶段记录。当前随包的注册/适配插件见 `src/build/GhosttyResources.zig`：Claude Code、Codex、OpenCode 1.x、OpenCode 2.x（独立 `opencode-v2`）、Antigravity。各自 `settings.json` 中仅 Claude Code 默认 enabled；这不等于所有 CLI 都已注册成功。旧六家/七家表保留为历史。
+
 ## 本章覆盖什么
 
 - 一个 agent 跑在 Polter 的终端里，怎么才能真的用上 Polter 的工具

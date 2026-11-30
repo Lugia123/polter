@@ -1,34 +1,40 @@
 # Contributing to Polter
 
-Polter is a Vibe Studio for the multi-agent era, forked from [Ghostty](https://github.com/ghostty-org/ghostty). Before
+Polter is a local multi-agent terminal workspace, forked from [Ghostty](https://github.com/ghostty-org/ghostty). Before
 anything else, the split, because it decides where your change should go:
 
 | | |
 | --- | --- |
-| The terminal itself — rendering, fonts, escape sequences, keybindings, configuration, `libghostty` | **Upstream Ghostty's.** Send it [there](https://github.com/ghostty-org/ghostty); it will reach the people who wrote it, and Polter will get it when upstream is merged in. |
+| The terminal itself — rendering, fonts, escape sequences, keybindings, configuration, `libghostty` | **Inherited from Ghostty.** Report issues in this fork first; maintainers will determine whether they belong upstream. Do not file against the upstream tracker under this project’s name. |
 | Supervising & Vibe Studio layer — `src/poltergeist/`, MCP server & tools, the group chat TUI (`src/cli/chat.zig`), the task panel, resource telemetry (`resource_overview`), the AI screenshot engine, workdirs & file browser, roles/launchers, the plugin host, `plugins/`, `windows/` | **This fork's.** Here. |
 
-If you are not sure, open an issue and ask. Guessing wrong costs you a rebase.
+If you are not sure, open an issue using the issue tracker linked in [the README](README.md#further-reading) and ask. Security reports should use the private channel in [SECURITY.md](SECURITY.md).
 
 ## Getting set up
 
+Use Zig 0.16.0 (see `build.zig.zon`). Start with the
+[preview manual](dev-docs/preview-manual.md), [architecture](dev-docs/architecture.md)
+and [AGENTS.md](AGENTS.md); read any nested AGENTS.md for your subtree.
+
+For routine changes, use a targeted test filter and a baseline:
+
 ```sh
-zig build                            # Zig 0.16
-zig build -Demit-macos-app=false     # skip the app bundle; much faster
-zig build test-build                 # compile test binary only without running (fast compile check)
-zig build test -Dtest-filter=<name>  # the full suite is slow
-zig fmt .
+taskpolicy -b nice -n 19 tools/zig-test-watchdog -- zig build test -j4 -Dtest-filter=zz-nothing --summary all
+taskpolicy -b nice -n 19 tools/zig-test-watchdog -- zig build test -j4 -Dtest-filter='<name>' --summary all
 ```
 
-[`dev-docs/preview-manual.md`](dev-docs/preview-manual.md) is the authority on
-building, running and debugging. [`dev-docs/architecture.md`](dev-docs/architecture.md)
-is how the pieces fit. [`AGENTS.md`](AGENTS.md) is the short version, and there
-are nested `AGENTS.md` files with rules for their own subtrees — read the
-nearest one before editing.
+These examples are for macOS; on other systems use the equivalent low-priority
+execution available there. Compare the counts: an unmatched filter still runs
+baseline tests and may exit successfully. A filtered test does not compile all
+unselected tests. For a relevant core build, follow the documented build
+ownership rules; a development worker should not cold-build the whole app.
+Full tests and release gates are reserved for release/integration,
+and a shared tree must not be modified during a build. Format only changed files
+with the appropriate formatter.
 
-On macOS, `zig build test` without `-Demit-xcframework=false` starts seven
-`xcodebuild` steps to run the macOS test host. It works, but it takes over the
-machine.
+For documentation changes, check both language versions, links, examples,
+platform differences, and the source/release baseline. No private user records
+or fabricated screenshots should be used in examples.
 
 ## What a good change looks like here
 
@@ -89,7 +95,7 @@ the message. Reverted reasoning has to be written down or it comes back.
 
 **Polter measures. It does not judge.**
 
-It reports how long a terminal's screen has been unchanged. It does not decide
+It reports screen inactivity, tool silence, and supported CLI hook events. It does not decide
 that this means the agent is stuck — because a still screen also means
 thinking, waiting for a build, or waiting for a person, and answering that
 question wrong is worse than not answering it. The call belongs to whoever is
@@ -107,7 +113,7 @@ keystroke and reported a person`.
 Open an issue first for anything large; it is cheaper than finding out after
 you have written it. Small fixes can go straight to a PR.
 
-Fill in the template. "What was run" is the part people actually read.
+Fill in the template. "What was run" is the part people actually read. State the exact tested version or commit, platform, baseline and observed results; list anything unverified. Keep actual user data, credentials and private vulnerability details out of public issues or PRs.
 
 ## Licence
 
