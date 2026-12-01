@@ -254,6 +254,7 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
             // shown; cell styling is not, because it belongs to SheetJS Pro.
             // Read-only: the manifest declares no `edits`.
             "view-sheet",
+            "web-agent",
         };
 
         for (shipped) |key| {

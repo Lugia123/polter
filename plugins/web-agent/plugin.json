@@ -1,0 +1,15 @@
+{
+  "key": "web-agent",
+  "name": "Web Agent (offline preview)",
+  "version": "0.1.0",
+  "description": "Offline synthetic preview only. Disabled by default; no resident process, site access, browser installation, or CLI connection. See the Page tab for manual loading instructions.",
+  "wants": {"events": [], "calls": [], "groups": [], "network": false, "exec": []},
+  "preview": {
+    "extensions": [".polter-web-agent-preview"],
+    "render": "page",
+    "page": "ui/index.html",
+    "reads": "file",
+    "edits": false,
+    "network": false
+  }
+}

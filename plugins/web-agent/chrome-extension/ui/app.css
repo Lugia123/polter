@@ -1,0 +1,64 @@
+/* 控制页专用样式；共享变量与组件在 base.css。 */
+
+.worker-card .button-row {
+  gap: 6px;
+}
+
+.worker-card .button {
+  padding: 6px 10px;
+}
+
+.worker-card .check {
+  margin-top: 2px;
+}
+
+.worker-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  font-size: 0.86rem;
+}
+
+.worker-message {
+  min-height: 1.3em;
+  font-size: 0.85rem;
+}
+
+.worker-message[data-kind="error"] {
+  color: var(--bad);
+}
+
+.worker-message[data-kind="success"] {
+  color: var(--ok);
+}
+
+#fixture-select {
+  min-width: 260px;
+}
+
+.handoff-card[hidden] {
+  display: none;
+}
+
+/* A5 本地 host 探测状态；四态与 src/probe.js 的 PROBE_STATE 一一对应。 */
+#probe-status[data-state="probing"] {
+  color: var(--muted);
+}
+
+#probe-status[data-state="ready"] {
+  color: var(--ok);
+}
+
+#probe-status[data-state="incompatible"] {
+  color: var(--warn);
+}
+
+#probe-status[data-state="unavailable"],
+#probe-status[data-state="not_connected"] {
+  color: var(--bad);
+}
+
+#probe-detail code {
+  font-family: var(--mono);
+}

@@ -1,0 +1,33 @@
+/* popup 专用样式；共享变量与组件在 base.css。 */
+
+.popup-body .button.primary {
+  display: block;
+  padding: 9px 12px;
+  border-radius: 10px;
+  text-align: center;
+  text-decoration: none;
+}
+
+.popup-body h1 {
+  font-size: 1.2rem;
+}
+
+.popup-worker {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: 1fr auto;
+  align-items: start;
+}
+
+.popup-worker .badge {
+  justify-self: end;
+}
+
+.popup-worker .popup-meta {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.popup-worker a {
+  font-size: 0.82rem;
+}

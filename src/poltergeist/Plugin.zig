@@ -7600,3 +7600,104 @@ test "3173: the lowest box owns question and answer even with repeated wording" 
     // A prose mention first must not hide the later real box.
     try testing.expectEqualStrings("First question?", says.blockSaid("First question? in prose\ntext\ntext\ntext\ntext\ntext\nFirst question?\n❯ new answer").?);
 }
+
+test "3565: Web Agent is a disabled page, not a resident or agent CLI" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const manifest = try load(a, io, "plugins/web-agent");
+    try testing.expectEqualStrings("web-agent", manifest.key);
+    try testing.expectEqual(Shape.page, manifest.shape());
+    try testing.expect(manifest.exec == null and !manifest.runnable);
+    try testing.expect(manifest.agent_cli == null);
+    try testing.expectEqual(@as(usize, 0), manifest.wants.events.len);
+    try testing.expectEqual(@as(usize, 0), manifest.wants.calls.len);
+    try testing.expectEqual(@as(usize, 0), manifest.wants.groups.len);
+    try testing.expectEqual(@as(usize, 0), manifest.wants.exec.len);
+    try testing.expect(!manifest.wants.network);
+    const p = manifest.preview.?;
+    try testing.expectEqualStrings("ui/index.html", p.page.?);
+    try testing.expectEqual(Preview.Reads.file, p.reads);
+    try testing.expect(!p.network and !p.edits);
+    try testing.expectEqual(@as(usize, 1), p.extensions.len);
+    try testing.expectEqualStrings(".polter-web-agent-preview", p.extensions[0]);
+    try testing.expectEqual(@as(usize, 0), p.mime.len);
+
+    const settings = Settings.read(a, io, "plugins/web-agent/settings.json");
+    try testing.expect(!settings.enabled);
+    const off = [_]Candidate{.{ .manifest = &manifest, .enabled = settings.enabled, .dir = "" }};
+    try testing.expectEqual(Choice.none, refusal(&off, .{ .path = "demo.polter-web-agent-preview" }));
+    const on = [_]Candidate{.{ .manifest = &manifest, .enabled = true, .dir = "" }};
+    try testing.expectEqualStrings("web-agent", pickKey(&on, .{ .path = "demo.polter-web-agent-preview" }));
+    for ([_][]const u8{ "README.md", "notes.txt", "index.html", "LICENSE" }) |path| {
+        try testing.expectEqual(Choice.none, refusal(&on, .{ .path = path }));
+    }
+}
+
+test "3565: Web Agent marker routes through shipped ordinary preview competition" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const web = try load(a, io, "plugins/web-agent");
+    const text = try load(a, io, "plugins/edit-text");
+    const markdown = try load(a, io, "plugins/view-markdown");
+    const table = try load(a, io, "plugins/view-csv");
+    const picture = try load(a, io, "plugins/view-image");
+    var candidates = [_]Candidate{
+        .{ .manifest = &web, .enabled = false, .dir = "plugins/web-agent" },
+        .{ .manifest = &text, .enabled = true, .dir = "plugins/edit-text" },
+        .{ .manifest = &markdown, .enabled = true, .dir = "plugins/view-markdown" },
+        .{ .manifest = &table, .enabled = true, .dir = "plugins/view-csv" },
+        .{ .manifest = &picture, .enabled = true, .dir = "plugins/view-image" },
+    };
+    const marker = "demo.polter-web-agent-preview";
+    try testing.expectEqual(Choice.none, previewFor(&candidates, .{ .path = marker }));
+    const disabled_choice = previewFor(&candidates, .{ .path = marker, .preferred = web.key });
+    try testing.expect(disabled_choice == .specified_disabled);
+    try testing.expectEqualStrings("web-agent", disabled_choice.specified_disabled);
+
+    candidates[0].enabled = true;
+    for ([_][]const u8{ marker, "DEMO.POLTER-WEB-AGENT-PREVIEW", "dir.with.dot/demo.Polter-Web-Agent-Preview" }) |path| {
+        try testing.expectEqualStrings(web.key, pickKey(&candidates, .{ .path = path }));
+        try testing.expectEqualStrings(web.key, pickKey(&candidates, .{ .path = path, .preferred = web.key }));
+        try testing.expectEqualStrings(web.key, pickKey(&candidates, .{ .path = path, .preferred = "" }));
+        const choice = previewFor(&candidates, .{ .path = path });
+        try testing.expect(choice == .match);
+        try testing.expectEqualStrings("plugins/web-agent", dirOf(&candidates, choice.match) orelse "<none>");
+        try testing.expectEqualStrings("ui/index.html", choice.match.preview.?.page.?);
+        try testing.expect(!choice.match.preview.?.edits);
+    }
+
+    // It is an ordinary file suffix, not a magic token or a hidden-file name.
+    // The real other manifests still win their types, regardless of Web Agent.
+    for ([_]struct { path: []const u8, key: []const u8 }{
+        .{ .path = "notes.txt", .key = "edit-text" },
+        .{ .path = "README.md", .key = "view-markdown" },
+        .{ .path = "data.csv", .key = "view-csv" },
+        .{ .path = "logo.png", .key = "view-image" },
+        .{ .path = "LICENSE", .key = "edit-text" },
+        .{ .path = ".polter-web-agent-preview", .key = "edit-text" },
+        .{ .path = "demo.polter-web-agent-preview.txt", .key = "edit-text" },
+    }) |ordinary| {
+        try testing.expectEqualStrings(ordinary.key, pickKey(&candidates, .{ .path = ordinary.path }));
+        const choice = previewFor(&candidates, .{ .path = ordinary.path, .preferred = web.key });
+        try testing.expect(choice == .specified_unsupported);
+        try testing.expectEqualStrings(web.key, choice.specified_unsupported);
+    }
+    try testing.expectEqual(Choice.none, previewFor(&candidates, .{ .path = "unclaimed.polter-unknown" }));
+    const absent_choice = previewFor(&candidates, .{ .path = marker, .preferred = "not-installed" });
+    try testing.expect(absent_choice == .specified_not_found);
+    try testing.expectEqualStrings("not-installed", absent_choice.specified_not_found);
+
+    candidates[0].enabled = false;
+    try testing.expectEqual(Choice.none, previewFor(&candidates, .{ .path = marker }));
+    try testing.expectEqualStrings("view-markdown", pickKey(&candidates, .{ .path = "README.md" }));
+}

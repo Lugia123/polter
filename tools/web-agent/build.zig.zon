@@ -1,0 +1,14 @@
+.{
+    .name = .chrome_gemini_web_native_host,
+    .version = "0.1.0",
+    // Generated once for this package. Changing this has security and trust
+    // implications.
+    .fingerprint = 0x1f3efb77c9506dae,
+    .minimum_zig_version = "0.16.0",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "host.test.zig",
+    },
+}

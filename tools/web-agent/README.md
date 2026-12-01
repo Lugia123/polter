@@ -1,0 +1,242 @@
+# Web Agent · independent offline preview (#3565)
+
+Source-only preview, version 0.1.0. This is **not** a Gemini web adapter or
+model provider. The only service-related names retained from #3556 are the
+fixed local probe host name and public key/ID, to preserve that reviewed
+component's identity. No account or real browser is involved in the tests.
+
+## Plugin mechanism and limits
+
+- `plugins/web-agent/plugin.json` follows the page-plugin schema. Today
+  `Plugin.load` requires an exec or a preview with a nonempty extension list.
+  A manifest with only a settings page is rejected. We use the narrow
+  `.polter-web-agent-preview` synthetic marker (no MIME claims, file scope,
+  no network or edits; the page never actually reads the marker). No exec
+  or agent_cli is declared. The same static `ui/index.html` is the general
+  Plugins > Page tab and optional marker preview. It does not use either
+  bridge. No new menu, RPC, role, launcher, or build option.
+- **Marker routing is the existing file-preview contract, not a plugin
+  launch command.** A user may create a harmless synthetic file named
+  `demo.polter-web-agent-preview` inside an authorized project/workdir and
+  explicitly open it with the normal file-preview UI after enabling Web
+  Agent. No contents/magic/schema are required or inspected by this plugin;
+  it displays the static instruction page. The core
+  `App.poltergeistPreviewCandidates` supplies installed manifests and their
+  effective enabled states, then `rpc.openPreview` calls `Plugin.previewFor`
+  with the path and optional preferred key. The normal files ticket still
+  has to succeed (existing scope/access checks); on a match the descriptor
+  names key `web-agent`, render `page`, page `ui/index.html`, file scope,
+  edits=false and the actual discovered plugin directory. The settings
+  Page tab is separate and does not need a marker or file ticket.
+  Routing for the supplied manifests:
+  - Enabled + marker suffix (case-insensitive, final extension only):
+    automatic route or explicit `preferred=web-agent` matches.
+  - Disabled: automatic marker route is `none`; explicit key returns
+    `specified_disabled`, not a fallback. A missing preferred key returns
+    `specified_not_found`. A nonempty explicit key never falls back;
+    Web Agent enabled but explicitly selected for an ordinary suffix returns
+    `specified_unsupported`. These are plugin-choice statuses inside the
+    normal file response, not new file-access refusal codes.
+  - Empty preferred key is automatic selection. A bare hidden filename
+    `.polter-web-agent-preview` is extensionless; a filename ending in
+    `.polter-web-agent-preview.txt` is text. Neither is a marker.
+  - With the normal shipped text, Markdown, CSV and image plugins enabled,
+    ordinary .txt/.md/.csv/.png and extensionless files keep their existing
+    routes. This plugin declares no MIME alternatives. General plugin
+    priority/tie-breaking remains unchanged; a user plugin claiming the
+    same suffix could compete. This suffix is not an exclusive permission
+    or an OS file association, nor a new core type.
+  - The selector assertions use the actual five manifest files and
+    synthetic paths. Generic files_open regression verifies descriptor and
+    ticket semantics; actual host UI routing is still pending mac testing.
+- `settings.json` has enabled=false. `Settings.readFirst` prefers the
+  user's settings, including explicit off and malformed files. The native
+  host is never a plugin resident, even with enabled=true. No events,
+  calls, groups or executable dependencies are requested. Wants is
+  disclosure, not an OS sandbox. The shipped plugin only displays
+  instructions; the settings page cannot dispatch supervisor commands.
+- `GhosttyResources.zig` adds the key to the existing generic shipped
+  list, which generates SHIPPED and copies its directory to
+  `share/ghostty/polter/plugins/web-agent/`. No dedicated build flag.
+  The App scan prioritizes user directories and deduplicates both directory
+  name and manifest key. A valid user copy wins; a broken same-name
+  directory may hide the bundle in the App scan. SHIPPED strays are
+  **reported but still loaded**; absence of SHIPPED means unknown.
+  Neither generic management nor this preview automatically removes stale
+  directories. Do not silently trust same-name user copies.
+- The current generic installer copies directories, not a signed allowlist.
+  The independent verifier below checks exact paths and every SHA-256;
+  macOS acceptance must use it on the **actual** resulting bundle, not
+  merely on this tree. No automatic runtime enforcement or signing is
+  claimed.
+- Browser and Polter settings are separate. Disabled/removed Polter plugin
+  cannot remove a manually loaded browser extension. The user must remove
+  it in the Chrome extension manager, clear its synthetic state if desired,
+  and remove any manually registered external host (none is registered or
+  installed by this work). Do not overwrite a directory in use; verify a
+  fresh directory and replace only with explicit user approval. Existing
+  generic user settings stay untouched. Chrome extension load/reload and
+  lifecycle integration are unverified.
+
+## Resource artifact and manual loading
+
+`plugins/web-agent/PACKAGED.json` is the SHA-256 manifest for exactly 26
+resource files, plus the manifest itself (27 files). `pack.py` has the
+literal allowlist and rejects extra/missing files/directories, symlinks,
+manifest tampering and payload tampering. The host is **source only**:
+reviewed fixed one-frame Zig implementation, and the inert manifest template.
+No host executable, registration, tests, build files, Node dependencies,
+private keys, caches, or installers ship. The synthetic test *page* is a
+runtime demonstrator, not the test suite. The module-type package.json
+lets Node verify the same ES modules without copying them. The source is
+needed for standalone host compilation; the App does not compile or launch it.
+The existing generic App resource copy is also source-only.
+
+From the repository root, in an isolated test account/worktree:
+```sh
+out=$(mktemp -d)/web-agent
+python3 tools/web-agent/pack.py create "$out"
+python3 tools/web-agent/pack.py verify "$out"
+# For the actual App resource directory (mac seat, after build):
+python3 tools/web-agent/pack.py verify "$ACTUAL_APP/Contents/Resources/ghostty/polter/plugins/web-agent"
+```
+
+A verifier must use a trusted manifest from the reviewed source/commit, not a
+manifest received from the same untrusted artifact. Supply `--trusted PATH`
+when necessary. Checksums are integrity checks, not authenticity signatures.
+If resources change, review their diffs and regenerate the manifest via
+`pack.metadata(pack.SOURCE)` explicitly; do not regenerate to explain away
+an unexpected artifact mismatch.
+
+The plugin settings Page tab includes the human instructions. If approved by
+the user, open Chrome's extensions manager, turn on developer mode, select
+Load unpacked and point to the verified `chrome-extension/` directory.
+Expected ID `kfncngcfohmfhebnnpfickijiefheieb` is derived from the public
+manifest key; template origin is exactly that ID. Only nativeMessaging
+permission, no site permissions, no background or content scripts. The popup
+links to the synthetic control page. The fixed version/status button is
+manual; no host registered means not connected/unavailable. Even a successful
+probe only means the fixed host answered with protocol 1 and component
+0.1.0, status not-connected. Unknown component/protocol/status fails closed.
+It never means Polter, a web model, or any CLI is connected.
+
+This task does not open Chrome, register the template, or create a real
+registration manifest. The fixed host can be compiled **separately** by a
+test worker, with no App build, and run against synthetic stdin/stdout only:
+```sh
+cd tools/web-agent
+taskpolicy -b nice -n 19 zig build -j4 --summary all -Doptimize=ReleaseSafe
+# actual standalone exe: tools/web-agent/zig-out/bin/chrome-gemini-web-native-host
+```
+No binary from this step belongs in the generic plugin directory.
+
+## Test handoff (unrun by development seat)
+
+Run only under the authorized isolated test account, never during another
+build in the same tree. These are targeted, no Chrome, App or whole-tree test.
+Report actual SHA, binary path, counts and baselines; historical #3556 test
+counts are not evidence for this migrated tree.
+
+From repository root:
+```sh
+(cd tools/web-agent && taskpolicy -b nice -n 19 npm run test:baseline)
+(cd tools/web-agent && taskpolicy -b nice -n 19 npm test)
+taskpolicy -b nice -n 19 python3 -B -m unittest discover -s tools/web-agent -p test_pack.py -k zz-nothing
+taskpolicy -b nice -n 19 python3 -B -m unittest discover -s tools/web-agent -p test_pack.py -v
+(cd tools/web-agent && taskpolicy -b nice -n 19 ../../tools/zig-test-watchdog --watch native-host-test -- zig build test -j4 --summary all -Dtest-filter=zz-nothing)
+(cd tools/web-agent && taskpolicy -b nice -n 19 ../../tools/zig-test-watchdog --watch native-host-test -- zig build test -j4 --summary all)
+taskpolicy -b nice -n 19 tools/zig-test-watchdog -- zig build test -j4 -Demit-macos-app=false --summary all -Dtest-filter=zz-nothing
+taskpolicy -b nice -n 19 tools/zig-test-watchdog -- zig build test -j4 -Demit-macos-app=false --summary all -Dtest-filter=3565
+taskpolicy -b nice -n 19 python3 tools/every-shipped-plugin-string-has-chinese.py
+taskpolicy -b nice -n 19 python3 tools/the-files-a-plugin-names-can-be-started.py
+```
+Standalone host test target covers only the fixed host, not the core. It has
+25 declared tests, JS has 77 declared tests, Python has 14 declared tests (7 direct + 7 actual CLI subprocesses),
+core filter 3565 adds two declared tests. These are static counts only.
+Node no-match may count each test file (8), not actual subtests.
+
+Existing generic regression filters to run individually against the same
+baseline (`zig build test` via watchdog, -j4, --summary all):
+- `a bundled plugin directory` (SHIPPED/strays)
+- `a plugin in the user's own directory` (user classification)
+- `switching a shipped plugin off` and `the user's parameters are not topped up`
+- `a resident that subscribes to nothing`
+- `2758 S6: files_open names`, `2758 S6: a plugin asked for by name`,
+  `2758 S6: a refused path stays refused` (generic ticket/descriptor route)
+- `the shipped image plugin claims`, `the shipped markdown plugin wins`
+- `agent_cli: the shipped Claude Code adapter`, `a launcher not switched on for the role`
+
+### Assertion negative controls
+
+Use a disposable isolated copy; restore each mutation before next run, read
+the failing assertion line and then re-run the original. Do not regenerate
+PACKAGED.json after intentionally mutating a resource.
+
+1. Change `plugins/web-agent/settings.json` enabled:false to true. Run core
+   filter 3565; red at `testing.expect(!settings.enabled)` (not a parse error).
+2. Remove only `"web-agent",` from generic shipped list. Run Python
+   `-k test_shipped_list_names_preview_once`; red at the count assertion.
+3. In `src/probe.js` (under the extension), weaken
+   `if (response.status !== HOST_STATUS.NOT_CONNECTED)` to
+   `if (false && response.status !== HOST_STATUS.NOT_CONNECTED)`.
+   Run `node --test --test-name-pattern=未知数据 tests/probe.test.js`
+   from tools/web-agent; red at expected unavailable.
+4. In the same probe, weaken
+   `if (version !== COMPONENT_VERSION)` to `if (false && version !== COMPONENT_VERSION)`.
+   Run `node --test --test-name-pattern=未知组件版本 tests/probe.test.js`;
+   red at expected incompatible.
+5. In host source, replace `return error.UnknownKind;` in parseRequest with
+   `query = .status;`. Run standalone host target with
+   `-Dtest-filter='an unknown query kind is rejected'`; red at expectRejected
+   / ExpectedRejection, not compilation. This is the only host mutation;
+   never use the result outside the synthetic unit test.
+6. In pack.py replace `if metadata(directory) != expected:` with
+   `if False and metadata(directory) != expected:`. Run Python
+   `-k test_modified_payload_rejected`; red at assertRaisesRegex, not an
+   import error. Restore; extra/missing/symlink/self-rehashed tests must also pass.
+
+7. CLI-entry floor (#3566): in pack.py, replace **only** the
+   `verify(args.directory, args.trusted)` immediately below
+   `if args.command == "verify":` with `pass` (leave create intact).
+   Run:
+   ```sh
+   taskpolicy -b nice -n 19 python3 -B -m unittest discover -s tools/web-agent -p test_pack.py -k test_cli_verify_missing_payload -v
+   ```
+   It must fail at `assertRejected`'s returncode assertion (0 unexpectedly),
+   not merely stderr matching. Run all CLI cases on restored code:
+   ```sh
+   taskpolicy -b nice -n 19 python3 -B -m unittest discover -s tools/web-agent -p test_pack.py -k test_cli -v
+   ```
+   Positive verify/create must exit zero; missing directory, missing file,
+   modified bytes, self-rehash and explicitly wrong external trust must
+   exit nonzero with their specific diagnostics and no success banner.
+8. Marker route floor: in `Plugin.zig` temporarily replace only
+   `std.ascii.eqlIgnoreCase(declared[1..], ext)` in `previewClaims` with
+   `std.mem.eql(u8, declared[1..], ext)`. Run the filter
+   `3565: Web Agent marker routes` under the same watchdog command; it must
+   fail at the uppercase path's expected Web Agent route (not compilation).
+   Restore and run filter 3565 with baseline.
+
+Remaining mac acceptance (isolated config; no Chrome needed for these
+checks):
+- Actual App resource size/path/hash and SHIPPED; plugin list/default off,
+  settings Page UI and explicit toggle with no resident; open the marker
+  through the normal file preview route, including disabled/explicit and
+  ordinary-file behavior.
+- Valid same-name user plugin precedence; damaged same-name user directory
+  (invalid manifest) masking bundled copy; remove that directory and rescan
+  to recover the bundled row.
+- Stray bundled directory omitted from SHIPPED: reported, still loaded by
+  existing contract, not silently deleted. A removed user copy exposes the
+  bundled copy; pure user removal disappears on rescan. Verify expected
+  behavior of an actual residual bundled directory and document cleanup.
+- Toggle and retain user's enabled=false and parameter/settings file
+  through reinstall/update/removal/reappearance, including malformed user
+  settings not falling through to shipped defaults. No automatic browser
+  uninstall or host cleanup is claimed.
+- Existing plugin/CLI/role regression.
+ No Chrome/App startup in the development
+seat. Windows/Linux functionality untested; generic resource presence does
+not claim platform support. Chrome native messaging/extension loading,
+registration, permission confirmation, rollback/reload, actual integration
+and site/API approval are not delivered in this preview.

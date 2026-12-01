@@ -1,0 +1,7 @@
+{
+  "name": "com.polter.gemini_web.probe",
+  "description": "Polter chrome-gemini-web fixed version/status probe. TEMPLATE ONLY: this repository never registers it and never copies it into any browser profile.",
+  "path": "/ABSOLUTE/PATH/TO/chrome-gemini-web-native-host",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://kfncngcfohmfhebnnpfickijiefheieb/"]
+}

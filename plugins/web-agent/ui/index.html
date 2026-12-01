@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Web Agent · 离线预览</title>
+<style>
+body{font:16px system-ui,sans-serif;max-width:720px;margin:24px auto;padding:0 20px;line-height:1.6;color:CanvasText;background:Canvas} section{border:1px solid GrayText;border-radius:10px;padding:16px;margin:16px 0} small{color:GrayText} code{overflow-wrap:anywhere}
+</style></head>
+<body><small>Polter / 插件预览 0.1.0</small>
+<h1>Web Agent</h1>
+<section><h2>未就绪 · 离线预览</h2><p>本页面不探测 host、不读取文件或设置、不发请求。启用插件不会启动任何进程。</p>
+<p>扩展中的 Worker A/B、绑定状态和交接卡都只是合成演示，不代表真实会话，不能向 CLI 发送任何内容。</p></section>
+<section><h2>手工加载（仅经用户确认）</h2><ol>
+<li>从独立插件资源包核验 <code>PACKAGED.json</code> 所列文件及 SHA-256。</li>
+<li>在 Chrome 的扩展程序管理页开启开发者模式，选择「加载已解压的扩展程序」，选择插件内的 <code>chrome-extension/</code> 目录。</li>
+<li>核对扩展 ID：<code>kfncngcfohmfhebnnpfickijiefheieb</code>。唯一申请的权限是 Native Messaging；没有网站权限。</li>
+<li>打开扩展弹窗的完整控制页；只使用合成数据。未注册 host 时，手动探针应显示未连接/不可用。</li>
+</ol><p>本阶段不注册 host、不启动 Chrome，不支持真实站点。移除扩展须在 Chrome 中手工完成；Polter 停用不会撤销外部手工安装。</p></section>
+</body></html>

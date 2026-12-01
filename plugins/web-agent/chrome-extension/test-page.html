@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>本地合成测试页 · 非真实网站</title>
+    <link rel="stylesheet" href="ui/base.css" />
+    <link rel="stylesheet" href="ui/test-page.css" />
+  </head>
+  <body>
+    <header class="synthetic-banner">
+      <p class="eyebrow">本地合成测试页 · 非真实网站</p>
+      <h1>合成网页占位</h1>
+      <p>
+        这是扩展自带的本地 HTML 页面，没有站点权限、没有网络请求、没有输入框，
+        也不读取网页历史或账号。它只用来观察 Polter 本地合成状态头。
+      </p>
+    </header>
+
+    <nav class="worker-switch" aria-label="切换模拟 worker">
+      <a href="?worker=A" data-worker-link="A">Worker A</a>
+      <a href="?worker=B" data-worker-link="B">Worker B</a>
+      <a href="app.html" target="_blank" rel="noopener">回到控制页（在可信扩展 UI 中确认）</a>
+    </nav>
+
+    <div id="page-warning" class="warning-box" role="status" hidden></div>
+    <div id="header-slot"></div>
+
+    <main class="synthetic-content">
+      <section class="panel">
+        <h2>这个页面是什么</h2>
+        <p>
+          它是一个本地静态页面，用来演示「用户主动确认后显示/移除 Polter 状态头」。
+          页面本身没有任何批准、解绑或授权按钮；这些动作只能回到扩展控制页完成。
+        </p>
+        <ul>
+          <li>不注入任何真实网站，不申请 <code>&lt;all_urls&gt;</code> 或站点权限。</li>
+          <li>不读取页面历史、网页输入、Cookie、账号或终端内容。</li>
+          <li>不自动发送/收取，不轮询网页，不调用 Native Messaging 或 CLI。</li>
+        </ul>
+      </section>
+
+      <section class="panel">
+        <h2>状态头来源</h2>
+        <p>
+          状态头由本地模拟状态渲染，只在控制页勾选人工确认并点击「显示状态头」后出现；
+          点击「移除状态头」、解绑、断连或过期后消失。
+        </p>
+        <p id="binding-status" class="note"></p>
+      </section>
+    </main>
+
+    <footer class="page-footer">
+      <p>
+        本页是 Web Agent 离线预览的一部分；未加载到真实 Chrome，也未接入 Native Messaging、安装器或
+        Polter 打包。
+      </p>
+    </footer>
+
+    <script type="module" src="ui/test-page.js"></script>
+  </body>
+</html>

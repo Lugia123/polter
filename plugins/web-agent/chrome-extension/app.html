@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Polter 本地合成控制页（离线预览）</title>
+    <link rel="stylesheet" href="ui/base.css" />
+    <link rel="stylesheet" href="ui/app.css" />
+  </head>
+  <body>
+    <header class="page-header">
+      <p class="eyebrow">Web Agent · 本地合成 UI + 固定 host 探针</p>
+      <h1>Polter Chrome 扩展模拟控制页</h1>
+      <p class="lede">
+        这个扩展页面展示两个模拟 worker 的本地状态、合成交接夹具和状态头开关，
+        并提供一个由你点击才运行的本地 Native Host version/status 探针。
+        它不是 Polter 管理端，不接通终端、任务、权限或真实 CLI。
+      </p>
+    </header>
+
+    <aside class="boundary" aria-label="边界说明">
+      <ul>
+        <li>无站点权限、无 <code>&lt;all_urls&gt;</code>、无内容脚本。</li>
+        <li>唯一的 Native Messaging 用途是下方按钮发起的固定 version/status 探测；没有任意消息输入。</li>
+        <li>不联网、不自动发送/收取、不轮询网页、不读取网页历史、网页输入或账号。</li>
+        <li>状态头只出现在本扩展自己的本地合成测试页，不注入任何真实网站。</li>
+        <li>所有状态变化都需要在本页勾选人工确认；状态头 DOM 不提供任何授权动作。</li>
+      </ul>
+    </aside>
+
+    <main>
+      <section aria-labelledby="workers-title">
+        <h2 id="workers-title">模拟 worker 绑定</h2>
+        <p class="notice">
+          A 初始为「待核对」，B 初始为「已关联」。两者状态互不影响，用于演示 A/B 隔离。
+        </p>
+        <p id="store-warning" class="warning-box" role="status" hidden></p>
+        <div id="workers" class="worker-grid"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="probe-title">
+        <h2 id="probe-title">本地 Native Host 探测</h2>
+        <p class="notice">
+          只有你点击下面的按钮时，才会向固定 host 名发送两条固定请求（version、status）。
+          点击后先显示「探测中」；本地 host 无响应时会在固定超时后显示「不可用」。
+          不会自动探测、不读取网页、不联网；结果「探针就绪」只表示本地 host 应答了固定 schema，
+          不代表已接入 Polter 或 Gemini。
+        </p>
+        <div class="button-row">
+          <button id="probe-button" class="button" type="button">
+            探测本地 Native Host（仅手动）
+          </button>
+          <span id="probe-status" class="badge" data-state="idle" hidden>未探测</span>
+        </div>
+        <p id="probe-detail" class="note">
+          未就绪（尚未探测）；点击按钮后才会发送固定的 <code>version</code> 与 <code>status</code> 请求。
+        </p>
+      </section>
+
+      <section class="panel" aria-labelledby="fixture-title">
+        <h2 id="fixture-title">合成交接夹具</h2>
+        <p class="notice">
+          只允许固定合成夹具或你手动输入/粘贴的合成文本。页面不读取剪贴板，也不会把文本写入存储或发出去。
+        </p>
+
+        <div class="button-row">
+          <label class="field-label" for="fixture-select">固定合成夹具</label>
+          <select id="fixture-select"></select>
+          <button id="load-fixture" class="button" type="button">载入到文本框</button>
+        </div>
+
+        <label class="field-label" for="fixture-text">手动输入/粘贴文本</label>
+        <textarea
+          id="fixture-text"
+          rows="9"
+          spellcheck="false"
+          placeholder="只放合成/非敏感文本；这里不会自动读取剪贴板。"
+        ></textarea>
+
+        <div class="button-row">
+          <button id="select-text" class="button" type="button">全选文本框</button>
+          <button id="clear-text" class="button quiet" type="button">清空</button>
+          <span id="source-note" class="note">尚未载入文本</span>
+        </div>
+
+        <label class="check">
+          <input id="fixture-confirm" type="checkbox" />
+          <span>我确认这段文本是合成/非敏感内容，并且由我手动选择或输入。</span>
+        </label>
+
+        <div class="button-row">
+          <button id="build-card" class="button primary" type="button">
+            生成交接卡（仅本地显示）
+          </button>
+        </div>
+
+        <p id="fixture-error" class="error" role="alert"></p>
+
+        <article id="handoff-card" class="handoff-card" hidden>
+          <h3 id="handoff-title"></h3>
+          <p id="handoff-meta" class="note"></p>
+          <textarea id="handoff-text" readonly rows="8"></textarea>
+          <div class="button-row">
+            <button id="select-card-text" class="button" type="button">全选交接卡文本</button>
+          </div>
+          <p class="note">
+            交接卡只在当前页面内存中存在；没有发送按钮，也不会自动写入任何存储。
+          </p>
+        </article>
+      </section>
+
+      <section class="panel" aria-labelledby="test-pages-title">
+        <h2 id="test-pages-title">本地合成测试页</h2>
+        <p class="notice">
+          状态头只在下面这些本地扩展页面中显示或移除；它们不是真实网站，也没有任何站点权限。
+        </p>
+        <div id="test-links" class="button-row"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="log-title">
+        <h2 id="log-title">本地动作记录</h2>
+        <p class="notice">仅记录当前页面内存中的动作和结果，最多 20 条；不写入存储。</p>
+        <ol id="event-log" class="event-log"></ol>
+      </section>
+    </main>
+
+    <footer class="page-footer">
+      <p>
+        本页是 Web Agent 离线预览，不是已发布功能。真实 Chrome 加载、host 注册、安装器和
+        Polter 打包均不在本阶段范围内。
+      </p>
+    </footer>
+
+    <script type="module" src="ui/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,147 @@
+/* 本地合成测试页：明确区分「合成页面」与真实网站。 */
+
+body {
+  background:
+    repeating-linear-gradient(
+      135deg,
+      transparent 0 18px,
+      rgb(91 63 168 / 4%) 18px 36px
+    ),
+    var(--bg);
+}
+
+.synthetic-banner {
+  display: grid;
+  gap: 8px;
+  padding: 26px 32px 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.synthetic-banner p {
+  max-width: 80ch;
+  color: var(--muted);
+}
+
+.worker-switch {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 14px 32px 0;
+  font-size: 0.9rem;
+}
+
+.worker-switch a[aria-current="page"] {
+  font-weight: 750;
+  text-decoration: none;
+}
+
+#page-warning,
+#header-slot {
+  max-width: 1120px;
+  margin: 16px auto 0;
+  padding: 0 32px;
+}
+
+#page-warning {
+  padding: 12px 14px;
+  margin-left: max(32px, calc((100% - 1120px) / 2));
+  margin-right: max(32px, calc((100% - 1120px) / 2));
+}
+
+.polter-header {
+  display: grid;
+  gap: 10px;
+  padding: 16px 18px;
+  border: 2px solid var(--accent);
+  border-left-width: 10px;
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  box-shadow: var(--shadow);
+}
+
+.polter-header[data-polter-header="local-synthetic"] {
+  position: sticky;
+  top: 10px;
+  z-index: 2;
+}
+
+.polter-header-kicker {
+  color: var(--accent);
+  font-size: 0.75rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.polter-header-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.polter-header h2 {
+  font-size: 1.25rem;
+}
+
+.polter-header-notice {
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+
+.polter-header-meta {
+  display: grid;
+  gap: 2px 14px;
+  grid-template-columns: max-content 1fr;
+  font-size: 0.88rem;
+}
+
+.polter-header-meta dt {
+  color: var(--muted);
+}
+
+.polter-header-meta dd {
+  overflow-wrap: anywhere;
+}
+
+.polter-header-actions-note {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.synthetic-content {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 28px 32px 56px;
+}
+
+.synthetic-content ul {
+  display: grid;
+  gap: 4px;
+  padding-left: 20px;
+}
+
+.worker-switch a[aria-current="page"] {
+  color: var(--text);
+}
+
+@media (max-width: 720px) {
+  .synthetic-banner,
+  .worker-switch,
+  #page-warning,
+  #header-slot,
+  .synthetic-content,
+  .page-footer {
+    padding-left: 18px;
+    padding-right: 18px;
+  }
+
+  #page-warning {
+    margin-left: 18px;
+    margin-right: 18px;
+  }
+}
