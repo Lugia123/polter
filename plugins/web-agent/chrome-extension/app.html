@@ -43,8 +43,8 @@
         <p class="notice">
           只有你点击下面的按钮时，才会向固定 host 名发送两条固定请求（version、status）。
           点击后先显示「探测中」；本地 host 无响应时会在固定超时后显示「不可用」。
-          不会自动探测、不读取网页、不联网；结果「探针就绪」只表示本地 host 应答了固定 schema，
-          不代表已接入 Polter 或 Gemini。
+          不会自动探测、不读取网页、不联网；结果「本机固定探针已应答」只表示收到了符合固定协议的应答，不验证 host 发布者或模型身份；
+          Gemini / Polter CLI 未接入。
         </p>
         <div class="button-row">
           <button id="probe-button" class="button" type="button">

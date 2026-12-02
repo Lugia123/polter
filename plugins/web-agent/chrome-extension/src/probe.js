@@ -58,8 +58,8 @@ export const PROBE_STATE = Object.freeze({
 
 export const PROBE_STATE_LABELS = Object.freeze({
   [PROBE_STATE.PROBING]: '探测中',
-  [PROBE_STATE.READY]: '探针就绪',
-  [PROBE_STATE.NOT_CONNECTED]: '未连接',
+  [PROBE_STATE.READY]: '本机固定探针已应答',
+  [PROBE_STATE.NOT_CONNECTED]: '本机探针未连接',
   [PROBE_STATE.INCOMPATIBLE]: '版本不兼容',
   [PROBE_STATE.UNAVAILABLE]: '不可用',
 });
@@ -237,7 +237,7 @@ export function describeProbeResult(result) {
     return {
       state,
       label,
-      detail: `host protocol ${PROTOCOL_VERSION} · version ${result.version} · status ${result.hostStatus}`,
+      detail: `host protocol ${PROTOCOL_VERSION} · version ${result.version} · status ${result.hostStatus}；不验证发布者或模型身份；Gemini / Polter CLI 未接入`,
     };
   }
 

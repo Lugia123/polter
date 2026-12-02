@@ -13,5 +13,5 @@ body{font:16px system-ui,sans-serif;max-width:720px;margin:24px auto;padding:0 2
 <li>在 Chrome 的扩展程序管理页开启开发者模式，选择「加载已解压的扩展程序」，选择插件内的 <code>chrome-extension/</code> 目录。</li>
 <li>核对扩展 ID：<code>kfncngcfohmfhebnnpfickijiefheieb</code>。唯一申请的权限是 Native Messaging；没有网站权限。</li>
 <li>打开扩展弹窗的人工交接工作区；仅输入获准披露的非敏感文本。固定探针另在 P1 离线演示入口。未注册 host 时，手动探针应显示未连接/不可用。</li>
-</ol><p>本阶段不注册 host、不启动 Chrome，不支持真实站点。移除扩展须在 Chrome 中手工完成；Polter 停用不会撤销外部手工安装。</p></section>
+</ol><p>开发者源工具（P3）：仅在可信 Polter 源码 checkout，已安装 Python 3 和对应 Zig 工具链时，开发者可主动执行 <code>python3 -B tools/web-agent/probe_install.py install</code> 查看目标，确认后追加 <code>--confirm</code>。无需输入路径、端口或密钥，但当前 App 不随包提供安装器或 host 二进制；面向普通用户的正式随包安装将在 P4 独立交付，尚未完成。仅适用 macOS 普通 Chrome 默认用户数据目录；不接入 Gemini 或 Polter CLI。停用插件不卸载外部探针；开发者用同一源工具的 <code>uninstall --confirm</code> 明确卸载，扩展另在 Chrome 中手工移除。</p></section>
 </body></html>

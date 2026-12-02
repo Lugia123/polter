@@ -110,7 +110,7 @@ test('ready：version 与 status 都合法时返回探针就绪，并只发固�
   const result = await runProbe(transport);
 
   assert.equal(result.state, PROBE_STATE.READY);
-  assert.equal(result.label, '探针就绪');
+  assert.equal(result.label, '本机固定探针已应答');
   assert.equal(result.version, '0.1.0');
   assert.equal(result.hostStatus, 'not-connected');
   assert.deepEqual(log, [REQUEST_VERSION, REQUEST_STATUS]);
@@ -122,7 +122,7 @@ test('缺 host：transport 不可用时不发任何请求，返回未连接', as
   const result = await runProbe(transport);
 
   assert.equal(result.state, PROBE_STATE.NOT_CONNECTED);
-  assert.equal(result.label, '未连接');
+  assert.equal(result.label, '本机探针未连接');
   assert.equal(result.reason, 'transport_unavailable');
   assert.equal(log.length, 0);
 });
@@ -507,7 +507,7 @@ test('结果文案：五种状态标签固定，且不声称已接入 Polter/Gem
   const labels = Object.values(PROBE_STATE_LABELS);
   assert.deepEqual(
     [...labels].sort(),
-    ['不可用', '探测中', '版本不兼容', '未连接', '探针就绪'].sort(),
+    ['不可用', '探测中', '版本不兼容', '本机探针未连接', '本机固定探针已应答'].sort(),
   );
   for (const label of labels) {
     assert.equal(label.includes('已接'), false, `标签不应声称已接入：${label}`);
@@ -524,9 +524,11 @@ test('结果文案：五种状态标签固定，且不声称已接入 Polter/Gem
     version: '0.1.0',
     hostStatus: 'not-connected',
   });
-  assert.equal(ready.label, '探针就绪');
+  assert.equal(ready.label, '本机固定探针已应答');
   assert.ok(ready.detail.includes('0.1.0'));
   assert.ok(ready.detail.includes('not-connected'));
+  assert.ok(ready.detail.includes('Gemini / Polter CLI 未接入'));
+  assert.ok(ready.detail.includes('不验证发布者或模型身份'));
 
   const incompatible = describeProbeResult({
     state: PROBE_STATE.INCOMPATIBLE,
@@ -536,7 +538,7 @@ test('结果文案：五种状态标签固定，且不声称已接入 Polter/Gem
   assert.ok(incompatible.detail.includes('不兼容'));
 
   const missing = describeProbeResult({ state: PROBE_STATE.NOT_CONNECTED, reason: 'host_not_connected' });
-  assert.equal(missing.label, '未连接');
+  assert.equal(missing.label, '本机探针未连接');
   assert.ok(missing.detail.includes('没有找到'));
 
   const timedOut = describeProbeResult({ state: PROBE_STATE.UNAVAILABLE, reason: 'timeout' });

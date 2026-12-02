@@ -376,3 +376,15 @@ test('P2 primary entry is empty manual workspace, P1 an explicitly separate link
   assert.match(source, /writeManualMetadata\(records\)/);
   assert.match(source, /answer\(record, \{ worker: worker\.value, task: task\.value, session: session\.value \}/);
 });
+
+test('P3 UI：开发者源工具不是正式随包安装，固定应答不证明身份', () => {
+  const app = read('app.html');
+  const preview = read('../ui/index.html');
+  assert.match(app, /只表示收到了符合固定协议的应答，不验证 host 发布者或模型身份/);
+  assert.match(app, /Gemini \/ Polter CLI 未接入/);
+  assert.doesNotMatch(app, /真实本机 host/);
+  assert.match(preview, /开发者源工具（P3）/);
+  assert.match(preview, /Python 3 和对应 Zig 工具链/);
+  assert.match(preview, /当前 App 不随包提供安装器或 host 二进制/);
+  assert.match(preview, /P4 独立交付，尚未完成/);
+});

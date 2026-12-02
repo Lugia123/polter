@@ -145,8 +145,7 @@ probe only means the fixed host answered with protocol 1 and component
 0.1.0, status not-connected. Unknown component/protocol/status fails closed.
 It never means Polter, a web model, or any CLI is connected.
 
-This task does not open Chrome, register the template, or create a real
-registration manifest. The fixed host can be compiled **separately** by a
+The P3 development work does not open Chrome or create an actual user registration. The fixed host can be compiled **separately** by a
 test worker, with no App build, and run against synthetic stdin/stdout only:
 ```sh
 cd tools/web-agent
@@ -154,6 +153,90 @@ taskpolicy -b nice -n 19 zig build -j4 --summary all -Doptimize=ReleaseSafe
 # actual standalone exe: tools/web-agent/zig-out/bin/chrome-gemini-web-native-host
 ```
 No binary from this step belongs in the generic plugin directory.
+
+## P3: developer source tool for a local read-only probe on macOS Chrome
+
+From a **trusted reviewed source checkout** (Python 3 and the repository Zig
+toolchain on PATH), run:
+
+```sh
+python3 -B tools/web-agent/probe_install.py status
+python3 -B tools/web-agent/probe_install.py install
+# After reviewing the displayed destination, explicitly approve:
+python3 -B tools/web-agent/probe_install.py install --confirm
+# Later, rebuild/update from the same trusted checkout:
+python3 -B tools/web-agent/probe_install.py update --confirm
+python3 -B tools/web-agent/probe_install.py uninstall --confirm
+```
+
+No paths, keys, tokens, ports or Chrome flags are needed by this source tool.
+Ordinary users do not yet have a bundled zero-configuration installer: that
+is the separate P4 delivery. This opt-in is not
+automatic on plugin activation or browser startup. The installer uses the
+account's actual home directory, no sudo, and the default ordinary Google
+Chrome user data location (all profiles under that data location, **not**
+custom user-data-dir, Canary, Chromium or Chrome for Testing). The only
+registration is
+`~/Library/Application Support/Google/Chrome/NativeMessagingHosts/com.polter.gemini_web.probe.json`.
+Its sole origin is `chrome-extension://kfncngcfohmfhebnnpfickijiefheieb/`;
+the absolute stable executable is
+`~/Library/Application Support/Polter Web Agent Probe/chrome-gemini-web-native-host`.
+See [Chrome Native Messaging manifest and locations](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging).
+
+The installer is a repository tool, not browser/extension runtime code; no
+installer or binary ships in the plugin resource package. It verifies the
+source resource inventory against its reviewed checkout manifest, builds with
+the existing standalone Zig target into a temporary prefix, and installs only
+that binary. Do not run from an untrusted checkout or with an untrusted Zig
+toolchain. Checksums and the private installation receipt are integrity/
+ownership consistency checks, not signatures or protection against malicious
+processes running as the same OS user. The tool refuses foreign or incomplete
+same-name files, aliases, symlinks and hardlinks; it will not repair or delete
+an ambiguous installation. Every ancestor is checked top-down: trusted root/
+account ownership above the home, account ownership at/below the home,
+no group/world write. Darwin extended ACLs with any mutating allow ACE
+(including inherited grants) are conservatively refused, even if a deny ACE
+might override them; deny-only ACLs are allowed. ACL lookup errors fail closed.
+Use a private, non-writable-by-others temp ancestor for the test fixtures. Cooperating invocations are serialized; don't
+manually modify the target paths while the tool runs. Writes are atomic per
+file, not a global transaction. Publication is journaled before temporary cleanup;
+ordinary operation failures attempt every separate restoration and cleanup.
+Any recovery failure is explicitly reported as incomplete rollback, with
+individual errors. Interrupted/power-loss partial installs are refused, not silently adopted. Uninstall removes only
+the verified probe files, leaving shared Chrome directories and the extension
+alone. A system-wide same-name host is a conflict, never overwritten.
+
+Status verifies local registration/receipt only; it does not launch Chrome
+or test reachability. In Chrome open the extension's separate P1 fixed probe
+panel and explicitly click the button. “本机固定探针已应答” means it received
+the two fixed messages' expected replies, not the identity of the host publisher
+or model; the returned status is still
+`not-connected` and **Gemini / Polter CLI 未接入**. The default P2 manual
+workspace remains unchanged. No website, model, account, CLI, arbitrary
+message, or background service is connected.
+
+P3 fixture tests (test account only; no actual registration):
+```sh
+taskpolicy -b nice -n 19 python3 -B -m unittest discover -s tools/web-agent -p test_probe_install.py -k zz-nothing -v
+taskpolicy -b nice -n 19 python3 -B -m unittest discover -s tools/web-agent -p test_probe_install.py -v
+```
+For the negative control in a disposable test-account copy, bypass the
+receipt equality check (replace only that condition with `False or`) and
+run `-k test_modified_binary_refused`; expect the missing-exception assertion.
+Restore and repeat the fixtures. Additional audit negative controls:
+- bypass the account-home ownership/write permission condition and run
+  `-k test_writable_home_refused` (missing exception);
+- bypass the ACL mutating-allow guard and run
+  `-k test_home_acl_write_grant_refused` (missing exception);
+- move the publication record below temporary unlink (temporarily emulate the
+  previous bug) and run `-k test_post_publication_temp_cleanup_failure_rolls_back`
+  (leftover registration);
+- make the rollback attempt helper rethrow immediately and run
+  `-k test_multiple_restore_failures_still_attempt_all` (expected explicit
+  incomplete rollback and independent attempts).
+Restore the source after each control. Use the P2 Node and resource test commands
+below to check UI and package integrity. Actual installation in ordinary
+Chrome is explicitly not part of these automated tests.
 
 ## P2 test handoff
 
