@@ -387,3 +387,59 @@ seat. Windows/Linux functionality untested; generic resource presence does
 not claim platform support. Chrome native messaging/extension loading,
 registration, permission confirmation, rollback/reload, actual integration
 and site/API approval are not delivered in this preview.
+
+## P4 scoped offline candidate inventory (development only)
+
+There is **no bundled installer or automatic registration** in this change.
+The host source, P3 source pack/installer, extension and message protocol are
+unchanged. The release-side handoff is described in
+[P4-release-design.md](P4-release-design.md).
+
+The existing standalone publisher build remains the producer of the host.
+After the authorized build/signing seat has produced the final signed bytes,
+stage only the fixed filename `chrome-gemini-web-native-host` in a dedicated
+candidate directory. The following development-side tool reads bytes only
+and prints its result to stdout (no program execution, profile or network):
+
+```sh
+python3 -B tools/web-agent/release_inventory.py inventory CANDIDATE
+python3 -B tools/web-agent/release_inventory.py verify CANDIDATE EXTERNAL_REVIEWED_MANIFEST.json
+```
+
+The first command produces an **unapproved** SHA-256 inventory, including
+the declared fixed component/protocol identifiers and byte count. It does
+not establish that the file really implements the protocol, is a Mach-O,
+has the expected architectures, is signed, or came from this checkout.
+The second command compares the exact schema and bytes against an
+independently supplied, reviewed reference outside the candidate. Never
+regenerate the reference from a candidate to explain away a mismatch.
+The candidate must contain exactly one fixed regular single-link file; an
+extra/missing file, symlink, hardlink, empty/changing file, duplicate JSON
+key or mismatching inventory is refused. This is an integrity check on a
+stable, explicitly selected snapshot, not a defense against malicious
+processes modifying its contents concurrently.
+
+**Signature/publisher verification remains a separate mandatory release
+gate.** A hash comparison or arbitrary external JSON assertion is not
+a cryptographically verified signature proof. Until an approved pinned
+publisher requirement and the actual signed artifact are provided and
+independently checked, the tool cannot approve signing, installation,
+or a release. For the local development candidate, the designated mac
+seat may verify an independently approved Apple Development identity;
+public distribution still requires the separate release policy. The
+tool deliberately does not invoke codesign, launch any binary or accept
+a runtime signer assertion.
+
+The ordinary byte fixtures require no real executable or Chrome.
+Run in the authorized `poltertest` account only:
+
+```sh
+taskpolicy -b nice -n 19 python3 -B -m unittest discover -s tools/web-agent -p test_release_inventory.py -k zz-nothing -v
+taskpolicy -b nice -n 19 python3 -B -m unittest discover -s tools/web-agent -p test_release_inventory.py -v
+```
+
+Negative control in a disposable test-account copy only: temporarily skip
+the mismatch exception in `verify`, then run `-k test_modified_bytes_refused`;
+expect the missing-exception assertion, not a compile/import failure.
+Restore the production guard before any positive run. This is distinct
+from and does not change the existing P3 source checks.
