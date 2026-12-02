@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Web Agent · 人工交接工作区</title>
+  <link rel="stylesheet" href="ui/base.css">
+</head>
+<body>
+<header class="page-header">
+  <p class="eyebrow">Web Agent · P2</p>
+  <h1>人工交接工作区</h1>
+  <p>真实指用户实际输入；不验证 Gemini 或任何模型身份。不与 Polter CLI 或网站相连。</p>
+  <a href="app.html" target="_blank" rel="noopener">另开 P1 离线模拟与固定探针页面</a>
+</header>
+<main>
+  <section class="panel">
+    <h2>新建独立记录</h2>
+    <p class="notice">仅输入获准披露的非敏感内容，不含秘密、账号、私有数据。标识限 64 字（文字、数字、点、下划线、连字符），任务号限 1–10 位正整数。</p>
+    <label>worker <input id="worker" maxlength="64" autocomplete="off"></label>
+    <label>任务号 <input id="task" maxlength="10" inputmode="numeric" autocomplete="off"></label>
+    <label>意图 <select id="intent"><option>审核</option><option>设计</option></select></label>
+    <label>手工会话标签 <input id="session" maxlength="64" autocomplete="off"></label>
+    <button id="create" class="button primary">新建记录</button>
+  </section>
+  <section class="panel">
+    <h2>本地记录</h2>
+    <p>默认空工作区；正文只在当前页面内存。仅点击保存才保存元数据（标识、任务、意图、会话、状态），重开必须手动载入；关闭或刷新丢失正文，已交接/完成的记录恢复为归档，不会重放。</p>
+    <label class="check"><input id="storage-confirm" type="checkbox"> 我确认本地元数据操作（载入会替换当前记录并丢失正文；删除仅清除已保存元数据）</label>
+    <div class="button-row">
+      <button id="save" class="button">保存元数据</button>
+      <button id="load" class="button">载入元数据</button>
+      <button id="delete" class="button">删除已保存元数据</button>
+    </div>
+    <p id="message" role="status"></p>
+    <div id="records"></div>
+  </section>
+</main>
+<script type="module" src="ui/manual.js"></script>
+</body>
+</html>

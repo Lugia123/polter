@@ -3,6 +3,7 @@
 //! 只保存绑定状态等非敏感 UI 元数据；不保存交接文本、网页内容或账号信息。
 //! 测试页只调用 readState，不调用 writeState。
 
+import { encode as encodeManualMetadata } from './manual.js';
 import { applyExpiry } from './model.js';
 import { decodeState, encodeState } from './codec.js';
 
@@ -32,4 +33,16 @@ export function writeState(state) {
   } catch {
     return false;
   }
+}
+
+// Manual workspace uses a separate key and never stores bodies.
+const MANUAL_KEY = 'polter.manual.metadata.v1';
+export function readManualMetadata() {
+  return window.localStorage.getItem(MANUAL_KEY);
+}
+export function writeManualMetadata(records) {
+  window.localStorage.setItem(MANUAL_KEY, encodeManualMetadata(records));
+}
+export function deleteManualMetadata() {
+  window.localStorage.removeItem(MANUAL_KEY);
 }

@@ -3,31 +3,18 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Polter 本地合成 UI（离线预览）</title>
+    <title>Web Agent · 人工交接</title>
     <link rel="stylesheet" href="ui/base.css" />
     <link rel="stylesheet" href="ui/popup.css" />
   </head>
   <body class="popup-body">
     <header>
-      <p class="eyebrow">Web Agent · 本地合成</p>
-      <h1>Polter 模拟绑定</h1>
+      <p class="eyebrow">Web Agent · 人工交接</p>
+      <h1>人工交接工作区</h1>
     </header>
 
-    <p class="notice">
-      仅本地合成状态；无站点权限、无网络。完整控制页提供手动固定 Native Messaging 探针；弹窗不探测。
-    </p>
-
-    <div id="popup-warning" class="warning-box" role="status" hidden></div>
-    <div id="popup-status-list" class="popup-status-list"></div>
-
-    <a class="button primary" href="app.html" target="_blank" rel="noopener">
-      打开完整控制页（夹具与确认）
-    </a>
-
-    <p class="note">
-      状态头只出现在本扩展的本地合成测试页，不会注入任何真实网站。
-    </p>
-
-    <script type="module" src="ui/popup.js"></script>
+    <p class="notice">用户手工输入、提交及确认回答；不验证模型身份，不连接 CLI 或网站。</p>
+    <a class="button primary" href="workspace.html" target="_blank" rel="noopener">打开人工交接工作区</a>
+    <p><a href="app.html" target="_blank" rel="noopener">P1 离线模拟与固定探针（另入口）</a></p>
   </body>
 </html>

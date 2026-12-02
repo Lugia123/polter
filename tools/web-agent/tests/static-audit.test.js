@@ -358,3 +358,21 @@ test('控制页只通过点击按钮触发探测：没有自动探测，也没�
   // 只有点击才会探测：接线函数只在 initProbe 里调用，且没有顶层自动调用。
   assert.equal(script.includes('setInterval'), false);
 });
+
+test('P2 primary entry is empty manual workspace, P1 an explicitly separate link', () => {
+  const popup = read('popup.html');
+  assert.match(popup, /class="button primary" href="workspace.html"/);
+  assert.match(popup, /href="app.html"[^>]*>P1 离线模拟/);
+  assert.doesNotMatch(popup, /popup-status-list/);
+  const workspace = read('workspace.html');
+  assert.match(workspace, /href="app.html"[^>]*>另开 P1 离线模拟与固定探针/);
+  assert.doesNotMatch(workspace, /id="probe-button"/);
+  const source = read('ui/manual.js');
+  assert.match(source, /let records = \[\]/);
+  assert.match(source, /暂无实际记录/);
+  assert.match(source, /\.textContent = text/);
+  assert.match(source, /box\.value = text/);
+  assert.match(source, /type: 'text\/plain;charset=utf-8'/);
+  assert.match(source, /writeManualMetadata\(records\)/);
+  assert.match(source, /answer\(record, \{ worker: worker\.value, task: task\.value, session: session\.value \}/);
+});

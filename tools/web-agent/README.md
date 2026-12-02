@@ -1,9 +1,34 @@
-# Web Agent · independent offline preview (#3565)
+# Web Agent · manual handoff workspace (#3591) + independent offline preview (#3565)
 
-Source-only preview, version 0.1.0. This is **not** a Gemini web adapter or
-model provider. The only service-related names retained from #3556 are the
-fixed local probe host name and public key/ID, to preserve that reviewed
-component's identity. No account or real browser is involved in the tests.
+Source-only preview, plugin version 0.1.0, extension version 0.3.0. This is
+**not** a Gemini web adapter or model provider. The fixed local probe host
+name and public key/ID remain unchanged from #3556. No account or real
+browser is involved in the unit tests.
+
+## P2: human-only handoff
+
+Open the primary workspace from the popup. It starts empty even after a
+reload. Create up to 20 records using distinct worker/task/session bindings,
+select review or design, enter approved non-sensitive text (max 32,000 UTF-16
+code units), and confirm the exact content and intended destination. Editing the question
+or any answer/rebinding field invalidates that card’s confirmation; the
+submit action also compares all currently confirmed values exactly. Select
+and manually copy the text; independently open official Gemini, check the
+conversation and submit yourself. Paste the actual answer back into that
+record, re-enter worker/task/session, confirm and select or download the
+plain-text receipt. No identity or provenance verification is performed:
+the result is user-provided, not machine-authenticated.
+
+Cancel or archive clears that record's bodies; restore explicitly starts a
+new draft requiring fresh text and confirmation. Cancel does not recall
+anything already submitted externally. Storage is opt-in: save only the
+displayed binding metadata and phase, explicitly load or delete the saved
+snapshot. Loading replaces current records; previously handed-off or completed
+records reopen archived, with no body or receipt. No automatic persistence,
+clipboard reading, website access, CLI integration, or model gateway.
+Exported/copied material is outside the page's memory lifecycle. Unsaved
+drafts disappear on refresh. Use one workspace tab at a time; saving replaces
+the prior snapshot. P1 remains a separate synthetic demo and fixed probe.
 
 ## Plugin mechanism and limits
 
@@ -80,8 +105,8 @@ component's identity. No account or real browser is involved in the tests.
 
 ## Resource artifact and manual loading
 
-`plugins/web-agent/PACKAGED.json` is the SHA-256 manifest for exactly 26
-resource files, plus the manifest itself (27 files). `pack.py` has the
+`plugins/web-agent/PACKAGED.json` is the SHA-256 manifest for exactly 28
+resource files, plus the manifest itself (29 files). `pack.py` has the
 literal allowlist and rejects extra/missing files/directories, symlinks,
 manifest tampering and payload tampering. The host is **source only**:
 reviewed fixed one-frame Zig implementation, and the inert manifest template.
@@ -113,7 +138,7 @@ the user, open Chrome's extensions manager, turn on developer mode, select
 Load unpacked and point to the verified `chrome-extension/` directory.
 Expected ID `kfncngcfohmfhebnnpfickijiefheieb` is derived from the public
 manifest key; template origin is exactly that ID. Only nativeMessaging
-permission, no site permissions, no background or content scripts. The popup
+permission, no site permissions, no background or content scripts. The popup defaults to the manual workspace and separately
 links to the synthetic control page. The fixed version/status button is
 manual; no host registered means not connected/unavailable. Even a successful
 probe only means the fixed host answered with protocol 1 and component
@@ -130,9 +155,48 @@ taskpolicy -b nice -n 19 zig build -j4 --summary all -Doptimize=ReleaseSafe
 ```
 No binary from this step belongs in the generic plugin directory.
 
-## Test handoff (unrun by development seat)
+## P2 test handoff
 
-Run only under the authorized isolated test account, never during another
+Run the Node baseline and complete extension suite below in the isolated
+test environment of the account designated by the user. The development
+seat writes fixtures only if its role does not authorize execution.
+For a genuine ordinary-input negative control in a disposable copy, replace
+only the matching-task/session/worker guard in manual.js with
+`require(true, 'worker/任务/会话不匹配');`. Run
+`node --test --test-name-pattern="manual mismatch" tests/manual.test.js`
+from tools/web-agent. Expect failure at the missing-exception assertion,
+not a parse failure. Restore before running the suite or pack verification.
+Also replace `require(value === true, '需要人工确认');` with
+`require(true, '需要人工确认');` and run the "manual confirmations" filter;
+restore and retest. No website, network, real model or actual CLI is needed.
+The P2 DOM fixture imports the actual workspace module, dispatches ordinary
+input/change/click events and intercepts only local storage and Blob download.
+It is not a real Chrome test. Test both confirmation phases after field edits.
+For a UI negative control in a disposable copy, replace the body of
+`invalidate` in `ui/manual.js` with an empty block (leave the snapshot check
+intact); run `node --test --test-name-pattern="UI question confirmation" tests/manual-ui.test.js`
+and `node --test --test-name-pattern="UI answer rejects" tests/manual-ui.test.js`.
+Both should fail at the checkbox-reset assertion, not parsing.
+Separately replace only
+`fields.every((field, index) => field.value === snapshot[index])` with `true`;
+the same filters should fail after the fixture changes a value without an
+input/change event, at the missing-confirmation error assertion. Restore
+all mutations before the baseline/full suite and trusted package verification.
+The UI fixture also interleaves two bindings through handoff, return,
+cancel, archive and restore, and checks the actual receipt Blob bytes,
+explicit metadata save/load/delete, and reopening without body replay.
+P1 entry remains covered by static audit; probe.test.js exercises the fixed
+probe transport and click-only trigger, without Chrome.
+
+On an isolated browser, verify multiple custom bindings, manual input/output,
+cancel/archive/resume, wrong task/session, save/close/reopen/load/delete,
+plain-text download, and the separate P1 entry/probe. Use only ordinary
+non-sensitive fixture text. No browser/real site or account was opened by
+the development seat.
+
+## Test handoff (P1 and P2)
+
+Run only in the user-designated account’s isolated test environment, never during another
 build in the same tree. These are targeted, no Chrome, App or whole-tree test.
 Report actual SHA, binary path, counts and baselines; historical #3556 test
 counts are not evidence for this migrated tree.
@@ -151,9 +215,9 @@ taskpolicy -b nice -n 19 python3 tools/every-shipped-plugin-string-has-chinese.p
 taskpolicy -b nice -n 19 python3 tools/the-files-a-plugin-names-can-be-started.py
 ```
 Standalone host test target covers only the fixed host, not the core. It has
-25 declared tests, JS has 77 declared tests, Python has 14 declared tests (7 direct + 7 actual CLI subprocesses),
+25 declared tests, JS has 89 declared tests (77 P1 + 12 P2), Python has 14 declared tests (7 direct + 7 actual CLI subprocesses),
 core filter 3565 adds two declared tests. These are static counts only.
-Node no-match may count each test file (8), not actual subtests.
+Node no-match may count each test file (10), not actual subtests.
 
 Existing generic regression filters to run individually against the same
 baseline (`zig build test` via watchdog, -j4, --summary all):
