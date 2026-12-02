@@ -144,6 +144,13 @@ pub fn close(self: *ResourceHistory, alloc: Allocator, pane: u64) ?Closed {
     return self.take(pane);
 }
 
+/// An undo restores this pane. The caller must reject every pre-undo
+/// reading before admitting fresh ones; the already written cell remains
+/// on disk and the grid takes the highest across both intervals.
+pub fn reopen(self: *ResourceHistory, pane: u64) void {
+    _ = self.gone.remove(pane);
+}
+
 /// A reading came that names only `read`: the closed panes it no longer
 /// names are done with.
 pub fn settle(self: *ResourceHistory, read: []const u64) void {
@@ -646,4 +653,22 @@ test "2015: a closed pane's half hour is written once, the reading still on its 
     try testing.expectEqual(@as(usize, 0), h.gone.count());
     _ = try h.note(testing.allocator, 0x54ce, at + 4000, 0, .ok, 7, 1);
     try testing.expect(h.take(0x54ce) != null);
+}
+
+test "3572: closed half hour survives reopen and fresh sample starts its own interval" {
+    var h: ResourceHistory = .{};
+    defer h.deinit(testing.allocator);
+    const id: u64 = 1;
+    const wall: i64 = 1_700_000_000_000;
+    _ = try h.note(testing.allocator, id, wall, 0, .warn3, 100, 5);
+    const closed = h.close(testing.allocator, id) orelse return error.MissingClosedSlot;
+    _ = try h.note(testing.allocator, id, wall + 1, 0, .ok, 900, 9);
+    try testing.expect(!h.slots.contains(id));
+    h.reopen(id);
+    _ = try h.note(testing.allocator, id, wall + 2, 0, .ok, 20, 1);
+    const fresh = h.take(id) orelse return error.MissingFreshSlot;
+    try testing.expectEqual(closed.slot.start_ms, fresh.slot.start_ms);
+    try testing.expectEqual(Level.warn3, closed.slot.level);
+    try testing.expectEqual(@as(u64, 100), closed.slot.mem);
+    try testing.expectEqual(@as(u64, 20), fresh.slot.mem);
 }

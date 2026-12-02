@@ -13172,10 +13172,11 @@ fn describe(bus: *const Bus, host: Host, id: Bus.Id) wire.TerminalInfo {
         } else .{
             .agent = e.agent,
             .since_ms = host.nowMs() -| e.agent.since_ms,
-            // The two moments themselves, not how long ago: what a caller
-            // hands back to say which prompt it saw.
+            // The state time and event identity, not how long ago: what a
+            // caller hands back to say which prompt it saw. The identity
+            // may use a tie-breaker when hooks arrive in one millisecond.
             .state_at_ms = e.agent.since_ms,
-            .event_at_ms = e.agent.eventMs(),
+            .event_at_ms = e.promptEventMs(),
             .tool_for_ms = if (e.agent.tools != null) host.nowMs() -| e.agent.tool_ms else null,
             .context_age_ms = if (e.agent.context.atMs()) |ms| host.nowMs() -| ms else null,
         },

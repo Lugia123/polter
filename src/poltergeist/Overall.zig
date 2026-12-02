@@ -566,14 +566,14 @@ disk_hour_cell: i64 = -1,
 disk_week_cell: i64 = -1,
 
 machine: Machine = .{},
-/// **The whole tree this application is responsible for**, bytes: its own
-/// process and every terminal's tree under it (`In.main` plus `In.panes`).
+/// **The currently observed tree**, bytes: this process and each housed
+/// terminal's tree (`In.main` plus `In.panes`). A closed terminal retained
+/// for undo may still use OS memory, but is no longer a live pane reading.
 ///
 /// `totalMib` is Polter's own rows -- the main process, the chats, every
-/// terminal, the monitor. This is what macOS charges to Polter: a terminal's
-/// agent CLI, and the builds it starts, are descendants of this process, and
-/// the system's own Force Quit counts them here. The two are not the same
-/// number and neither is wrong (task 3012).
+/// terminal (including historical rows), the monitor. The live tree is
+/// comparable with Force Quit only while all its processes are attributed
+/// to housed panes (task 3012). Closing a view is not an OS stop.
 ///
 /// **The panes' trees, and not a parent walk from this pid.** Measured on
 /// macOS 2026-11-06: the app's child is `/usr/bin/login`, which runs as root
@@ -797,8 +797,9 @@ pub fn totalMib(self: *const Overall) u64 {
     return total;
 }
 
-/// **The whole tree's MiB**, as the system charges it to Polter (task 3012):
-/// the main process's own footprint plus every terminal's whole tree. Null
+/// **The observed tree's MiB** (task 3012): the main process's own
+/// footprint plus every housed terminal's whole tree. An undo-retained
+/// closed terminal can still have OS processes, not counted here. Null
 /// before the first reading -- there is no tree to report, and zero would say
 /// the program holds nothing.
 ///
@@ -876,6 +877,50 @@ pub fn forgetGroup(self: *Overall, name: []const u8) void {
     }
 }
 
+/// The live accounting belongs to App: unlike the fixed-size history
+/// monitor, it has to remember every pane, including ones with no row
+/// capacity. Replaced as a whole on each accepted sample.
+pub const LivePanes = struct {
+    const Footprint = struct { bytes: u64, row: bool };
+    panes: std.AutoHashMapUnmanaged(u64, Footprint) = .empty,
+
+    pub fn deinit(self: *LivePanes, alloc: Allocator) void {
+        self.panes.deinit(alloc);
+    }
+
+    pub fn replace(self: *LivePanes, alloc: Allocator, readings: []const PaneReading) Allocator.Error!void {
+        // On allocation failure keep the previous accounting and sample.
+        try self.panes.ensureTotalCapacity(alloc, @intCast(readings.len));
+        self.panes.clearRetainingCapacity();
+        for (readings) |p| self.panes.putAssumeCapacity(p.id, .{
+            .bytes = p.mem +| p.sidecar_mem,
+            .row = p.kind == .chat or p.procs +| p.sidecar_procs > 0,
+        });
+    }
+
+    pub fn paneGone(self: *LivePanes, overall: *Overall, id: u64, now_ms: i64) void {
+        const old = self.panes.fetchRemove(id) orelse return;
+        overall.paneGone(id, old.value, now_ms);
+    }
+};
+
+/// A pane the host closed between samples is no longer a live row.
+/// Keep its last measurements and history, just as a missed sample would.
+fn paneGone(self: *Overall, id: u64, footprint: LivePanes.Footprint, now_ms: i64) void {
+    if (self.tree_bytes) |*bytes| bytes.* -|= footprint.bytes;
+    for (self.slots[0..self.tracked]) |*t| {
+        if (!t.used or !t.alive or t.pane != id) continue;
+        if (t.kind != .terminal and t.kind != .chat) continue;
+        t.alive = false;
+        t.died_ms = now_ms;
+        // Undo is a new observation interval, never a CPU rate over the
+        // time the pane was closed.
+        t.cpu_last_ms = 0;
+        return;
+    }
+    if (footprint.row) self.untracked -|= 1;
+}
+
 /// One reading: fold it in, open rows for what is new, retire what is gone.
 pub fn sample(self: *Overall, in: In) void {
     self.readings += 1;
@@ -911,6 +956,17 @@ pub fn sample(self: *Overall, in: In) void {
 
     // The monitor's own row: what this structure holds, which does not move.
     self.touchMonitor(in, at_s);
+
+    // A later pane may have evicted an earlier pane of this same sample.
+    // Count the final omissions, not just failed slot allocations.
+    self.untracked = 0;
+    for (in.panes) |p| {
+        if (p.kind == .worker and p.procs +| p.sidecar_procs == 0) continue;
+        const kind: Kind = if (p.kind == .chat) .chat else .terminal;
+        const slot = self.lookup(kind, p.id);
+        if (slot == null or !self.slots[slot.?].alive) self.untracked += 1;
+    }
+    if (self.slotOfKind(.monitor) == null) self.untracked += 1;
 
     self.retire(in.now_ms);
     self.pushMachine(in.now_ms, at_s);
@@ -1149,10 +1205,7 @@ fn evict(self: *Overall, kind: Kind, r: PaneReading, in: In, pane: u64, pid: u32
             chosen = i;
         }
     }
-    const i = chosen orelse {
-        self.untracked += 1;
-        return null;
-    };
+    const i = chosen orelse return null;
     return self.open(@intCast(i), kind, r, in, pane, pid);
 }
 
@@ -2111,4 +2164,57 @@ test "2149: the answer says which rows are dead, and when they went" {
     // And the reading before it is still readable: this is the row's last
     // figure, which is what a dead row shows.
     try testing.expectEqual(@as(u32, 2048), o.slotAt(row).mem_mib);
+}
+
+test "3572: closing a pane retires its live overall row without erasing history" {
+    var o = try Overall.create(testing.allocator);
+    defer o.destroy();
+    const start: i64 = 1_700_000_000_000;
+    const gone = PaneReading.named(2, .worker, "", 20 * mib, 3);
+    const active = PaneReading.named(3, .worker, "", 40 * mib, 4);
+    o.sample(.{ .now_ms = start, .start_ms = start, .main = .{ .id = 0, .mem = 100 * mib, .root_pid = 1 }, .panes = &.{ gone, active } });
+    const row = o.slotOfKind(.terminal).?;
+    var live: LivePanes = .{};
+    defer live.deinit(testing.allocator);
+    try live.replace(testing.allocator, &.{ gone, active });
+    live.paneGone(o, 2, start + 1000);
+    try testing.expect(!o.slotAt(row).alive);
+    try testing.expectEqual(@as(u32, 20), o.slotAt(row).mem_mib);
+    try testing.expectEqual(@as(u16, 1), o.slotAt(row).hour_ring.len);
+    try testing.expectEqual(@as(?u64, 140), o.treeMib());
+    // A repeat close is idempotent.
+    live.paneGone(o, 2, start + 2000);
+    try testing.expectEqual(@as(?u64, 140), o.treeMib());
+}
+
+test "3572: closing a capacity-omitted pane deducts exact bytes and undo restores count" {
+    const alloc = testing.allocator;
+    var o = try Overall.create(alloc);
+    defer o.destroy();
+    var live: LivePanes = .{};
+    defer live.deinit(alloc);
+    const start: i64 = 1_700_000_000_000;
+    var panes: [max_tracked]PaneReading = undefined;
+    for (&panes, 0..) |*p, i| {
+        p.* = PaneReading.named(100 + i, .chat, "", 10 * mib + mib / 2, 2);
+        p.root_pid = @intCast(1000 + i);
+    }
+    const main: PaneReading = .{ .id = 0, .mem = 100 * mib, .root_pid = 1 };
+    // First fill the slots without crowding out the monitor.
+    o.sample(.{ .now_ms = start, .start_ms = start, .main = main, .panes = panes[0 .. max_tracked - 2] });
+    try live.replace(alloc, &panes);
+    o.sample(.{ .now_ms = start + 1000, .start_ms = start, .main = main, .panes = &panes });
+    try testing.expectEqual(@as(u32, 2), o.untracked);
+    const prior = o.tree_bytes.?;
+    const id = panes[max_tracked - 1].id;
+    try testing.expect(o.lookup(.chat, id) == null);
+    live.paneGone(o, id, start + 2000);
+    try testing.expectEqual(prior - (10 * mib + mib / 2), o.tree_bytes.?);
+    try testing.expectEqual(@as(u32, 1), o.untracked);
+    live.paneGone(o, id, start + 3000);
+    try testing.expectEqual(@as(u32, 1), o.untracked);
+    try live.replace(alloc, &panes);
+    o.sample(.{ .now_ms = start + 4000, .start_ms = start, .main = main, .panes = &panes });
+    try testing.expectEqual(prior, o.tree_bytes.?);
+    try testing.expectEqual(@as(u32, 2), o.untracked);
 }

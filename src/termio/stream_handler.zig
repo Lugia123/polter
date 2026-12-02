@@ -986,6 +986,9 @@ pub const StreamHandler = struct {
     // OSC
 
     fn windowTitle(self: *StreamHandler, title: []const u8) !void {
+        // This is the read/observation generation, not a timestamp from
+        // the program that emitted the OSC. Keep it through mailbox delay.
+        const monitor_epoch = self.surface_mailbox.surface.poltergeist_monitor_epoch.load(.acquire);
         var buf: [256]u8 = undefined;
         if (title.len >= buf.len) {
             log.warn("change title requested larger than our buffer size, ignoring", .{});
@@ -1013,13 +1016,13 @@ pub const StreamHandler = struct {
                 buf[pwd.len] = 0;
             }
 
-            self.surfaceMessageWriter(.{ .set_title = buf });
+            self.surfaceMessageWriter(.{ .set_title = .{ .text = buf, .monitor_epoch = monitor_epoch } });
             self.seen_title = false;
             return;
         }
 
         self.seen_title = true;
-        self.surfaceMessageWriter(.{ .set_title = buf });
+        self.surfaceMessageWriter(.{ .set_title = .{ .text = buf, .monitor_epoch = monitor_epoch } });
     }
 
     inline fn setMouseShape(
@@ -2484,4 +2487,15 @@ test "kitty clipboard write: oversized text replies EFBIG" {
     // Teardown leaves no transaction that could be committed and
     // forwarded to the macOS clipboard path.
     try testing.expect(mailbox.spsc.queue.pop(global.io()) == null);
+}
+
+test "3572: OSC title producers capture housing epoch once before queueing either title path" {
+    const src = @embedFile("stream_handler.zig");
+    const start = std.mem.indexOf(u8, src, "\n    fn windowTitle(") orelse return error.NoTitleProducer;
+    const end = std.mem.indexOf(u8, src[start..], "\n    inline fn setMouseShape(") orelse return error.NoEnd;
+    const code = src[start..][0..end];
+    const stamp = std.mem.indexOf(u8, code, "const monitor_epoch = self.surface_mailbox.surface.poltergeist_monitor_epoch.load(.acquire)") orelse return error.NoEpoch;
+    const first = std.mem.indexOf(u8, code, ".set_title = .{ .text = buf, .monitor_epoch = monitor_epoch }") orelse return error.NoSend;
+    try testing.expect(stamp < first);
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, code, ".set_title = .{ .text = buf, .monitor_epoch = monitor_epoch }"));
 }

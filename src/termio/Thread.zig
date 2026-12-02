@@ -165,6 +165,8 @@ quiescence_asked: ?bool = null,
 /// Baseline for the monotonic millisecond clock handed to the sampler.
 /// Taken once when sampling starts so the numbers are small and monotonic.
 quiescence_epoch: std.Io.Timestamp = undefined,
+/// The app-side housing generation this sample belongs to.
+quiescence_monitor_epoch: u64 = 0,
 
 flags: packed struct {
     /// This is set to true only when an abnormal exit is detected. It
@@ -570,7 +572,7 @@ fn drainMailbox(
     if (self.flags.drain) {
         while (mailbox.pop(global.io())) |msg| {
             switch (msg) {
-                .poltergeist_watch => |want| if (want) answerSampling(cb.io, false),
+                .poltergeist_watch => |request| if (request.want) answerSampling(cb.io, false, request.monitor_epoch),
                 // The shell is gone but the screen it left is not, and a
                 // project saved now should still get it.
                 .capture_scrollback => |v| cb.io.captureScrollback(v.path),
@@ -619,7 +621,7 @@ fn drainMailbox(
                 // threshold, has to apply here or the setting looks broken.
                 self.syncQuiescence(io, cb);
             },
-            .poltergeist_watch => |v| self.setQuiescenceWatch(io, cb, v),
+            .poltergeist_watch => |v| self.setQuiescenceWatch(io, cb, v.want, v.monitor_epoch),
             .poltergeist_threshold => |ms| {
                 // **Built from `samplerConfig`, not beside it.** This used to
                 // list the fields again, and a second list of the same
@@ -797,23 +799,24 @@ fn setQuiescenceWatch(
     io: *termio.Termio,
     cb: *CallbackData,
     want: bool,
+    monitor_epoch: u64,
 ) void {
     self.quiescence_asked = want;
     const q = if (self.quiescence) |*p| p else {
         if (!want) return;
         self.startQuiescence(io, cb) catch |err| {
             log.warn("poltergeist: could not start quiescence sampling err={}", .{err});
-            answerSampling(io, false);
+            answerSampling(io, false, monitor_epoch);
             return;
         };
-        answerSampling(io, true);
+        answerSampling(io, true, monitor_epoch);
         return;
     };
 
     // Answered even when nothing changes: the watch that asked has just
     // been marked unconfirmed (`Bus.watch`), and saying nothing would
     // leave it that way until the next heartbeat.
-    if (want) answerSampling(io, true);
+    if (want) answerSampling(io, true, monitor_epoch);
 
     if (q.enabled == want) return;
     q.enabled = want;
@@ -827,7 +830,7 @@ fn setQuiescenceWatch(
 /// to a full mailbox leaves the watch reading `starting` -- unconfirmed --
 /// and the first heartbeat corrects it; it never reads as running when it
 /// is not (`Bus.Sampling`).
-fn answerSampling(io: *termio.Termio, started: bool) void {
+fn answerSampling(io: *termio.Termio, started: bool, monitor_epoch: u64) void {
     // Dropped when the mailbox is full, and the loss is one the bus can
     // carry: the watch stays `starting`, which is unconfirmed rather than
     // wrong -- a running sampler's heartbeat confirms it, and a failed one
@@ -836,6 +839,7 @@ fn answerSampling(io: *termio.Termio, started: bool) void {
         .poltergeist_sampling = .{
             .from = io.surface_mailbox.surface.id,
             .started = started,
+            .monitor_epoch = monitor_epoch,
         },
     }, .{ .instant = {} });
 }
@@ -959,10 +963,27 @@ fn quiescenceCallback(
     return .disarm;
 }
 
+/// The housing generation is even when housed and odd while closed.
+/// A fresh housed generation starts a fresh watcher clock, with the same
+/// configuration. A hidden generation is never sampled.
+fn resumeWatcher(watcher: *poltergeist.Watcher, current: *u64, epoch: u64) bool {
+    if (epoch & 1 != 0) return false;
+    if (current.* != epoch) {
+        current.* = epoch;
+        const config = watcher.sampler.config;
+        const alloc = watcher.alloc;
+        watcher.deinit();
+        watcher.* = .init(alloc, config);
+    }
+    return true;
+}
+
 /// Take one quiescence sample. Never blocks and never fails loudly: this is
 /// a passive observer and must not be able to disturb the terminal.
 fn sampleQuiescence(self: *Thread, io: *termio.Termio) void {
     const q = if (self.quiescence) |*p| p else return;
+    const epoch = io.surface_mailbox.surface.poltergeist_monitor_epoch.load(.acquire);
+    if (!resumeWatcher(&q.watcher, &self.quiescence_monitor_epoch, epoch)) return;
 
     const now: std.Io.Timestamp = .now(global.io(), .awake);
     const now_ms: u64 = @intCast(std.math.clamp(
@@ -1027,6 +1048,7 @@ fn noteQuiescence(self: *Thread, io: *termio.Termio, now_ms: u64) void {
         .poltergeist_quiet = .{
             .from = io.surface_mailbox.surface.id,
             .quiet_ms = quiet_ms,
+            .monitor_epoch = self.quiescence_monitor_epoch,
         },
     }, .{ .instant = {} });
 }
@@ -1043,8 +1065,6 @@ fn reportQuiescence(
     io: *termio.Termio,
     event: poltergeist.Sampler.Event,
 ) void {
-    _ = self;
-
     switch (event) {
         .quiescent => |r| log.info(
             "poltergeist: quiescent quiet_ms={d} silent_ms={d} changed_rows={d}/{d}",
@@ -1070,7 +1090,7 @@ fn reportQuiescence(
     // Losing one to a full mailbox costs nothing -- the sampler will say the
     // same thing again on its repeat interval.
     _ = io.surface_mailbox.app.push(.{
-        .poltergeist_report = .{ .from = id, .event = event },
+        .poltergeist_report = .{ .from = id, .event = event, .monitor_epoch = self.quiescence_monitor_epoch },
     }, .{ .instant = {} });
 }
 
@@ -1387,7 +1407,7 @@ test "a watch asked of a terminal whose IO thread has failed is answered, not dr
     var cb: CallbackData = .{ .self = &thread, .io = io };
     cb.data = undefined;
 
-    io.mailbox.send(.{ .poltergeist_watch = true }, null);
+    io.mailbox.send(.{ .poltergeist_watch = .{ .want = true, .monitor_epoch = 6 } }, null);
     try thread.drainMailbox(&cb);
 
     // Said back to the app, where `terminal_list` can say it.
@@ -1395,9 +1415,10 @@ test "a watch asked of a terminal whose IO thread has failed is answered, not dr
     const said = queue.pop(global.io()).?;
     try testing.expectEqual(@as(u64, 0x7310), said.poltergeist_sampling.from);
     try testing.expect(!said.poltergeist_sampling.started);
+    try testing.expectEqual(@as(u64, 6), said.poltergeist_sampling.monitor_epoch);
 
     // A request to stop needs no answer: nothing is waiting on one.
-    io.mailbox.send(.{ .poltergeist_watch = false }, null);
+    io.mailbox.send(.{ .poltergeist_watch = .{ .want = false, .monitor_epoch = 6 } }, null);
     try thread.drainMailbox(&cb);
     try testing.expectEqual(@as(usize, 0), queue.len);
 }
@@ -1435,17 +1456,21 @@ test "a watch asked of a working IO thread is confirmed, every time it is asked 
     var cb: CallbackData = .{ .self = &thread, .io = io };
     cb.data = undefined;
 
-    thread.setQuiescenceWatch(io, &cb, true);
+    thread.setQuiescenceWatch(io, &cb, true, 2);
     try testing.expectEqual(@as(usize, 1), queue.len);
-    try testing.expect(queue.pop(global.io()).?.poltergeist_sampling.started);
+    const first_ack = queue.pop(global.io()).?.poltergeist_sampling;
+    try testing.expect(first_ack.started);
+    try testing.expectEqual(@as(u64, 2), first_ack.monitor_epoch);
 
     // Already sampling: asked again, answered again.
-    thread.setQuiescenceWatch(io, &cb, true);
+    thread.setQuiescenceWatch(io, &cb, true, 4);
     try testing.expectEqual(@as(usize, 1), queue.len);
-    try testing.expect(queue.pop(global.io()).?.poltergeist_sampling.started);
+    const second_ack = queue.pop(global.io()).?.poltergeist_sampling;
+    try testing.expect(second_ack.started);
+    try testing.expectEqual(@as(u64, 4), second_ack.monitor_epoch);
 
     // Stopping is not answered.
-    thread.setQuiescenceWatch(io, &cb, false);
+    thread.setQuiescenceWatch(io, &cb, false, 4);
     try testing.expectEqual(@as(usize, 0), queue.len);
 }
 
@@ -1658,4 +1683,41 @@ test "a journaled pane with nothing new writes nothing" {
     h.io.journalScrollback(false);
     const third = (try std.Io.Dir.cwd().statFile(std.testing.io, h.path, .{})).size;
     try std.testing.expect(third > second);
+}
+
+test "3572: IO watcher skips closed generation and restarts with its own threshold" {
+    const testing = std.testing;
+    var w: poltergeist.Watcher = .init(testing.allocator, .{ .quiescence_ms = 12345 });
+    defer w.deinit();
+    const surface = try testing.allocator.create(@import("../Surface.zig"));
+    defer testing.allocator.destroy(surface);
+    surface.* = undefined;
+    surface.poltergeist_monitor_epoch = .init(0);
+    var current: u64 = 0;
+    w.sampler.last_change_ms = 100;
+    w.sampler.last_report_ms = 1000;
+    try testing.expect(resumeWatcher(&w, &current, 0));
+    try testing.expect(w.isQuiescent());
+    surface.resetPoltergeistMonitoring(1);
+    try testing.expect(!resumeWatcher(&w, &current, surface.poltergeist_monitor_epoch.load(.acquire)));
+    try testing.expectEqual(@as(u64, 0), current);
+    surface.resetPoltergeistMonitoring(2);
+    try testing.expect(resumeWatcher(&w, &current, surface.poltergeist_monitor_epoch.load(.acquire)));
+    try testing.expectEqual(@as(u64, 2), current);
+    try testing.expect(!w.isQuiescent());
+    try testing.expectEqual(@as(?u64, null), w.sampler.last_sample_ms);
+    try testing.expectEqual(@as(u64, 12345), w.sampler.config.quiescence_ms);
+}
+
+test "3572: production screen sampling stamps both mailbox messages with watcher generation" {
+    const testing = std.testing;
+    const src = @embedFile("Thread.zig");
+    const start = std.mem.indexOf(u8, src, "\nfn sampleQuiescence(") orelse return error.MissingSample;
+    const end = std.mem.indexOf(u8, src[start..], "\nfn syncResetCallback(") orelse return error.MissingEnd;
+    const code = src[start..][0..end];
+    try testing.expect(std.mem.indexOf(u8, code, "if (!resumeWatcher(&q.watcher, &self.quiescence_monitor_epoch, epoch)) return;") != null);
+    const heartbeat = std.mem.indexOf(u8, code, ".poltergeist_quiet = .{") orelse return error.MissingHeartbeat;
+    const report = std.mem.indexOf(u8, code, ".poltergeist_report = .{") orelse return error.MissingReport;
+    try testing.expect(std.mem.indexOf(u8, code[heartbeat..report], ".monitor_epoch = self.quiescence_monitor_epoch") != null);
+    try testing.expect(std.mem.indexOf(u8, code[report..], ".monitor_epoch = self.quiescence_monitor_epoch") != null);
 }

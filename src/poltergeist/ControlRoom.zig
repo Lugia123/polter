@@ -1258,7 +1258,7 @@ pub const AttentionOut = struct {
     age_ms: ?u64,
     terminal: ?Hex,
     worker: ?Hex,
-    /// When that terminal's agent was last heard from. With `since_ms`,
+    /// Prompt identity (otherwise last actual event time). With `since_ms`,
     /// what an action on this row has to hand back (`ControlAct`).
     event_ms: ?u64,
 
@@ -1269,7 +1269,7 @@ pub const AttentionOut = struct {
             .since_ms = a.since_ms,
             .source = a.source,
             .age_ms = a.age_ms,
-            .event_ms = if (a.terminal) |id| bus.agentOf(id).last_event_ms else null,
+            .event_ms = if (a.terminal) |id| bus.promptEventAt(id) else null,
             .terminal = .opt(a.terminal),
             .worker = switch (a.what) {
                 .worker => |id| .{ .id = id },
@@ -3079,7 +3079,7 @@ fn build(arena: Allocator, in: Input) Allocator.Error!Built {
             .bar = .of(d, s.held),
             .kind = s.kind,
             .since_ms = s.since_ms,
-            .event_ms = in.bus.agentOf(t.id).last_event_ms,
+            .event_ms = in.bus.promptEventAt(t.id),
             .source = s.source,
             .age_ms = s.age_ms,
             .shown = d.shown,

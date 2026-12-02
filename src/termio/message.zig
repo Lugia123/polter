@@ -59,7 +59,7 @@ pub const Message = union(enum) {
     /// whether a terminal starts out being sampled. Putting a terminal
     /// under watch at runtime has to be able to start the sampler, or the
     /// keybind would mark it watched while nothing ever looked at it.
-    poltergeist_watch: bool,
+    poltergeist_watch: struct { want: bool, monitor_epoch: u64 },
 
     /// Change how long this terminal must be still before it is reported.
     poltergeist_threshold: u64,

@@ -322,6 +322,9 @@ poltergeist_typing: bool = false,
 /// This terminal's own quiescence threshold, when it has been given one
 /// (`setPoltergeistThreshold`); null while it uses the configured one.
 poltergeist_threshold_ms: ?u64 = null,
+/// Housing changes invalidate samples already in the IO-to-app mailbox.
+/// The IO sampler reads this atomically at the start of a sample.
+poltergeist_monitor_epoch: std.atomic.Value(u64) = .init(0),
 
 /// The per-session token given to this surface's child process at spawn
 /// (`GHOSTTY_HISTORY_TOKEN`), so shell integration can prove OSC 60
@@ -1503,6 +1506,12 @@ pub fn needsConfirmQuit(self: *Surface) bool {
     };
 }
 
+fn titleMonitoringCurrent(current: u64, observed: u64) bool {
+    // A title from the closed generation can update historical state
+    // while still closed; after undo, that queued observation is stale.
+    return current == observed;
+}
+
 /// Called from the app thread to handle mailbox messages to our specific
 /// surface.
 pub fn handleMessage(self: *Surface, msg: Message) !void {
@@ -1518,12 +1527,16 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
 
             // The ptrCast just gets sliceTo to return the proper type.
             // We know that our title should end in 0.
-            const slice = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(v)), 0);
+            const slice = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&v.text)), 0);
             log.debug("changing title \"{s}\"", .{slice});
 
             // What the program says about itself there (task 1656): a CLI
             // with no hooks may say it is waiting on an approval.
-            self.app.poltergeistTitle(self.id, slice);
+            // The display follows terminal title delivery as before.
+            // Only a title observed in the current housing generation
+            // may renew Polter's prompt identity/notice.
+            if (titleMonitoringCurrent(self.poltergeist_monitor_epoch.load(.acquire), v.monitor_epoch))
+                self.app.poltergeistTitle(self.id, slice);
             _ = try self.rt_app.performAction(
                 .{ .surface = self },
                 .set_title,
@@ -1651,7 +1664,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
         // **Arrived when it was submitted** (task 1503): what this line
         // carried is not typed again a minute later with a fresh figure.
         // Refused, it stays in the box, as before.
-        .poltergeist_handover => |*line| if (try self.typePoltergeistNotice(std.mem.sliceTo(line, 0))) {
+        .poltergeist_handover => |*line| if (try self.typePoltergeistNoticeMode(std.mem.sliceTo(line, 0), .handover)) {
             self.app.poltergeist.delivered(self.id, self.app.chat.peers());
         },
 
@@ -4392,9 +4405,21 @@ test "the binding's pane colours are the bus's, name for name" {
 /// event, which is what a real return keypress looks like.
 /// True when the line was typed and its return reached the program.
 pub fn typePoltergeistNotice(self: *Surface, text: []const u8) !bool {
+    return self.typePoltergeistNoticeMode(text, .ordinary);
+}
+
+/// A resource-stop completion is tied to its source worker's lifetime.
+/// It is attempted once, never placed in owed_tells or retried later.
+pub fn typePoltergeistNoticeOnce(self: *Surface, text: []const u8) !bool {
+    return self.typePoltergeistNoticeMode(text, .once);
+}
+
+const NoticeDelivery = enum { ordinary, handover, once };
+
+fn typePoltergeistNoticeMode(self: *Surface, text: []const u8, mode: NoticeDelivery) !bool {
     // Whatever becomes of this one, it is no longer the refusal that was
     // waiting; a new refusal below says so again.
-    self.poltergeist_notice_refused = false;
+    if (mode != .once) self.poltergeist_notice_refused = false;
 
     // **Asked again at the moment of typing** (#1533). Whoever queued this
     // chose to type it because an agent was connected then (`noticeFor`,
@@ -4431,7 +4456,11 @@ pub fn typePoltergeistNotice(self: *Surface, text: []const u8) !bool {
         error.DraftInLine,
         error.ApprovalOnScreen,
         => {
-            self.app.poltergeist.deliveryRefused(self.id, self.app.chat.peers());
+            // A one-shot stop notice has no retry state at all. And only
+            // the actual box hand-over can refuse its link receipt, not a
+            // separately typed standing line or chat notification.
+            if (mode == .once) return false;
+            if (mode == .handover) self.app.poltergeist.deliveryRefused(self.id, self.app.chat.peers());
             // The same for a group's "N new messages": not typed, so not told.
             self.app.chat.noticeRefused(self.id);
 
@@ -4597,7 +4626,11 @@ fn showPoltergeistAlert(self: *Surface, text: []const u8) !void {
 pub fn setPoltergeistWatching(self: *Surface, watching: bool) void {
     // `.unlocked`: this runs on the app thread from an agent request, which
     // holds no terminal lock.
-    self.queueIo(.{ .poltergeist_watch = watching }, .unlocked);
+    self.queueIo(.{ .poltergeist_watch = .{ .want = watching, .monitor_epoch = self.poltergeist_monitor_epoch.load(.acquire) } }, .unlocked);
+}
+
+pub fn resetPoltergeistMonitoring(self: *Surface, epoch: u64) void {
+    self.poltergeist_monitor_epoch.store(epoch, .release);
 }
 
 pub fn setPoltergeistThreshold(self: *Surface, ms: u64) void {
@@ -8136,7 +8169,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             // defaults to off, so with a default config nothing would ever
             // look at the terminal and no notice could ever arrive.
             // `.unlocked`: a keybind action holds no terminal lock.
-            self.queueIo(.{ .poltergeist_watch = !watched }, .unlocked);
+            self.setPoltergeistWatching(!watched);
             return true;
         },
 
@@ -9617,4 +9650,36 @@ test "the submit gap is a range, and Windows starts above the guard it has to cl
         try testing.expect(ms >= submit_delay_ms.min);
         try testing.expect(ms <= submit_delay_ms.max);
     }
+}
+
+test "3572: queued OSC title cannot revalidate a prompt in another housing generation" {
+    const testing = std.testing;
+    try testing.expect(titleMonitoringCurrent(0, 0));
+    try testing.expect(titleMonitoringCurrent(1, 1));
+    try testing.expect(!titleMonitoringCurrent(1, 0));
+    try testing.expect(!titleMonitoringCurrent(2, 0));
+    try testing.expect(!titleMonitoringCurrent(2, 1));
+    try testing.expect(titleMonitoringCurrent(2, 2));
+    const src = @embedFile("Surface.zig");
+    const start = std.mem.indexOf(u8, src, ".set_title => |*v| {") orelse return error.NoProducer;
+    const end = std.mem.indexOf(u8, src[start..], ".report_title =>") orelse return error.NoEnd;
+    const code = src[start..][0..end];
+    const guard = std.mem.indexOf(u8, code, "if (titleMonitoringCurrent(self.poltergeist_monitor_epoch.load(.acquire), v.monitor_epoch))") orelse return error.MissingTitleGate;
+    const observe = std.mem.indexOf(u8, code, "self.app.poltergeistTitle(self.id, slice)") orelse return error.MissingTitleObservation;
+    try testing.expect(guard < observe);
+}
+
+test "3572: only actual handover refusal changes the box and one-shot stop does not schedule retry" {
+    const testing = std.testing;
+    const src = @embedFile("Surface.zig");
+    const start = std.mem.indexOf(u8, src, "\nfn typePoltergeistNoticeMode(") orelse return error.NoDelivery;
+    const end = std.mem.indexOf(u8, src[start..], "\nfn alertNeedsOwnLine(") orelse return error.NoEnd;
+    const code = src[start..][0..end];
+    const once = std.mem.indexOf(u8, code, "if (mode == .once) return false;") orelse return error.NoOnceGuard;
+    const handover = std.mem.indexOf(u8, code, "if (mode == .handover) self.app.poltergeist.deliveryRefused") orelse return error.NoHandoverGuard;
+    const retry = std.mem.indexOf(u8, code, "self.app.noticeRetryIn(ms)") orelse return error.NoRetry;
+    try testing.expect(once < handover and handover < retry);
+    try testing.expect(std.mem.indexOf(u8, src, ".poltergeist_handover => |*line| if (try self.typePoltergeistNoticeMode(std.mem.sliceTo(line, 0), .handover))") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "return self.typePoltergeistNoticeMode(text, .ordinary);") != null);
+    try testing.expect(std.mem.indexOf(u8, src, "return self.typePoltergeistNoticeMode(text, .once);") != null);
 }

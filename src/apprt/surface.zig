@@ -101,7 +101,7 @@ pub const Message = union(enum) {
     /// TODO: we should change this to a "WriteReq" style structure in
     /// the termio message so that we can more efficiently send strings
     /// of any length
-    set_title: [256]u8,
+    set_title: struct { text: [256]u8, monitor_epoch: u64 },
 
     /// Report the window title back to the terminal
     report_title: ReportTitleStyle,

@@ -315,10 +315,11 @@ resource_overall: ?*poltergeistpkg.Overall = null,
 /// was made, so without this the test would be about the clock. Null in the
 /// app, which reads the real one.
 overall_wall_ms_for_test: ?i64 = null,
-/// The panes the last reading was split by, with the chat surfaces among
-/// them: what `resource_overview` needs to say which terminal a sidecar
-/// belongs to (task 2149 §1).
-resource_all_panes: []poltergeistpkg.ledger.Pane = &.{},
+/// A housing/destruction boundary invalidates the whole pending scan.
+resource_epoch: u64 = 0,
+/// Exact last-sample bytes for every pane, including those beyond Overall's
+/// fixed row capacity. Owned by App, not the fixed-size monitor.
+resource_overall_panes: poltergeistpkg.Overall.LivePanes = .{},
 /// Seven days of each pane's levels, by half hour (task 1993, #1985 §9):
 /// the slots in memory, and the day file they go into.
 resource_history: poltergeistpkg.ResourceHistory = .{},
@@ -959,8 +960,7 @@ pub fn deinit(self: *App) void {
     self.resource_sampler = null;
     if (self.resource_overall) |o| o.destroy();
     self.resource_overall = null;
-    self.alloc.free(self.resource_all_panes);
-    self.resource_all_panes = &.{};
+    self.resource_overall_panes.deinit(self.alloc);
     self.resource_usage.deinit(self.alloc);
     self.resource_recent.deinit(self.alloc);
     self.resource_killed.deinit(self.alloc);
@@ -1555,16 +1555,8 @@ const resources_log_every_ms: u64 = 60 * std.time.ms_per_s;
 fn takeResourceReading(self: *App) void {
     const sampler = &(self.resource_sampler orelse return);
     if (sampler.take()) |got| {
-        defer sampler.alloc.free(got.usage);
-        defer sampler.alloc.free(got.procs);
-        // The whole reading, both halves of it: the per-terminal totals,
-        // and the process table they came from, which the overall reading
-        // (task 2149) is worked out of. One scan, so the two pages cannot
-        // disagree about a machine that moved between them.
-        self.useOverallReading(got.procs);
-        // Windows: no process table to split; each pane's job is read here,
-        // on the app thread, as `shellBusy` reads its shell (task 1993 P6).
-        if (comptime builtin.os.tag == .windows) self.takeJobReadings() else self.useResourceReading(got.usage);
+        defer got.deinit(sampler.alloc);
+        consumeResourceReading(self, got, builtin.os.tag == .windows);
     }
 
     // The panes for the next reading: the chat surfaces among them, so the
@@ -1575,32 +1567,60 @@ fn takeResourceReading(self: *App) void {
     defer panes.deinit(self.alloc);
     for (self.surfaces.items) |v| {
         const surface = v.core();
+        if (!self.resourcePaneLive(surface.id)) continue;
         const pane = surface.resourcePane() orelse continue;
         panes.append(self.alloc, pane) catch return;
     }
-    const kept = self.alloc.dupe(poltergeistpkg.ledger.Pane, panes.items) catch return;
-    self.alloc.free(self.resource_all_panes);
-    self.resource_all_panes = kept;
     var readable: std.ArrayListUnmanaged(poltergeistpkg.ledger.Pane) = .empty;
     defer readable.deinit(self.alloc);
     for (panes.items) |p| {
         if (self.isChatSurface(p.id)) continue;
         readable.append(self.alloc, p) catch return;
     }
-    sampler.setPanes(readable.items) catch |err| log.warn("resources: could not hand the sampler its panes err={}", .{err});
+    sampler.setPanes(readable.items, panes.items, self.resource_epoch) catch |err| log.warn("resources: could not hand the sampler its panes err={}", .{err});
+}
+
+/// Both halves of a scan are accepted together, or neither. A close
+/// followed by undo is still two boundaries. Rejecting a whole scan keeps
+/// a stale sample from settling or adding history for unaffected panes too.
+/// Windows reads its jobs synchronously on the app thread, and only on
+/// an accepted tick, not from the old process table.
+fn consumeResourceReading(self: anytype, got: poltergeistpkg.ResourceSampler.Reading, comptime windows: bool) void {
+    if (got.pane_epoch != self.resource_epoch) return;
+    self.useOverallReading(got.procs, got.all_panes);
+    if (windows) self.takeJobReadings() else self.useResourceReading(got.usage);
+}
+
+fn resourcePaneLive(self: *const App, id: poltergeistpkg.Bus.Id) bool {
+    return self.findSurfaceByID(id) != null and self.poltergeist.housed(id);
+}
+
+/// Forget live readings now, but settle the historical half hour intact.
+fn resourcePaneGone(self: *App, id: poltergeistpkg.Bus.Id, wall_ms: i64) void {
+    // App.deinit settles history and frees these maps before surfaces.
+    if (self.poltergeist_stopping.load(.acquire)) return;
+    _ = self.resource_usage.remove(id);
+    _ = self.resource_recent.remove(id);
+    _ = self.resource_judges.remove(id);
+    _ = self.resource_killed.remove(id);
+    _ = self.resource_tones.remove(id);
+    self.historyPaneGone(id);
+    if (self.resource_overall) |overall| self.resource_overall_panes.paneGone(overall, id, wall_ms);
+    self.controlRoomTouch();
 }
 
 /// Fold one reading's process table into the overall reading (task 2149):
 /// which of Polter's processes is a chat, which a sidecar, and what the
 /// machine is spending.
-fn useOverallReading(self: *App, procs: []const poltergeistpkg.procscan.Proc) void {
+fn useOverallReading(self: *App, procs: []const poltergeistpkg.procscan.Proc, panes: []const poltergeistpkg.ledger.Pane) void {
     const overall = self.resource_overall orelse return;
     const wall = self.poltergeistWallMs();
-    const read = poltergeistpkg.OverallRead.build(self.alloc, procs, self.resource_all_panes, procargsClassify, null) catch |err| {
+    const read = poltergeistpkg.OverallRead.build(self.alloc, procs, panes, procargsClassify, null) catch |err| {
         log.warn("resources: could not read Polter's own processes err={}", .{err});
         return;
     };
     defer self.alloc.free(read);
+    self.resource_overall_panes.replace(self.alloc, read) catch return;
 
     // The main process is this one, and it is not any pane's: its row is
     // what the whole program holds, sidecars and chats excluded, because
@@ -1648,6 +1668,8 @@ const ResourceJudge = struct {
 };
 
 const ResourceKill = struct {
+    monitor_epoch: u64,
+    at_ms: i64,
     event: poltergeistpkg.judge.Event,
     for_ms: u32,
     top: [16]u8,
@@ -1763,18 +1785,35 @@ fn writeHistorySlot(self: *App, c: poltergeistpkg.ResourceHistory.Closed) void {
 /// A line that counted, into the history at this moment, and its pane's
 /// half hour raised to it.
 fn writeHistoryEvent(self: *App, u: poltergeistpkg.ledger.Usage, e: poltergeistpkg.judge.Event, for_ms: u32, told: poltergeistpkg.ResourceHistory.Told) void {
-    const History = poltergeistpkg.ResourceHistory;
     switch (e.what) {
         .kill => self.resource_history.raise(u.id, .killed),
         .withheld => self.resource_history.raise(u.id, .withheld),
         .warn => {},
     }
+    self.writeHistoryEventAt(u.id, self.poltergeistWallMs(), e, for_ms, u.topName(), u.top_count, told);
+}
+
+fn writeHistoryEventAt(self: *App, id: u64, wall: i64, e: poltergeistpkg.judge.Event, for_ms: u32, top: []const u8, count: u32, told: poltergeistpkg.ResourceHistory.Told) void {
     const f = &(self.resource_history_file orelse return);
-    const wall = self.poltergeistWallMs();
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    History.writeEvent(&w, u.id, wall, e, for_ms, u.topName(), u.top_count, told) catch return;
+    poltergeistpkg.ResourceHistory.writeEvent(&w, id, wall, e, for_ms, top, count, told) catch return;
     f.write(wall, w.buffered());
+}
+
+/// Record the counted line immediately. No notice has been sent yet.
+/// A current completion can append the same event with its routing result;
+/// ResourceGrid takes the later record for the same moment, not a new cell.
+fn recordKillLine(self: *App, id: u64, k: ResourceKill) void {
+    self.resource_history.raise(id, .killed);
+    self.writeHistoryEventAt(id, k.at_ms, k.event, k.for_ms, k.top[0..k.top_len], k.top_count, .{ .person = false, .supervisor = false });
+}
+
+fn recordKillTells(self: *App, id: u64, k: ResourceKill, told: poltergeistpkg.ResourceHistory.Told) void {
+    if (!told.person and !told.supervisor) return;
+    // This is only a correction to the historical event, not a new peak
+    // or a new event in the restored terminal's current half hour.
+    self.writeHistoryEventAt(id, k.at_ms, k.event, k.for_ms, k.top[0..k.top_len], k.top_count, told);
 }
 
 fn resourceWarned(self: *App, u: poltergeistpkg.ledger.Usage, lim: poltergeistpkg.limits.Limits, e: poltergeistpkg.judge.Event) void {
@@ -1839,6 +1878,8 @@ fn resourceKill(self: *App, surface: *Surface, u: poltergeistpkg.ledger.Usage, l
     // The rest is the same as below, from `resourceStopped` on.
     if (comptime builtin.os.tag == .windows) {
         const note: ResourceKill = .{
+            .monitor_epoch = surface.poltergeist_monitor_epoch.load(.acquire),
+            .at_ms = self.poltergeistWallMs(),
             .event = e,
             .for_ms = switch (e.metric) {
                 .memory => lim.memory.for_ms,
@@ -1849,7 +1890,7 @@ fn resourceKill(self: *App, surface: *Surface, u: poltergeistpkg.ledger.Usage, l
             .top_count = u.top_count,
         };
         self.resource_kills.put(self.alloc, u.id, note) catch return;
-        self.writeHistoryEvent(u, e, note.for_ms, .{ .person = true, .supervisor = self.resourceSupervisor(u.id) != null });
+        self.recordKillLine(u.id, note);
         const stopped = surface.io.stopAgent(self.alloc) orelse 0;
         log.warn("resources: stopped {d} processes in 0x{x}'s job, {s} {d} over {d}{s}", .{
             stopped, u.id, @tagName(e.metric), e.value, e.at, if (e.isFast()) " (fast)" else "",
@@ -1868,6 +1909,8 @@ fn resourceKill(self: *App, surface: *Surface, u: poltergeistpkg.ledger.Usage, l
         return;
     }
     const note: ResourceKill = .{
+        .monitor_epoch = surface.poltergeist_monitor_epoch.load(.acquire),
+        .at_ms = self.poltergeistWallMs(),
         .event = e,
         .for_ms = switch (e.metric) {
             .memory => lim.memory.for_ms,
@@ -1885,9 +1928,9 @@ fn resourceKill(self: *App, surface: *Surface, u: poltergeistpkg.ledger.Usage, l
         u.id, pids.len, @tagName(e.metric), e.value, e.at, if (e.isFast()) " (fast)" else "",
     });
     _ = self.resource_stops_running.fetchAdd(1, .acq_rel);
-    // Into the history now, at the moment the line counted: the person is
-    // always told, the supervisor when there is one.
-    self.writeHistoryEvent(u, e, note.for_ms, .{ .person = true, .supervisor = self.resourceSupervisor(u.id) != null });
+    // Into the history now, at the moment the line counted; routing is
+    // only recorded if a current completion actually takes that path.
+    self.recordKillLine(u.id, note);
     poltergeistpkg.Stopper.start(.{
         .io = global.io(),
         .alloc = std.heap.smp_allocator,
@@ -1936,19 +1979,10 @@ fn finishResourceStops(self: *App) void {
 
 fn finishResourceStop(self: *App, id: poltergeistpkg.Bus.Id, k: ResourceKill, out: poltergeistpkg.Stopper.Outcome) void {
     const judge = poltergeistpkg.judge;
-    // For its card and its group's dot, ten minutes (task 2015).
-    self.resource_killed.put(self.alloc, id, .{
-        .at_ms = self.poltergeistWallMs(),
-        .metric = k.event.metric,
-        .value = k.event.value,
-        .at = k.event.at,
-    }) catch {};
-    self.noteResourceTones();
     var arena: std.heap.ArenaAllocator = .init(self.alloc);
     defer arena.deinit();
     const aa = arena.allocator();
     const top = k.top[0..k.top_len];
-    const said = judge.killText(aa, resourceTr, k.event, k.for_ms, top, k.top_count) catch "";
     const english = judge.killText(aa, judge.english, k.event, k.for_ms, top, k.top_count) catch "";
     // Windows has no gentle stop to wait out: `stopAgent` used
     // `TerminateProcess` on each at once.
@@ -1959,6 +1993,19 @@ fn finishResourceStop(self: *App, id: poltergeistpkg.Bus.Id, k: ResourceKill, ou
             id, english, out.termed, out.killed, poltergeistpkg.Stopper.grace_ms,
         });
     }
+    // The line and the actual stop outcome remain historical facts. A
+    // close/undo boundary makes its completion stale for live UI, judge,
+    // messages and tasks; never apply that old action to a restored pane.
+    if (!self.acceptsScreenMessage(id, k.monitor_epoch)) return;
+    // For its card and its group's dot, ten minutes (task 2015).
+    self.resource_killed.put(self.alloc, id, .{
+        .at_ms = self.poltergeistWallMs(),
+        .metric = k.event.metric,
+        .value = k.event.value,
+        .at = k.event.at,
+    }) catch {};
+    self.noteResourceTones();
+    const said = judge.killText(aa, resourceTr, k.event, k.for_ms, top, k.top_count) catch "";
     // A new round for the pane: what its lines do next is news.
     if (self.resource_judges.getPtr(id)) |j| judge.afterKill(&j.state);
     if (self.findSurfaceByID(id)) |surface| {
@@ -1966,8 +2013,9 @@ fn finishResourceStop(self: *App, id: poltergeistpkg.Bus.Id, k: ResourceKill, ou
         surface.noteKilled(note);
     }
 
-    // The person: always, at any hour.
-    _ = self.raiseSystemNotification(id, resourceTr(judge.words.kill_title), said);
+    // A current stop is told at any hour. A stale completion returned above.
+    const told_person = self.raiseSystemNotification(id, resourceTr(judge.words.kill_title), said) == .handed;
+    var told_supervisor = false;
 
     // The supervisor: what happened and how to go on, typed in -- the
     // notice box has no line of its own for one terminal's text.
@@ -1994,8 +2042,9 @@ fn finishResourceStop(self: *App, id: poltergeistpkg.Bus.Id, k: ResourceKill, ou
         }
         // `tellSurface` takes under 255 bytes and drops the rest unsaid.
         const short = std.fmt.allocPrint(aa, "Polter stopped {s} in 0x{x} at its kill line; its tasks are blocked.", .{ what, id }) catch "";
-        self.tellSurface(boss, if (line.written().len < 255) line.written() else short);
+        told_supervisor = tellStopOnce(self, boss, if (line.written().len < 255) line.written() else short);
     }
+    self.recordKillTells(id, k, .{ .person = told_person, .supervisor = told_supervisor });
 
     // Its open tasks, in every group it is in, are blocked. No line in the
     // groups: Polter has no name of its own there yet, and a line posted as
@@ -2012,6 +2061,15 @@ fn finishResourceStop(self: *App, id: poltergeistpkg.Bus.Id, k: ResourceKill, ou
             self.logProgress(t.id, why);
         }
     }
+}
+
+/// A stop completion is not an owed standing line: if the recipient
+/// refuses it, no later retry may cross the source worker's housing epoch.
+/// The bool is actual submission, not merely existence of a recipient.
+fn tellStopOnce(self: anytype, boss: ?poltergeistpkg.Bus.Id, text: []const u8) bool {
+    const id = boss orelse return false;
+    const surface = self.findSurfaceByID(id) orelse return false;
+    return surface.typePoltergeistNoticeOnce(text) catch false;
 }
 
 /// The machine's pressure held for 10 s: the person, with the three panes
@@ -2149,7 +2207,7 @@ fn takeJobReadings(self: *App) void {
     defer usage.deinit(self.alloc);
     for (self.surfaces.items) |v| {
         const surface = v.core();
-        if (self.isChatSurface(surface.id)) continue;
+        if (!self.resourcePaneLive(surface.id) or self.isChatSurface(surface.id)) continue;
         const r = surface.io.resourceReading(self.alloc) orelse continue;
         usage.append(self.alloc, .{
             .id = surface.id,
@@ -5516,7 +5574,7 @@ fn poltergeistHeartbeat(
 /// terminal_read reads, which is how the answer side reads it too.
 fn capturePermissionBox(self: *App, id: poltergeistpkg.Bus.Id, now_ms: u64) void {
     if (!self.poltergeist.wantsBoxPrint(id, now_ms)) return;
-    const event_ms = self.poltergeist.agentOf(id).eventMs();
+    const event_ms = self.poltergeist.promptEventAt(id) orelse return;
     const screen = poltergeistRead(self, self.alloc, id, 0) catch |err| {
         log.debug("poltergeist: could not read the box id={x} err={}", .{ id, err });
         return;
@@ -5618,7 +5676,7 @@ fn considerWorkerNudge(
     // A terminal that has clocked off is supposed to be quiet, and a
     // supervisor is not holding work of its own.
     const entry = self.poltergeist.get(id) orelse return;
-    if (entry.duty == .off) return;
+    if (entry.unhoused or entry.duty == .off) return;
     if (entry.role == .supervisor) return;
 
     // What this terminal is holding, across every group. Nothing open
@@ -7670,6 +7728,18 @@ fn poltergeistRequest(self: *App, pending: *poltergeistpkg.Server.Pending) void 
     // what lets the connection thread's frame go away safely even if
     // shutdown answered the request before we got to it.
     defer pending.release();
+
+    // A hook queued before Surface.deinit must not re-register a destroyed
+    // terminal, or tell its old launcher about a now nonexistent worker.
+    if (pending.request == .agent_event) if (pending.caller.terminalId()) |id| {
+        if (id != poltergeistpkg.Chat.user_id and self.findSurfaceByID(id) == null) {
+            pending.complete(global.io(), .{ .failed = .{
+                .code = "NoSuchTerminal",
+                .message = "The terminal closed before its agent event arrived",
+            } });
+            return;
+        }
+    };
 
     // A request can clock a terminal off or on, which is exactly the sort
     // of thing the tabs are there to show. Cheap enough to do after every
@@ -17398,12 +17468,13 @@ pub fn poltergeistTerminalGone(self: *App, id: poltergeistpkg.Bus.Id) void {
 }
 
 /// The host's answer to "is this terminal in a window?" (task 2682),
-/// recorded on the bus and nothing else.
+/// recorded on the bus; the same transition closes/reopens monitoring and
+/// resource observation intervals.
 ///
 /// **What it is not.** It is not a stand-down: the standing, the role and
 /// the session written down for the terminal are all its own either way,
-/// and `Bus.noteUnhoused` gives up none of them. What changes is only what
-/// the standing is *in force* for (`Bus.supervising`), which is the same
+/// and `Bus.noteUnhousedAt` gives up none of them. For standing, what changes
+/// is only whether it is *in force* (`Bus.supervising`), which is the same
 /// question the control room asks when it names a group's supervisor --
 /// one answer, so that what the group shows and what the gate allows
 /// cannot part.
@@ -17416,12 +17487,24 @@ pub fn poltergeistTerminalGone(self: *App, id: poltergeistpkg.Bus.Id) void {
 /// what the person configured for it (its persona, its role) are untouched
 /// -- what it gives up is the group somebody else minds now.
 pub fn poltergeistHoused(self: *App, id: poltergeistpkg.Bus.Id, housed: bool) void {
-    if (!self.poltergeist.noteUnhoused(id, !housed)) return;
+    if (!self.applyHousingLifecycle(id, housed, self.poltergeistElapsedMs(), self.poltergeistWallMs())) return;
+    if (self.findSurfaceByID(id)) |surface| {
+        surface.resetPoltergeistMonitoring(self.poltergeist.monitorEpoch(id));
+        if (housed and self.poltergeist.roleOf(id) == .watched) surface.setPoltergeistWatching(true);
+    }
     // Housed again, and somebody else has the group: the place it had is
     // not its to take back.
     if (housed) self.dropIfSuperseded(id);
     self.refreshPoltergeistTabs();
     self.controlRoomTouch();
+}
+
+/// The lifecycle bookkeeping, before host-dependent tab/UI work.
+fn applyHousingLifecycle(self: *App, id: poltergeistpkg.Bus.Id, housed: bool, now_ms: u64, wall_ms: i64) bool {
+    if (!self.poltergeist.noteUnhousedAt(id, !housed, now_ms)) return false;
+    self.resource_epoch +%= 1;
+    if (housed) self.resource_history.reopen(id) else self.resourcePaneGone(id, wall_ms);
+    return true;
 }
 
 test "2682: the housing answer is recorded, and a terminal housed again goes through the takeover rule" {
@@ -17444,10 +17527,13 @@ test "2682: the housing answer is recorded, and a terminal housed again goes thr
     defer alloc.free(code);
 
     for ([_][]const u8{
-        "self.poltergeist.noteUnhoused(id, !housed)",
+        "self.applyHousingLifecycle(id, housed, self.poltergeistElapsedMs(), self.poltergeistWallMs())",
         "if (housed) self.dropIfSuperseded(id)",
     }) |call| try testing.expect(std.mem.indexOf(u8, code, call) != null);
     try testing.expect(std.mem.indexOf(u8, code, "removeSupervisor") == null);
+    const lifecycle = try codeOf(alloc, "\nfn applyHousingLifecycle(");
+    defer alloc.free(lifecycle);
+    try testing.expect(std.mem.indexOf(u8, lifecycle, "self.poltergeist.noteUnhousedAt(id, !housed, now_ms)") != null);
 }
 
 test "3238: every sweep asks the bus for the look a loss is still owed" {
@@ -21329,7 +21415,8 @@ pub fn deleteSurface(self: *App, rt_surface: *apprt.Surface) void {
             self.seat_judged.gone(poltergeistpkg.Bus.idOf(rt_surface.core()));
             if (self.launch_groups.fetchRemove(poltergeistpkg.Bus.idOf(rt_surface.core()))) |kv| self.alloc.free(kv.value);
             _ = self.launching.remove(poltergeistpkg.Bus.idOf(rt_surface.core()));
-            self.historyPaneGone(poltergeistpkg.Bus.idOf(rt_surface.core()));
+            self.resource_epoch +%= 1;
+            if (!self.poltergeist_stopping.load(.acquire)) self.resourcePaneGone(poltergeistpkg.Bus.idOf(rt_surface.core()), self.poltergeistWallMs());
             // A terminal that is given this id later is another one, and
             // another one's startup question is its own (task 2674).
             self.startup_answers.forget(poltergeistpkg.Bus.idOf(rt_surface.core()));
@@ -21422,6 +21509,20 @@ fn drainRequests(
     return any;
 }
 
+/// A live ordinary shell can drive the global clocks without a Bus entry.
+/// A destroyed surface cannot, even if its old message used epoch zero.
+fn screenMessageCurrent(bus: *const poltergeistpkg.Bus, id: u64, live_epoch: ?u64, epoch: u64) bool {
+    const current = live_epoch orelse return false;
+    if (current != epoch or epoch & 1 != 0) return false;
+    if (bus.get(id) == null) return epoch == 0;
+    return bus.acceptsMonitoring(id, epoch);
+}
+
+fn acceptsScreenMessage(self: *const App, id: u64, epoch: u64) bool {
+    const surface = self.findSurfaceByID(id) orelse return false;
+    return screenMessageCurrent(&self.poltergeist, id, surface.poltergeist_monitor_epoch.load(.acquire), epoch);
+}
+
 /// Drain the mailbox.
 fn drainMailbox(self: *App, rt_app: *apprt.App) !void {
     while (self.mailbox.pop(global.io())) |message| {
@@ -21451,14 +21552,15 @@ fn drainMailbox(self: *App, rt_app: *apprt.App) !void {
             .new_window => |msg| try self.newWindow(rt_app, msg),
             .close => |surface| self.closeSurface(surface),
             .surface_message => |msg| try self.surfaceMessage(msg.surface, msg.message),
-            .poltergeist_report => |msg| self.poltergeistReport(msg.from, msg.event),
-            .poltergeist_quiet => |msg| self.poltergeistHeartbeat(msg.from, msg.quiet_ms),
+            .poltergeist_report => |msg| if (self.acceptsScreenMessage(msg.from, msg.monitor_epoch)) self.poltergeistReport(msg.from, msg.event),
+            .poltergeist_quiet => |msg| if (self.acceptsScreenMessage(msg.from, msg.monitor_epoch)) self.poltergeistHeartbeat(msg.from, msg.quiet_ms),
             .poltergeist_sampling => |msg| {
+                if (!self.acceptsScreenMessage(msg.from, msg.monitor_epoch)) continue;
                 if (!msg.started) log.warn(
                     "poltergeist: sampling could not start for terminal 0x{x:0>16}; it is marked watched with nothing measuring it",
                     .{msg.from},
                 );
-                self.poltergeist.noteSampling(msg.from, msg.started, self.poltergeistElapsedMs());
+                self.poltergeist.noteSamplingAt(msg.from, msg.started, msg.monitor_epoch, self.poltergeistElapsedMs());
             },
             .poltergeist_alert => |line| self.poltergeistAlert(line),
 
@@ -21758,6 +21860,7 @@ pub const Message = union(enum) {
     poltergeist_report: struct {
         from: poltergeistpkg.Bus.Id,
         event: poltergeistpkg.Sampler.Event,
+        monitor_epoch: u64,
     },
 
     /// A surface restating how long its screen has been unchanged, on a
@@ -21771,6 +21874,7 @@ pub const Message = union(enum) {
     poltergeist_quiet: struct {
         from: poltergeistpkg.Bus.Id,
         quiet_ms: u64,
+        monitor_epoch: u64,
     },
 
     /// A surface's IO thread answering a request to sample it: whether the
@@ -21780,6 +21884,7 @@ pub const Message = union(enum) {
     poltergeist_sampling: struct {
         from: poltergeistpkg.Bus.Id,
         started: bool,
+        monitor_epoch: u64,
     },
 
     /// A plugin has stopped working, in a sentence meant for the person.
@@ -22119,7 +22224,7 @@ const MailboxBurst = struct {
             var at = go + @as(i64, @intCast(k * self.p.title_every_us / @max(self.p.titles, 1))) * 1000;
             while (!self.stop.load(.acquire)) {
                 self.sleepUntil(at);
-                const msg: Message = .{ .poltergeist_quiet = .{ .from = k, .quiet_ms = 0 } };
+                const msg: Message = .{ .poltergeist_quiet = .{ .from = k, .quiet_ms = 0, .monitor_epoch = 0 } };
                 _ = self.title_pushes.fetchAdd(1, .monotonic);
                 var len = self.q.push(self.io, msg, .{ .instant = {} });
                 if (len == 0) {
@@ -23195,4 +23300,308 @@ test "3173: startupAsk screen fixture keeps the bottom answer after scrolling an
     try old.writer.writeAll("Do you want to use this API key?\n❯ No (recommended)\n");
     try old.writer.writeAll(scrollback.boundaryLine(&marker_buf));
     try std.testing.expectEqual(Plugin.StartupAsk.none, startupAskOnScreen(&manifests, "fixture", old.written()));
+}
+
+test "3572: both mac resource paths and Windows jobs discard pre-undo reading" {
+    const Reading = poltergeistpkg.ResourceSampler.Reading;
+    const Sink = struct {
+        resource_epoch: u64 = 3,
+        overall: usize = 0,
+        history: usize = 0,
+        jobs: usize = 0,
+        fn useOverallReading(self: *@This(), _: []const poltergeistpkg.procscan.Proc, panes: []const poltergeistpkg.ledger.Pane) void {
+            self.overall += panes.len;
+        }
+        fn useResourceReading(self: *@This(), usage: []const poltergeistpkg.ledger.Usage) void {
+            self.history += usage.len;
+        }
+        fn takeJobReadings(self: *@This()) void {
+            self.jobs += 1;
+        }
+    };
+    var sink: Sink = .{};
+    var panes = [_]poltergeistpkg.ledger.Pane{.{ .id = 2, .root = 42, .tty = null }};
+    var usage = [_]poltergeistpkg.ledger.Usage{.{ .id = 2, .mem = 20, .procs = 1 }};
+    var read: Reading = .{ .all_panes = &panes, .usage = &usage, .procs = &.{}, .pane_epoch = 1 };
+    // A scan left in flight across close (2) and undo (3).
+    consumeResourceReading(&sink, read, false);
+    try std.testing.expectEqual(@as(usize, 0), sink.overall);
+    try std.testing.expectEqual(@as(usize, 0), sink.history);
+    consumeResourceReading(&sink, read, true);
+    try std.testing.expectEqual(@as(usize, 0), sink.jobs);
+    // Fresh data resumes both routes; old data never settled history.
+    read.pane_epoch = 3;
+    consumeResourceReading(&sink, read, false);
+    try std.testing.expectEqual(@as(usize, 1), sink.overall);
+    try std.testing.expectEqual(@as(usize, 1), sink.history);
+    consumeResourceReading(&sink, read, true);
+    try std.testing.expectEqual(@as(usize, 2), sink.overall);
+    try std.testing.expectEqual(@as(usize, 1), sink.jobs);
+}
+
+test "3572: unregistered shell housing invalidates readings and reopens history only on undo" {
+    const P = poltergeistpkg;
+    const alloc = std.testing.allocator;
+    var app: App = undefined;
+    app.alloc = alloc;
+    app.poltergeist = .init(alloc, .{});
+    defer app.poltergeist.deinit();
+    app.resource_epoch = 0;
+    app.resource_usage = .empty;
+    defer app.resource_usage.deinit(alloc);
+    app.resource_recent = .empty;
+    defer app.resource_recent.deinit(alloc);
+    app.resource_judges = .empty;
+    defer app.resource_judges.deinit(alloc);
+    app.resource_tones = .empty;
+    defer app.resource_tones.deinit(alloc);
+    app.resource_killed = .empty;
+    defer app.resource_killed.deinit(alloc);
+    app.resource_history = .{};
+    defer app.resource_history.deinit(alloc);
+    app.resource_history_file = null;
+    app.resource_overall = try P.Overall.create(alloc);
+    defer app.resource_overall.?.destroy();
+    app.resource_overall_panes = .{};
+    defer app.resource_overall_panes.deinit(alloc);
+    app.poltergeist_stopping = .init(false);
+    app.control_dirty = true; // no host wake required
+    app.poltergeist_rt_app = null;
+    const shell: u64 = 2;
+    const active: u64 = 3;
+    const wall: i64 = 1_700_000_000_000;
+    const rows = [_]P.Overall.PaneReading{
+        P.Overall.PaneReading.named(shell, .worker, "", 20 << 20, 1),
+        P.Overall.PaneReading.named(active, .worker, "", 40 << 20, 1),
+    };
+    try app.resource_overall_panes.replace(alloc, &rows);
+    app.resource_overall.?.sample(.{ .now_ms = wall, .start_ms = wall, .main = .{ .id = 0, .mem = 100 << 20 }, .panes = &rows });
+    try app.resource_usage.put(alloc, shell, .{ .id = shell, .mem = 20, .procs = 1 });
+    try app.resource_killed.put(alloc, shell, .{ .at_ms = wall, .metric = .memory, .value = 20, .at = 10 });
+    try app.resource_usage.put(alloc, active, .{ .id = active, .mem = 40, .procs = 1 });
+    _ = try app.resource_history.note(alloc, shell, wall, 0, .warn2, 20, 1);
+    _ = try app.resource_history.note(alloc, active, wall, 0, .ok, 40, 1);
+    try std.testing.expect(app.poltergeist.get(shell) == null);
+    try std.testing.expect(app.applyHousingLifecycle(shell, false, 100, wall + 100));
+    try std.testing.expect(!app.poltergeist.housed(shell));
+    try std.testing.expectEqual(P.Bus.Role.none, app.poltergeist.roleOf(shell));
+    try std.testing.expectEqual(@as(u64, 1), app.resource_epoch);
+    try std.testing.expect(!app.resource_usage.contains(shell));
+    try std.testing.expect(!app.resource_killed.contains(shell));
+    try std.testing.expect(app.resource_usage.contains(active));
+    try std.testing.expect(!app.resource_history.slots.contains(shell));
+    try std.testing.expect(app.resource_history.gone.contains(shell));
+    try std.testing.expect(app.resource_history.slots.contains(active));
+    try std.testing.expectEqual(@as(?u64, 140), app.resource_overall.?.treeMib());
+    try std.testing.expect(!app.applyHousingLifecycle(shell, false, 101, wall + 101));
+    try std.testing.expect(app.applyHousingLifecycle(shell, true, 200, wall + 200));
+    try std.testing.expectEqual(@as(u64, 2), app.resource_epoch);
+    try std.testing.expect(app.poltergeist.housed(shell));
+    try std.testing.expectEqual(P.Bus.Role.none, app.poltergeist.roleOf(shell));
+    try std.testing.expect(!app.resource_history.gone.contains(shell));
+    try std.testing.expect(!app.resource_usage.contains(shell));
+    _ = try app.resource_history.note(alloc, shell, wall + 300, 0, .ok, 10, 1);
+    try std.testing.expect(app.resource_history.slots.contains(shell));
+}
+
+test "3572: production sampler routes exact generation and pane snapshot into consumption" {
+    const alloc = std.testing.allocator;
+    const code = try codeOf(alloc, "\nfn takeResourceReading(");
+    defer alloc.free(code);
+    try std.testing.expect(std.mem.indexOf(u8, code, "consumeResourceReading(self, got, builtin.os.tag == .windows)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, code, "if (!self.resourcePaneLive(surface.id)) continue;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, code, "sampler.setPanes(readable.items, panes.items, self.resource_epoch)") != null);
+}
+
+test "3572: Windows job route checks housing before reading each job" {
+    const alloc = std.testing.allocator;
+    const code = try codeOf(alloc, "\nfn takeJobReadings(");
+    defer alloc.free(code);
+    const guard = std.mem.indexOf(u8, code, "if (!self.resourcePaneLive(surface.id) or self.isChatSurface(surface.id)) continue;") orelse return error.MissingHousingGuard;
+    const read = std.mem.indexOf(u8, code, "surface.io.resourceReading(self.alloc)") orelse return error.MissingJobRead;
+    try std.testing.expect(guard < read);
+}
+
+test "3572: production housing and destruction invalidate sample generations" {
+    const alloc = std.testing.allocator;
+    const housed = try codeOf(alloc, "\npub fn poltergeistHoused(");
+    defer alloc.free(housed);
+    try std.testing.expect(std.mem.indexOf(u8, housed, "self.applyHousingLifecycle(id, housed, self.poltergeistElapsedMs(), self.poltergeistWallMs())") != null);
+    try std.testing.expect(std.mem.indexOf(u8, housed, "surface.resetPoltergeistMonitoring(self.poltergeist.monitorEpoch(id))") != null);
+    const deletion = try codeOf(alloc, "\npub fn deleteSurface(");
+    defer alloc.free(deletion);
+    try std.testing.expect(std.mem.indexOf(u8, deletion, "self.resource_epoch +%= 1;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, deletion, "self.resourcePaneGone(") != null);
+}
+
+test "3572: all three IO mailbox routes gate the closed or old monitoring generation" {
+    const alloc = std.testing.allocator;
+    const code = try codeOf(alloc, "\nfn drainMailbox(");
+    defer alloc.free(code);
+    try std.testing.expect(std.mem.indexOf(u8, code, ".poltergeist_report => |msg| if (self.acceptsScreenMessage(msg.from, msg.monitor_epoch)) self.poltergeistReport") != null);
+    try std.testing.expect(std.mem.indexOf(u8, code, ".poltergeist_quiet => |msg| if (self.acceptsScreenMessage(msg.from, msg.monitor_epoch)) self.poltergeistHeartbeat") != null);
+    try std.testing.expect(std.mem.indexOf(u8, code, "if (!self.acceptsScreenMessage(msg.from, msg.monitor_epoch)) continue;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, code, "self.poltergeist.noteSamplingAt(msg.from, msg.started, msg.monitor_epoch, self.poltergeistElapsedMs())") != null);
+}
+
+test "3572: destroyed terminal hook is refused before it can re-register in RPC" {
+    const alloc = std.testing.allocator;
+    const code = try codeOf(alloc, "\nfn poltergeistRequest(");
+    defer alloc.free(code);
+    const check = std.mem.indexOf(u8, code, "if (id != poltergeistpkg.Chat.user_id and self.findSurfaceByID(id) == null)") orelse return error.MissingDestroyedGuard;
+    const arrival = std.mem.indexOf(u8, code, "poltergeistpkg.rpc.arrived(") orelse return error.MissingRpc;
+    try std.testing.expect(check < arrival);
+}
+
+test "3572: ordinary epoch zero drives global monitoring but destroyed and pre-undo messages do not" {
+    var bus = poltergeistpkg.Bus.init(std.testing.allocator, .{});
+    defer bus.deinit();
+    const shell: u64 = 42;
+    try std.testing.expect(bus.get(shell) == null);
+    try std.testing.expect(screenMessageCurrent(&bus, shell, 0, 0));
+    try std.testing.expect(!screenMessageCurrent(&bus, shell, null, 0));
+    try std.testing.expect(bus.noteUnhousedAt(shell, true, 10));
+    try std.testing.expect(!screenMessageCurrent(&bus, shell, 1, 0));
+    try std.testing.expect(!screenMessageCurrent(&bus, shell, 1, 1));
+    try std.testing.expect(bus.noteUnhousedAt(shell, false, 20));
+    try std.testing.expect(!screenMessageCurrent(&bus, shell, 2, 0));
+    try std.testing.expect(screenMessageCurrent(&bus, shell, 2, 2));
+    bus.unregister(shell);
+    try std.testing.expect(!screenMessageCurrent(&bus, shell, null, 2));
+}
+
+test "3572: late stop completion is history-only even across undo" {
+    var bus = poltergeistpkg.Bus.init(std.testing.allocator, .{});
+    defer bus.deinit();
+    const worker: u64 = 42;
+    try bus.watch(worker, null);
+    try std.testing.expect(screenMessageCurrent(&bus, worker, 0, 0));
+    try std.testing.expect(bus.noteUnhousedAt(worker, true, 10));
+    try std.testing.expect(!screenMessageCurrent(&bus, worker, 1, 0));
+    try std.testing.expect(bus.noteUnhousedAt(worker, false, 20));
+    try std.testing.expect(!screenMessageCurrent(&bus, worker, 2, 0));
+    try std.testing.expect(screenMessageCurrent(&bus, worker, 2, 2));
+    // The actual completion logs the outcome before the gate, then gates
+    // all live effects, not just the badge. Both stop producers stamp it.
+    const alloc = std.testing.allocator;
+    const finish = try codeOf(alloc, "\nfn finishResourceStop(");
+    defer alloc.free(finish);
+    const gate = std.mem.indexOf(u8, finish, "if (!self.acceptsScreenMessage(id, k.monitor_epoch)) return;") orelse return error.MissingStopGate;
+    const logged = std.mem.indexOf(u8, finish, "out.killed") orelse return error.MissingOutcomeLog;
+    try std.testing.expect(logged < gate);
+    for ([_][]const u8{
+        "self.resource_killed.put(",     "judge.afterKill(",   "surface.noteKilled(",
+        "self.raiseSystemNotification(", "tellStopOnce(self,", "self.tasks.setProgress(",
+        "self.recordKillTells(",
+    }) |call| {
+        const at = std.mem.indexOf(u8, finish, call) orelse return error.MissingLiveEffect;
+        try std.testing.expect(gate < at);
+    }
+    const stop = try codeOf(alloc, "\nfn resourceKill(");
+    defer alloc.free(stop);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, stop, ".monitor_epoch = surface.poltergeist_monitor_epoch.load(.acquire)"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, stop, "self.recordKillLine(u.id, note)"));
+    const line = try codeOf(alloc, "\nfn recordKillLine(");
+    defer alloc.free(line);
+    try std.testing.expect(std.mem.indexOf(u8, line, ".{ .person = false, .supervisor = false }") != null);
+    const correction = try codeOf(alloc, "\nfn recordKillTells(");
+    defer alloc.free(correction);
+    try std.testing.expect(std.mem.indexOf(u8, correction, "self.writeHistoryEventAt(id, k.at_ms") != null);
+    try std.testing.expect(std.mem.indexOf(u8, correction, "resource_history.raise") == null);
+}
+
+test "3572: restore requests a fresh sampling confirmation for watched panes" {
+    const alloc = std.testing.allocator;
+    const housed = try codeOf(alloc, "\npub fn poltergeistHoused(");
+    defer alloc.free(housed);
+    const reset = std.mem.indexOf(u8, housed, "surface.resetPoltergeistMonitoring(") orelse return error.MissingReset;
+    const watch = std.mem.indexOf(u8, housed, "if (housed and self.poltergeist.roleOf(id) == .watched) surface.setPoltergeistWatching(true);") orelse return error.MissingWatch;
+    try std.testing.expect(reset < watch);
+}
+
+test "3572: stop history initially says not told and current correction keeps the same cell" {
+    const P = poltergeistpkg;
+    const alloc = std.testing.allocator;
+    const wall: i64 = 1_700_000_000_000;
+    const event: P.judge.Event = .{ .metric = .memory, .line = .kill, .what = .kill, .value = 30, .at = 20, .tell_person = true };
+    var buf: [1024]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try P.ResourceHistory.writeEvent(&writer, 42, wall, event, 100, "agent", 1, .{ .person = false, .supervisor = false });
+    var stale = try P.ResourceGrid.build(alloc, .day, wall + 1000, 0, writer.buffered(), &.{});
+    defer stale.deinit(alloc);
+    const idx: usize = @intCast(@divFloor(wall - stale.start_ms, stale.cellMs()));
+    try std.testing.expectEqual(@as(?P.ResourceHistory.Level, .killed), stale.rows[0].cells[idx].level);
+    try std.testing.expect(!stale.rows[0].cells[idx].mark.?.told_person);
+    try std.testing.expect(!stale.rows[0].cells[idx].mark.?.told_supervisor);
+    try P.ResourceHistory.writeEvent(&writer, 42, wall, event, 100, "agent", 1, .{ .person = true, .supervisor = true });
+    var current = try P.ResourceGrid.build(alloc, .day, wall + 1000, 0, writer.buffered(), &.{});
+    defer current.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), current.rows.len);
+    const mark = current.rows[0].cells[idx].mark.?;
+    try std.testing.expectEqual(wall, mark.at_ms);
+    try std.testing.expect(mark.told_person and mark.told_supervisor);
+    var marks: usize = 0;
+    for (current.rows[0].cells) |cell| if (cell.mark != null) {
+        marks += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 1), marks);
+}
+
+test "3572: stop tell records only immediate submission and has no deferred retry" {
+    const P = poltergeistpkg;
+    const alloc = std.testing.allocator;
+    const Recipient = struct {
+        submitted: bool,
+        calls: usize = 0,
+        fn typePoltergeistNoticeOnce(self: *@This(), _: []const u8) !bool {
+            self.calls += 1;
+            return self.submitted;
+        }
+    };
+    const Host = struct {
+        recipient: Recipient = .{ .submitted = true },
+        fn findSurfaceByID(self: *@This(), id: u64) ?*Recipient {
+            return if (id == 1) &self.recipient else null;
+        }
+    };
+    var host: Host = .{};
+    const sent = tellStopOnce(&host, 1, "stop");
+    try std.testing.expect(sent);
+    try std.testing.expectEqual(@as(usize, 1), host.recipient.calls);
+    host.recipient.submitted = false;
+    const refused = tellStopOnce(&host, 1, "stop");
+    try std.testing.expect(!refused);
+    try std.testing.expectEqual(@as(usize, 2), host.recipient.calls);
+    const absent = tellStopOnce(&host, null, "stop");
+    try std.testing.expect(!absent);
+    try std.testing.expect(!tellStopOnce(&host, 2, "stop"));
+    try std.testing.expectEqual(@as(usize, 2), host.recipient.calls);
+
+    // Use the actual bool returned by the production route to write/read
+    // history flags, not whether the recipient happened to exist.
+    const wall: i64 = 1_700_000_000_000;
+    const event: P.judge.Event = .{ .metric = .memory, .line = .kill, .what = .kill, .value = 30, .at = 20, .tell_person = true };
+    var bytes: [1536]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&bytes);
+    for ([_]bool{ sent, refused, absent }, 1..) |told, id| {
+        try P.ResourceHistory.writeEvent(&w, @intCast(id), wall, event, 100, "agent", 1, .{ .person = false, .supervisor = told });
+    }
+    var grid = try P.ResourceGrid.build(alloc, .day, wall + 1000, 0, w.buffered(), &.{});
+    defer grid.deinit(alloc);
+    const idx: usize = @intCast(@divFloor(wall - grid.start_ms, grid.cellMs()));
+    try std.testing.expectEqual(@as(usize, 3), grid.rows.len);
+    for (grid.rows) |row| try std.testing.expectEqual(row.pane == 1, row.cells[idx].mark.?.told_supervisor);
+
+    const prod = try codeOf(alloc, "\nfn finishResourceStop(");
+    defer alloc.free(prod);
+    try std.testing.expect(std.mem.indexOf(u8, prod, "told_supervisor = tellStopOnce(self, boss,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prod, "self.tellSurface(") == null);
+    const route = try codeOf(alloc, "\nfn tellStopOnce(");
+    defer alloc.free(route);
+    try std.testing.expect(std.mem.indexOf(u8, route, "return surface.typePoltergeistNoticeOnce(text) catch false;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, route, "owed_tells") == null);
+    // The ordinary standing route must still retain its original retry.
+    const ordinary = try codeOf(alloc, "\npub fn tellSurface(");
+    defer alloc.free(ordinary);
+    try std.testing.expect(std.mem.indexOf(u8, ordinary, "self.owed_tells.owe(id, text)") != null);
 }

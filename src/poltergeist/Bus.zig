@@ -905,6 +905,10 @@ pub const Entry = struct {
     /// minding separate work are interrupted on their own schedules, and a
     /// shared clock would have one of them swallow the other's turn.
     last_delivery_ms: ?u64 = null,
+    /// Serial of the latest actual hand-over to this supervisor. App
+    /// constructs and submits each hand-over synchronously on its own
+    /// thread, so refusal/delivery refers to this line, not an older one.
+    link_batch: u64 = 0,
 
     /// How many scheduled hand-overs have carried this notice already.
     ///
@@ -1003,6 +1007,22 @@ pub const Entry = struct {
     /// comes and goes with a host's list of events is an answer that is
     /// wrong wherever the list is short.
     unhoused: bool = false,
+    /// Screen messages from before a close/undo cannot enter the new watch.
+    /// Even = housed, odd = unhoused (starts at zero, one increment per change).
+    monitor_epoch: u64 = 0,
+    /// Start of the new observation interval, separate from the real call
+    /// timestamp exposed by callSilentMs.
+    monitor_since_ms: u64 = 0,
+    /// A discarded/hidden waiting notice needs a fresh observation after
+    /// undo, never a replay just because a view was restored.
+    wait_recheck: bool = false,
+    /// The old prompt token cannot be used across housing. A fresh
+    /// observation can renew its event identity without making its since
+    /// time younger (or necessarily sending another notice).
+    wait_identity_stale: bool = false,
+    /// High-water prompt identity for this terminal, independent of the
+    /// actual hook arrival clock. Survives hidden hooks and Agent resets.
+    prompt_token: ?u64 = null,
 
     /// When this terminal's agent last called a Polter tool, or null if it
     /// never has; see `noteCall`.
@@ -1084,6 +1104,8 @@ pub const Entry = struct {
     /// any of them -- so it does not take `agent.pending`'s place.
     link_pending: ?LinkLost = null,
     link_handed: u8 = 0,
+    /// The actual most recent line that listed this loss, not its total count.
+    link_offer: ?struct { to: Id, batch: u64 } = null,
 
     /// This loss has been said once (`considerLinks`). The loss itself stays
     /// in `link_lost` while its program runs -- it is not answered until the
@@ -1118,6 +1140,23 @@ pub const Entry = struct {
     /// What the agent CLI in this terminal has said about itself through
     /// its hooks; see `Agent` and `agentEvent`.
     agent: Agent = .none,
+
+    fn advancePromptToken(self: *Entry, now_ms: u64) void {
+        self.prompt_token = if (self.prompt_token) |old| @max(now_ms, old +| 1) else now_ms;
+    }
+
+    /// Existing wire event_at_ms/event_ms fields are prompt identities
+    /// while a question is standing; other states retain the clock.
+    pub fn promptEventAt(self: *const Entry) ?u64 {
+        const arrived = self.agent.last_event_ms orelse return null;
+        if (self.agent.state == .awaiting_approval or self.agent.state == .awaiting_input)
+            return self.prompt_token orelse arrived;
+        return arrived;
+    }
+
+    pub fn promptEventMs(self: *const Entry) u64 {
+        return self.promptEventAt() orelse self.agent.since_ms;
+    }
 };
 
 pub const Config = struct {
@@ -1468,11 +1507,12 @@ pub fn noteQuiet(self: *Bus, id: Id, quiet_ms: u64, now_ms: u64) void {
     // after `unwatch` has forgotten the figure. Taken, it would put a
     // measurement back on a terminal nothing measures any more, and
     // `quietMs` would extend it by the wall clock from then on (task 550).
-    if (e.role != .watched) return;
+    if (e.role != .watched or e.unhoused) return;
 
     // Only a running sampler sends these, so one arriving confirms it even
     // if the IO thread's own answer was dropped on the way (task 731).
     e.sampling = .running;
+    e.sampling_failed_ms = null;
     e.last_quiet_ms = quiet_ms;
     e.last_event_ms = now_ms;
 }
@@ -1524,7 +1564,7 @@ fn silenceExplained(e: Entry) bool {
 fn silenceMs(e: Entry, now_ms: u64) ?u64 {
     const last = e.last_call_ms orelse return null;
     const from = if (e.agent.hooks == .live and e.agent.state == .in_turn) @max(last, e.agent.since_ms) else last;
-    return now_ms -| from;
+    return now_ms -| @max(from, e.monitor_since_ms);
 }
 
 /// How long it has been since this terminal last called a Polter tool, or
@@ -1603,6 +1643,7 @@ pub fn noteAgentHere(self: *Bus, id: Id, here: bool, program: ?Program, now_ms: 
         e.link_lost = null;
         e.link_pending = null;
         e.link_handed = 0;
+        e.link_offer = null;
         e.link_said = false;
         return;
     }
@@ -1622,7 +1663,11 @@ pub fn noteAgentHere(self: *Bus, id: Id, here: bool, program: ?Program, now_ms: 
     // An agent whose hooks were still awaited has gone (c1669-04: `/exit`
     // before a first turn): nothing more is due from it, and a wait left
     // running would report an agent that is not there.
-    if (was == true and e.agent.hooks == .expected) e.agent = .none;
+    if (was == true and e.agent.hooks == .expected) {
+        e.agent = .none;
+        e.wait_recheck = false;
+        e.wait_identity_stale = false;
+    }
 }
 
 /// Put a line in the box for every watched terminal whose agent's
@@ -1668,6 +1713,7 @@ pub fn considerLinks(
             if (!still) {
                 e.link_pending = null;
                 e.link_handed = 0;
+                e.link_offer = null;
             }
         }
         const lost = e.link_lost orelse continue;
@@ -1690,13 +1736,14 @@ pub fn considerLinks(
         }
         // Still running: the loss stays here -- see above -- and what is
         // left to do is say it, once.
-        if (e.role != .watched or e.duty == .off) continue;
+        if (e.role != .watched or e.unhoused or e.duty == .off) continue;
         // Nobody named to say is still running: not news.
         if (lost.program == null) continue;
         if (e.link_said) continue;
         e.link_said = true;
         e.link_pending = lost;
         e.link_handed = 0;
+        e.link_offer = null;
         raised = true;
     }
     return raised;
@@ -1755,7 +1802,7 @@ pub fn considerCalls(self: *Bus, now_ms: u64) bool {
     var it = self.entries.iterator();
     while (it.next()) |kv| {
         const e = kv.value_ptr;
-        if (e.role != .watched) continue;
+        if (e.role != .watched or e.unhoused) continue;
         if (e.duty == .off) continue;
         // Its own threshold, when its supervisor gave it one (#62).
         const after = self.callsSilentAfter(e.*);
@@ -1942,11 +1989,44 @@ pub fn agentHasLeft(self: *const Bus, id: Id) bool {
 /// is in and the session written down for it -- because a close that can
 /// be undone must not cost anything that cannot.
 pub fn noteUnhoused(self: *Bus, id: Id, unhoused: bool) bool {
+    return self.noteUnhousedAt(id, unhoused, 0);
+}
+
+pub fn noteUnhousedAt(self: *Bus, id: Id, unhoused: bool, now_ms: u64) bool {
+    // An ordinary shell may never have had a Bus entry. Housing still
+    // belongs to it, without giving it a role or pretending it is an agent.
+    if (unhoused) self.register(id) catch return false;
     const e = self.entries.getPtr(id) orelse return false;
     if (e.unhoused == unhoused) return false;
     e.unhoused = unhoused;
+    e.monitor_epoch +%= 1;
+    e.monitor_since_ms = now_ms;
+    // Launch failures/startup questions can also go to a launcher without
+    // a watch. The closed pane must not leave those in the box either.
+    // If a hooks/link warning was still queued, closing discarded it.
+    // A continuing expectation can be reported after undo.
+    if (e.agent.state == .awaiting_approval or e.agent.state == .awaiting_input) e.wait_identity_stale = true;
+    if (e.agent.pending) |kind| if (isWaiting(kind)) {
+        e.wait_recheck = true;
+    };
+    if (e.agent.pending == .hooks_silent) e.agent.expected_said = false;
+    if (e.link_pending != null) e.link_said = false;
+    clearWatchReports(e);
+    e.silent_raised_ms = 0;
+    e.sampling = if (!unhoused and e.role == .watched) .starting else null;
+    e.sampling_failed_ms = null;
     self.left_changes +%= 1;
     return true;
+}
+
+pub fn monitorEpoch(self: *const Bus, id: Id) u64 {
+    const e = self.entries.get(id) orelse return 0;
+    return e.monitor_epoch;
+}
+
+pub fn acceptsMonitoring(self: *const Bus, id: Id, epoch: u64) bool {
+    const e = self.entries.get(id) orelse return false;
+    return !e.unhoused and e.monitor_epoch == epoch;
 }
 
 /// Whether this terminal still has a window or tab that can show it: the
@@ -2084,7 +2164,13 @@ pub const Sampling = enum {
 /// `samplingOf`, which is the one place that asks whether it is watched:
 /// an answer arriving after the watch it belonged to has ended is never
 /// shown, and the next watch starts from `starting` again (`watch`).
+// Synchronous synthetic callers; IO messages must use noteSamplingAt.
 pub fn noteSampling(self: *Bus, id: Id, started: bool, now_ms: u64) void {
+    self.noteSamplingAt(id, started, self.monitorEpoch(id), now_ms);
+}
+
+pub fn noteSamplingAt(self: *Bus, id: Id, started: bool, epoch: u64, now_ms: u64) void {
+    if (!self.acceptsMonitoring(id, epoch)) return;
     const e = self.entries.getPtr(id) orelse return;
     e.sampling = if (started) .running else .failed;
     e.sampling_failed_ms = if (started) null else now_ms;
@@ -2102,6 +2188,8 @@ pub fn noteLeft(self: *Bus, id: Id, why: Left.Why, now_ms: u64) void {
     // by the connection closing a moment later.
     if (e.left) |l| if (l.why == .failed or why == .unknown) return;
     e.left = .{ .why = why, .at_ms = now_ms };
+    e.wait_recheck = false;
+    e.wait_identity_stale = false;
     self.left_changes +%= 1;
     // Its program is gone: so is the wait for its hooks (`noteAgentHere`).
     if (e.agent.hooks == .expected) e.agent = .none;
@@ -2164,7 +2252,7 @@ pub fn facts(self: *const Bus, id: Id, now_ms: u64, outside: Attention.Facts.Out
 /// when it is not watched -- whatever is left over from an earlier watch.
 pub fn samplingOf(self: *const Bus, id: Id) ?Sampling {
     const e = self.entries.get(id) orelse return null;
-    if (e.role != .watched) return null;
+    if (e.role != .watched or e.unhoused) return null;
     return e.sampling;
 }
 
@@ -2189,7 +2277,13 @@ pub fn unwatch(self: *Bus, id: Id) void {
 fn release(e: *Entry) void {
     if (e.role == .watched) e.role = .none;
     e.watched_by = null;
+    e.wait_recheck = false;
 
+    clearWatchReports(e);
+}
+
+/// A closed-but-undoable worker keeps its role, not its queued monitoring.
+fn clearWatchReports(e: *Entry) void {
     // Letting go stops the sampling (`Host.setWatching`), so the last
     // figure stops being extrapolated from and starts being extended
     // by time nobody measured. Forgetting it is what makes the
@@ -2225,6 +2319,7 @@ fn release(e: *Entry) void {
     e.agent.handed = 0;
     e.link_pending = null;
     e.link_handed = 0;
+    e.link_offer = null;
 }
 
 /// Hold a terminal to its work, or let it go. The user only -- see
@@ -2502,10 +2597,11 @@ pub fn report(
     // one the sampler sent before it was told to stop, and recording it
     // would give a released terminal a quiet time again -- one `quietMs`
     // then extends for as long as the window is open (task 550).
-    if (e.role != .watched) return false;
+    if (e.role != .watched or e.unhoused) return false;
 
     // Evidence the sampler is running, on the same terms as a heartbeat.
     e.sampling = .running;
+    e.sampling_failed_ms = null;
 
     // Track the duration whatever we decide to do about telling anyone.
     // `terminal_list` reads this, and a terminal that is not being reported
@@ -2624,15 +2720,17 @@ pub fn agentEvent(
         // at all -- measured: a Codex role whose adapter could not be run
         // left its supervisor's notices empty for a minute and more, with
         // the terminal back at a shell prompt.
-        if (e.role != .watched or e.duty == .off) return false;
-        e.agent.pending = .launch_failed;
-        e.agent.handed = 0;
+        e.wait_recheck = false;
+        e.wait_identity_stale = false;
         e.agent.detail.set(ev.detail);
         e.agent.note.set(ev.note);
         // The note is what was given, and the line quotes all of it (the
         // tail it may carry is cut by `screenTail` and says so there).
         e.agent.note_bytes = if (ev.note) |n| n.len else 0;
         e.agent.since_ms = now_ms;
+        if (e.role != .watched or e.unhoused or e.duty == .off) return false;
+        e.agent.pending = .launch_failed;
+        e.agent.handed = 0;
         return true;
     }
 
@@ -2708,6 +2806,8 @@ pub fn agentEvent(
             // soon enough if it is.
             // `.none` also takes what the last launch went through
             // (`launcher`, task 2156): it is not this one's.
+            e.wait_recheck = false;
+            e.wait_identity_stale = false;
             a.* = .none;
             a.hooks = .expected;
             a.expected_ms = if (AgentEvent.heardAtFirstTurn(ev.detail)) null else now_ms;
@@ -2737,8 +2837,19 @@ pub fn agentEvent(
     // agent's own word, and from here on only its hooks set the state.
     a.said_by = .hooks;
 
+    // Hook RPC has no emission epoch or source timestamp. Its contract
+    // is app-thread arrival order: a delayed hook delivered after undo is
+    // an arrival in the restored terminal, not proof of when it was emitted.
+    // A title cannot override live hooks; screen inference is restricted
+    // to the separately declared screen-approval path.
     a.state = state;
+    const waiting = state == .awaiting_approval or state == .awaiting_input;
+    // The arrival clock must stay real even when many hooks arrive in
+    // one millisecond. The prompt's high-water token advances in both
+    // housing states, so a hidden event cannot rewind an issued token.
     a.last_event_ms = now_ms;
+    if (waiting) e.advancePromptToken(now_ms);
+    e.wait_identity_stale = waiting and e.unhoused;
 
     // An agent that speaks is there, whatever was concluded when it went
     // quiet.
@@ -2802,9 +2913,15 @@ pub fn agentEvent(
         e.silent_raised_ms = 0;
     }
 
-    const kind = notice orelse return false;
-    if (e.role != .watched or e.duty == .off) return false;
-    if (!saysSomethingNew(before, a.*, kind)) return false;
+    const kind = notice orelse {
+        e.wait_recheck = false;
+        return false;
+    };
+    const changed = saysSomethingNew(before, a.*, kind);
+    if (isWaiting(kind)) return queueObservedWait(e, kind, e.role == .watched and e.duty != .off, changed);
+    e.wait_recheck = false;
+    if (e.role != .watched or e.unhoused or e.duty == .off) return false;
+    if (!changed) return false;
     a.pending = kind;
     a.handed = 0;
     return true;
@@ -2842,6 +2959,8 @@ pub fn noteTitle(self: *Bus, id: Id, waits_for: ?[]const u8, title: []const u8, 
             // Not the title's to take back.
             .hooks, .screen => return false,
         }
+        e.wait_recheck = false;
+        e.wait_identity_stale = false;
         a.said_by = .hooks;
         a.state = .idle;
         a.since_ms = now_ms;
@@ -2859,19 +2978,58 @@ pub fn noteTitle(self: *Bus, id: Id, waits_for: ?[]const u8, title: []const u8, 
     const e = self.entries.getPtr(id).?;
     const a = &e.agent;
     a.title_waits = true;
-    if (a.said_by == .title and a.state == .awaiting_approval) return false;
-
+    const continuing = a.said_by == .title and a.state == .awaiting_approval;
+    const changed = !continuing or !sameText(a.cli.get(), cli) or
+        !std.mem.eql(u8, titleIdentity(cli, a.note.get() orelse ""), titleIdentity(cli, title));
+    // A blink changes the displayed title, not the question.
     a.said_by = .title;
     a.state = .awaiting_approval;
-    a.since_ms = now_ms;
-    a.last_event_ms = now_ms;
     a.detail.set("title");
-    a.note.set(title);
-    if (a.cli.get() == null) a.cli.set(cli);
+    a.cli.set(cli);
+    observeWait(e, title, now_ms, changed);
+    return queueObservedWait(e, .awaiting_approval, e.role == .watched and e.duty != .off, changed);
+}
 
-    if (e.role != .watched or e.duty == .off) return false;
-    a.pending = .awaiting_approval;
-    a.handed = 0;
+/// Only Codex's declared attention blink is equivalent; the rest of the
+/// title (including its suffix) is the observed question identity.
+fn titleIdentity(cli: []const u8, title: []const u8) []const u8 {
+    if (std.mem.eql(u8, cli, "codex") and
+        (std.mem.startsWith(u8, title, "[ ! ] Action Required") or
+            std.mem.startsWith(u8, title, "[ . ] Action Required"))) return title[5..];
+    return title;
+}
+
+/// For screen/startup detectors identity is the actual declared text they
+/// return, not a guess about unreported parts of the box. A different
+/// text begins a new wait; revalidation of the same text after undo keeps
+/// since but renews the event token. Ordinary repeated observations do
+/// not invalidate prompt tokens or send more notices.
+fn observeWait(e: *Entry, text: []const u8, now_ms: u64, changed: bool) void {
+    const a = &e.agent;
+    if (changed) a.since_ms = now_ms;
+    if (changed or (!e.unhoused and e.wait_identity_stale)) {
+        // Tokens must also differ if a close/undo and new observation all
+        // occurred in the same millisecond.
+        a.last_event_ms = now_ms;
+        e.advancePromptToken(now_ms);
+        a.box = null;
+    }
+    a.note.set(text);
+    a.note_bytes = text.len;
+    e.wait_identity_stale = e.unhoused;
+}
+
+/// A wait observed while closed is real state but not a notice.
+/// Re-observation after undo is the only thing that can put it back.
+fn queueObservedWait(e: *Entry, kind: AgentNotice, eligible: bool, changed: bool) bool {
+    if (e.unhoused) {
+        if (changed) e.wait_recheck = true;
+        return false;
+    }
+    if (!eligible or (!changed and !e.wait_recheck)) return false;
+    e.wait_recheck = false;
+    e.agent.pending = kind;
+    e.agent.handed = 0;
     return true;
 }
 
@@ -2958,7 +3116,7 @@ fn sameState(was: Agent, is: Agent) bool {
     if (was.hooks != .live or was.state != is.state) return false;
     return switch (is.state) {
         .awaiting_approval, .awaiting_input => sameText(was.detail.get(), is.detail.get()) and
-            sameText(was.note.get(), is.note.get()),
+            sameText(was.note.get(), is.note.get()) and sameText(was.agent_id.get(), is.agent_id.get()),
         // Another attempt is the same retry, not a new one: its clock
         // stays where the retrying began.
         .idle, .in_turn, .ended, .failed, .retrying => true,
@@ -2967,6 +3125,12 @@ fn sameState(was: Agent, is: Agent) bool {
 
 fn sameText(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, a orelse "", b orelse "");
+}
+
+/// The prompt identity exposed by notices, terminal_list and ControlRoom.
+pub fn promptEventAt(self: *const Bus, id: Id) ?u64 {
+    const e = self.entries.get(id) orelse return null;
+    return e.promptEventAt();
 }
 
 /// Whether the prompt a caller saw is the one still standing in this
@@ -2995,6 +3159,7 @@ fn sameText(a: ?[]const u8, b: ?[]const u8) bool {
 /// every other row has to be as it was, so a screen that moved on is not.
 pub fn promptStanding(self: *const Bus, id: Id, since_ms: u64, event_ms: u64, now_ms: u64, screen: ?[]const u8) bool {
     const e = self.entries.get(id) orelse return false;
+    if (e.unhoused or e.wait_identity_stale) return false;
     const a = e.agent;
     // **A title's wait stands while the title does** (task 1656), and
     // `noteTitle` ends it the moment the title changes. The screen is no
@@ -3004,12 +3169,12 @@ pub fn promptStanding(self: *const Bus, id: Id, since_ms: u64, event_ms: u64, no
         // A screen's wait is the same: `noteScreenApproval` ends it the
         // moment the box is no longer on the screen.
         .title, .screen => return a.state == .awaiting_approval and a.since_ms == since_ms and
-            a.last_event_ms != null and a.last_event_ms.? == event_ms,
+            e.promptEventAt() == event_ms,
         .hooks => {},
     }
     if (a.hooks != .live or a.state != .awaiting_approval) return false;
     if (a.since_ms != since_ms) return false;
-    if (a.last_event_ms == null or a.last_event_ms.? != event_ms) return false;
+    if (e.promptEventAt() != event_ms) return false;
     if (self.quietExplained(id, now_ms)) return true;
     // The CLI's own title says its box is up. A box answered and another
     // asked has another event; a box gone takes the title with it.
@@ -3073,6 +3238,8 @@ pub fn noteScreenApproval(self: *Bus, id: Id, said: ?[]const u8, now_ms: u64) bo
             .screen => {},
             .hooks, .title => return false,
         }
+        e.wait_recheck = false;
+        e.wait_identity_stale = false;
         a.said_by = .hooks;
         a.state = .in_turn;
         a.since_ms = now_ms;
@@ -3086,23 +3253,18 @@ pub fn noteScreenApproval(self: *Bus, id: Id, said: ?[]const u8, now_ms: u64) bo
         return false;
     };
 
+    const continuing = a.said_by == .screen and a.state == .awaiting_approval;
     switch (a.said_by) {
-        .screen => return false,
+        .screen => if (!continuing) return false,
         .title => return false,
         .hooks => if (a.state != .in_turn or (a.tools orelse 0) == 0) return false,
     }
+    const changed = !continuing or !sameText(a.note.get(), text);
     a.said_by = .screen;
     a.state = .awaiting_approval;
-    a.since_ms = now_ms;
-    a.last_event_ms = now_ms;
     a.detail.set("screen");
-    a.note.set(text);
-    a.box = null;
-
-    if (e.role != .watched or e.duty == .off) return false;
-    a.pending = .awaiting_approval;
-    a.handed = 0;
-    return true;
+    observeWait(e, text, now_ms, changed);
+    return queueObservedWait(e, .awaiting_approval, e.role == .watched and e.duty != .off, changed);
 }
 
 /// What a turn that ended on a box declined at the terminal says as its
@@ -3132,6 +3294,8 @@ pub fn noteDeclined(self: *Bus, id: Id, said: []const u8, now_ms: u64) bool {
     if (!self.wantsDeclined(id, now_ms)) return false;
     const e = self.entries.getPtr(id).?;
     const a = &e.agent;
+    e.wait_recheck = false;
+    e.wait_identity_stale = false;
     a.state = .ended;
     a.since_ms = now_ms;
     a.last_event_ms = now_ms;
@@ -3149,7 +3313,7 @@ pub fn noteDeclined(self: *Bus, id: Id, said: []const u8, now_ms: u64) bool {
         a.handed = 0;
     };
 
-    if (e.role != .watched or e.duty == .off) return false;
+    if (e.role != .watched or e.unhoused or e.duty == .off) return false;
     a.pending = .turn_ended;
     a.handed = 0;
     return true;
@@ -3159,7 +3323,7 @@ pub fn wantsBoxPrint(self: *const Bus, id: Id, now_ms: u64) bool {
     const e = self.entries.get(id) orelse return false;
     const a = e.agent;
     if (a.hooks != .live or a.state != .awaiting_approval) return false;
-    if (a.box) |b| if (b.event_ms == a.eventMs()) return false;
+    if (a.box) |b| if (b.event_ms == e.promptEventAt()) return false;
     if (AgentEvent.volatileRows(a.cli.get() orelse "").len == 0) return false;
     return now_ms >= a.eventMs() + event_redraw_grace_ms;
 }
@@ -3172,7 +3336,7 @@ pub fn noteBoxPrint(self: *Bus, id: Id, event_ms: u64, screen: []const u8) bool 
     const e = self.entries.getPtr(id) orelse return false;
     const a = &e.agent;
     if (a.hooks != .live or a.state != .awaiting_approval) return false;
-    if (a.last_event_ms == null or a.last_event_ms.? != event_ms) return false;
+    if (e.promptEventAt() != event_ms) return false;
     const hash = boxPrint(screen, AgentEvent.volatileRows(a.cli.get() orelse "")) orelse return false;
     a.box = .{ .event_ms = event_ms, .hash = hash };
     return true;
@@ -3330,12 +3494,15 @@ pub fn tellLaunchFailed(self: *Bus, id: Id, launcher: Id, detail: ?[]const u8, n
     if (e.agent.hooks == .live) return false;
     if (e.agent.pending == .launch_failed) return false;
     e.launched_by = launcher;
-    e.agent.pending = .launch_failed;
-    e.agent.handed = 0;
+    e.wait_recheck = false;
+    e.wait_identity_stale = false;
     e.agent.detail.set(detail);
     e.agent.note.set(note);
     e.agent.note_bytes = if (note) |n| n.len else 0;
     e.agent.since_ms = now_ms;
+    if (e.unhoused) return false;
+    e.agent.pending = .launch_failed;
+    e.agent.handed = 0;
     return true;
 }
 
@@ -3372,6 +3539,8 @@ pub fn noteStartupQuestion(self: *Bus, id: Id, said: ?[]const u8, launcher: ?Id,
     const asking = a.said_by == .screen and a.state == .awaiting_input;
     const text = said orelse {
         if (!asking) return false;
+        e.wait_recheck = false;
+        e.wait_identity_stale = false;
         a.said_by = .hooks;
         a.state = .idle;
         a.since_ms = now_ms;
@@ -3383,21 +3552,16 @@ pub fn noteStartupQuestion(self: *Bus, id: Id, said: ?[]const u8, launcher: ?Id,
         }
         return false;
     };
-    if (asking) return false;
+    const changed = !asking or !sameText(a.note.get(), text);
     a.said_by = .screen;
     a.state = .awaiting_input;
-    a.since_ms = now_ms;
-    a.last_event_ms = now_ms;
     a.detail.set("startup_question");
-    a.note.set(text);
+    observeWait(e, text, now_ms, changed);
 
     const watched = e.role == .watched and e.duty != .off;
     const by: ?Id = if (launcher) |l| (if (l != id and l != 0 and self.isSupervisor(l)) l else null) else null;
-    if (!watched and by == null) return false;
-    if (!watched) e.launched_by = by;
-    a.pending = .startup_question;
-    a.handed = 0;
-    return true;
+    if (!watched and by != null) e.launched_by = by;
+    return queueObservedWait(e, .startup_question, watched or by != null, changed);
 }
 
 /// The CLI a launch started in `id` is asking the person something before
@@ -3564,7 +3728,7 @@ pub fn considerAgents(self: *Bus, now_ms: u64) bool {
     while (it.next()) |kv| {
         const e = kv.value_ptr;
         const a = &e.agent;
-        if (a.hooks != .expected or a.expected_said) continue;
+        if (e.unhoused or a.hooks != .expected or a.expected_said) continue;
         const began = a.expected_ms orelse continue;
         if (now_ms -| began < hooks_expected_timeout_ms) continue;
 
@@ -3882,6 +4046,7 @@ pub fn supervisorCount(self: *const Bus) usize {
 /// in nobody's box. That is deliberate rather than overlooked: the two
 /// ways out are both one call -- `set_watch` to claim it, or `group_add`.
 fn hears(to: Id, id: Id, e: *const Entry, alone: bool, peers: Peers) bool {
+    if (e.unhoused) return false;
     if (e.watched_by) |owner| return owner == to;
     if (e.launched_by) |by| if (e.agent.pending == .launch_failed or e.agent.pending == .startup_question) return by == to;
     if (alone) return true;
@@ -3949,10 +4114,14 @@ pub fn deliveryRefused(self: *Bus, to: Id, peers: Peers) void {
     var it = self.entries.iterator();
     while (it.next()) |kv| {
         const e = kv.value_ptr;
-        const kind = e.agent.pending orelse continue;
-        if (!isWaiting(kind)) continue;
         if (!hears(to, kv.key_ptr.*, e, alone, peers)) continue;
-        e.agent.handed -|= 1;
+        if (e.link_offer) |offer| if (offer.to == to and offer.batch == minder.link_batch) {
+            e.link_offer = null;
+            if (e.link_pending != null) e.link_handed -|= 1;
+        };
+        if (e.agent.pending) |kind| if (isWaiting(kind)) {
+            e.agent.handed -|= 1;
+        };
     }
 }
 
@@ -3972,8 +4141,9 @@ pub fn deliveryRefused(self: *Bus, to: Id, peers: Peers) void {
 /// 0s ago` then `turn ended 60s ago`, into a supervisor that had read the
 /// first.
 ///
-/// Only what a hand-over has carried (its counters above zero): something
-/// that came into the box after the line was made is still to come.
+/// Only what a hand-over has carried: for links, the receipt must also
+/// name this exact batch. Something new or excluded from a fast line
+/// must not be acknowledged by that line.
 pub fn delivered(self: *Bus, to: Id, peers: Peers) void {
     const minder = self.entries.getPtr(to) orelse return;
     if (minder.role != .supervisor) return;
@@ -3998,10 +4168,11 @@ pub fn delivered(self: *Bus, to: Id, peers: Peers) void {
             e.agent.pending = null;
             e.agent.handed = 0;
         }
-        if (e.link_pending != null and e.link_handed > 0) {
+        if (e.link_offer) |offer| if (offer.to == to and offer.batch == minder.link_batch) {
             e.link_pending = null;
             e.link_handed = 0;
-        }
+            e.link_offer = null;
+        };
     }
 }
 
@@ -4018,6 +4189,7 @@ fn takeSome(self: *Bus, to: Id, now_ms: u64, buf: []u8, how: Take, peers: Peers,
 
     // Counted once, before the walk: `to` is one of them, so one means
     // there is nobody else an unclaimed terminal could belong to.
+    const link_batch = minder.link_batch +% 1;
     const alone = self.supervisorCount() <= 1;
 
     var listed: usize = 0;
@@ -4200,7 +4372,7 @@ fn takeSome(self: *Bus, to: Id, now_ms: u64, buf: []u8, how: Take, peers: Peers,
             if (listed < max_listed) {
                 const sep = if (listed == 0) " " else ", ";
                 const mark = w.end;
-                writeAgent(&w, sep, id, kind, e.agent, self.turns.get(id), now_ms, self.answer(id)) catch {
+                writeAgent(&w, sep, id, kind, e.agent, e.promptEventMs(), self.turns.get(id), now_ms, self.answer(id)) catch {
                     w.end = mark;
                     break;
                 };
@@ -4210,21 +4382,21 @@ fn takeSome(self: *Bus, to: Id, now_ms: u64, buf: []u8, how: Take, peers: Peers,
 
         // Its connection to Polter is gone while its program runs: see
         // `considerLinks`.
+        // Keep the last offered receipt until its synchronous refusal
+        // can roll it back. An unanswered, exhausted link is retired at
+        // the next scheduled pass instead of being offered a fourth time.
+        if (how == .hand_over and !only_waiting and e.link_handed >= max_hand_overs) {
+            e.link_pending = null;
+            e.link_handed = 0;
+            e.link_offer = null;
+        }
         if (!only_waiting or e.link_handed == 0) if (e.link_pending) |lost| {
             total += 1;
 
-            switch (how) {
-                .consume => {
-                    e.link_pending = null;
-                    e.link_handed = 0;
-                },
-                .hand_over => {
-                    e.link_handed +|= 1;
-                    if (e.link_handed >= max_hand_overs) {
-                        e.link_pending = null;
-                        e.link_handed = 0;
-                    }
-                },
+            if (how == .consume) {
+                e.link_pending = null;
+                e.link_handed = 0;
+                e.link_offer = null;
             }
 
             if (listed < max_listed) {
@@ -4238,6 +4410,10 @@ fn takeSome(self: *Bus, to: Id, now_ms: u64, buf: []u8, how: Take, peers: Peers,
                     break;
                 };
                 listed += 1;
+                if (how == .hand_over) {
+                    e.link_offer = .{ .to = to, .batch = link_batch };
+                    e.link_handed +|= 1;
+                }
             }
         };
     }
@@ -4281,6 +4457,9 @@ fn takeSome(self: *Bus, to: Id, now_ms: u64, buf: []u8, how: Take, peers: Peers,
     }
 
     if (total == 0) return null;
+    if (how == .hand_over) if (self.entries.getPtr(to)) |box| {
+        box.link_batch = link_batch;
+    };
     if (total > listed) {
         w.print(" (+{d} more)", .{total - listed}) catch {};
     }
@@ -4433,6 +4612,7 @@ fn writeAgent(
     id: Id,
     kind: AgentNotice,
     a: Agent,
+    prompt_event_ms: u64,
     turn: ?Turn,
     now_ms: u64,
     may: Answer,
@@ -4479,16 +4659,16 @@ fn writeAgent(
             switch (a.said_by) {
                 .title => try w.print(
                     "{s}0x{x:0>16} awaiting approval (title says so) [state_at_ms={d} event_at_ms={d} answer={s}]",
-                    .{ sep, id, a.since_ms, a.eventMs(), may.word() },
+                    .{ sep, id, a.since_ms, prompt_event_ms, may.word() },
                 ),
                 // A screen names no tool either; what it showed is the note.
                 .screen => try w.print(
                     "{s}0x{x:0>16} awaiting approval (screen says so) [state_at_ms={d} event_at_ms={d} answer={s}]",
-                    .{ sep, id, a.since_ms, a.eventMs(), may.word() },
+                    .{ sep, id, a.since_ms, prompt_event_ms, may.word() },
                 ),
                 .hooks => try w.print(
                     "{s}0x{x:0>16} awaiting approval {s} [state_at_ms={d} event_at_ms={d} answer={s}]",
-                    .{ sep, id, a.detail.get() orelse "(no tool name)", a.since_ms, a.eventMs(), may.word() },
+                    .{ sep, id, a.detail.get() orelse "(no tool name)", a.since_ms, prompt_event_ms, may.word() },
                 ),
             }
             // **A cut note says it was cut, and by how much** (task 1651):
@@ -9189,4 +9369,521 @@ test "1732: a CLI read through agentOf is still its name after the function that
     const cli = cliReadIn(&b, worker);
     scribbleStack();
     try testing.expectEqualStrings("claude-code", cli);
+}
+
+test "3572: closed worker ignores queued and new monitoring, undo restores watch" {
+    var b = try hookedBus();
+    defer b.deinit();
+    var buf: [255]u8 = undefined;
+    const t = b.config.calls_silent_after_ms;
+    b.noteCall(worker, 0);
+    try testing.expect(b.report(worker, quiet(60_000), 60_000));
+    try testing.expect(b.considerCalls(t));
+    try testing.expect(b.noteUnhoused(worker, true));
+    try testing.expect(b.drain(boss, t, &buf, .none) == null);
+    b.noteQuiet(worker, 60_000, t);
+    try testing.expectEqual(@as(u64, 0), b.quietMs(worker, t));
+    try testing.expect(!b.report(worker, quiet(60_000), t));
+    try testing.expect(!b.considerCalls(t * 2));
+    try testing.expect(b.drain(boss, t * 2, &buf, .none) == null);
+    try testing.expectEqual(Role.watched, b.roleOf(worker));
+    try testing.expect(b.noteUnhoused(worker, false));
+    try testing.expect(b.report(worker, quiet(60_000), t * 2));
+    try testing.expect(b.drain(boss, t * 2, &buf, .none) != null);
+    b.unregister(worker);
+    try testing.expect(!b.report(worker, quiet(60_000), t * 3));
+    try testing.expect(!b.considerCalls(t * 3));
+    try testing.expect(b.drain(boss, t * 3, &buf, .none) == null);
+}
+
+test "3572: undo restarts call clock without fabricating calls and rejects old screen epoch" {
+    var b = try hookedBus();
+    defer b.deinit();
+    const t = b.config.calls_silent_after_ms;
+    b.noteCall(worker, 10);
+    try testing.expect(b.acceptsMonitoring(worker, 0));
+    try testing.expect(b.noteUnhousedAt(worker, true, t));
+    try testing.expect(!b.acceptsMonitoring(worker, 0));
+    const restored = 10 * t;
+    try testing.expect(b.noteUnhousedAt(worker, false, restored));
+    try testing.expectEqual(@as(u64, 2), b.monitorEpoch(worker));
+    try testing.expect(!b.acceptsMonitoring(worker, 0));
+    try testing.expect(!b.acceptsMonitoring(worker, 1));
+    try testing.expect(b.acceptsMonitoring(worker, 2));
+    try testing.expectEqual(@as(?u64, restored - 10), b.callSilentMs(worker, restored));
+    try testing.expect(!b.considerCalls(restored + t - 1));
+    try testing.expect(b.considerCalls(restored + t));
+
+    // Closing somebody else did not restart this active worker's clock.
+    const other: Id = 0xabcd;
+    try b.watch(other, boss);
+    b.noteCall(other, restored);
+    try testing.expect(b.noteUnhousedAt(worker, true, restored + t));
+    try testing.expect(b.report(other, quiet(60_000), restored + t));
+    try testing.expect(b.considerCalls(restored + t));
+    try testing.expectEqual(@as(?u64, t), b.callSilentMs(other, restored + t));
+    b.unregister(worker);
+    try testing.expect(!b.acceptsMonitoring(worker, 2));
+}
+
+test "3572: closed launcher-only terminal records launch failure without enqueuing" {
+    var b = testBus();
+    defer b.deinit();
+    try b.addSupervisor(boss);
+    // No watch yet: the launcher route must have the same housing rule.
+    try testing.expect(b.noteUnhousedAt(worker, true, 100));
+    try testing.expectEqual(Role.none, b.roleOf(worker));
+    _ = try b.agentEvent(worker, hookEv(.hooks_expected), 110);
+    var failed = hookEv(.launch_failed);
+    failed.detail = "not_found";
+    try testing.expect(!try b.agentEvent(worker, failed, 120));
+    try testing.expectEqual(Hooks.none, b.agentOf(worker).hooks);
+    try testing.expect(!try b.tellLaunchFailed(worker, boss, "not_found", "no CLI", 120));
+    try testing.expectEqualStrings("not_found", b.agentOf(worker).detail.get().?);
+    try testing.expect(b.agentOf(worker).pending == null);
+    var buf: [255]u8 = undefined;
+    try testing.expect(b.drain(boss, 120, &buf, .none) == null);
+    try testing.expect(b.noteUnhousedAt(worker, false, 130));
+    try testing.expect(b.drain(boss, 130, &buf, .none) == null);
+    // The next real launch failure, once shown, is still eligible.
+    try testing.expect(try b.tellLaunchFailed(worker, boss, "not_found", null, 140));
+}
+
+test "3572: closed startup question remains real but never enters the box" {
+    var b = testBus();
+    defer b.deinit();
+    try b.addSupervisor(boss);
+    try testing.expect(b.noteUnhousedAt(worker, true, 100));
+    try testing.expect(!b.noteStartupQuestion(worker, "trust folder?", boss, 110));
+    try testing.expectEqual(AgentState.awaiting_input, b.agentOf(worker).state);
+    try testing.expectEqualStrings("startup_question", b.agentOf(worker).detail.get().?);
+    try testing.expect(b.agentOf(worker).pending == null);
+    try testing.expect(!b.hasFreshWaiting(boss, .none));
+    try testing.expect(!b.noteStartupQuestion(worker, null, boss, 120));
+    try testing.expectEqual(AgentState.idle, b.agentOf(worker).state);
+    try testing.expect(b.noteUnhousedAt(worker, false, 130));
+    try testing.expect(b.noteStartupQuestion(worker, "new question", boss, 140));
+    try testing.expect(b.hasFreshWaiting(boss, .none));
+}
+
+test "3572: hooks expectation matures while closed but is not consumed until undo" {
+    var b = try hookedBus();
+    defer b.deinit();
+    const due = hooks_expected_timeout_ms;
+    _ = try b.agentEvent(worker, hookEv(.hooks_expected), 0);
+    try testing.expect(b.noteUnhousedAt(worker, true, 1));
+    try testing.expect(!b.considerAgents(due));
+    try testing.expect(!b.agentOf(worker).expected_said);
+    try testing.expect(b.noteUnhousedAt(worker, false, due + 1));
+    try testing.expect(b.considerAgents(due + 1));
+    try testing.expectEqual(AgentNotice.hooks_silent, b.agentOf(worker).pending.?);
+    // Closing again before delivery must not silently consume this warning.
+    try testing.expect(b.noteUnhousedAt(worker, true, due + 2));
+    try testing.expect(!b.agentOf(worker).expected_said);
+    try testing.expect(b.noteUnhousedAt(worker, false, due + 3));
+    try testing.expect(b.considerAgents(due + 3));
+    var buf: [255]u8 = undefined;
+    try testing.expect(b.drain(boss, due + 3, &buf, .none) != null);
+    // A delivered warning is not repeated just because its pane was restored.
+    try testing.expect(b.noteUnhousedAt(worker, true, due + 4));
+    try testing.expect(b.noteUnhousedAt(worker, false, due + 5));
+    try testing.expect(!b.considerAgents(due + 5));
+}
+
+test "3572: sampling confirmation belongs only to the current housed generation" {
+    var b = try hookedBus();
+    defer b.deinit();
+    b.noteSamplingAt(worker, true, 0, 10);
+    try testing.expectEqual(Sampling.running, b.samplingOf(worker).?);
+    try testing.expect(b.noteUnhousedAt(worker, true, 20));
+    try testing.expectEqual(@as(?Sampling, null), b.samplingOf(worker));
+    b.noteSamplingAt(worker, false, 0, 30);
+    try testing.expectEqual(@as(?Sampling, null), b.get(worker).?.sampling);
+    try testing.expectEqual(@as(?u64, null), b.get(worker).?.sampling_failed_ms);
+    try testing.expect(!b.observed(worker));
+    try testing.expect(b.noteUnhousedAt(worker, false, 40));
+    try testing.expectEqual(Sampling.starting, b.samplingOf(worker).?);
+    b.noteSamplingAt(worker, true, 0, 50);
+    b.noteSamplingAt(worker, false, 1, 51);
+    try testing.expectEqual(Sampling.starting, b.samplingOf(worker).?);
+    b.noteSamplingAt(worker, false, 2, 60);
+    try testing.expectEqual(Sampling.failed, b.samplingOf(worker).?);
+    try testing.expectEqual(@as(?u64, 60), b.get(worker).?.sampling_failed_ms);
+    b.noteSamplingAt(worker, true, 2, 70);
+    try testing.expectEqual(Sampling.running, b.samplingOf(worker).?);
+    try testing.expectEqual(@as(?u64, null), b.get(worker).?.sampling_failed_ms);
+}
+
+test "3572: housing clears each of the four notice slots and counters independently" {
+    var b = try hookedBus();
+    defer b.deinit();
+    const e = b.entries.getPtr(worker).?;
+    // Seed independently: quiet may be explained by the agent's wait at
+    // delivery, so testing only the empty output would miss its slot.
+    e.pending = .quiescent;
+    e.handed_over = 1;
+    e.silent_pending = true;
+    e.silent_handed = 2;
+    e.agent.pending = .awaiting_approval;
+    e.agent.handed = 1;
+    const loss: LinkLost = .{ .at_ms = 10, .program = .{ .pid = 77, .started = 1 } };
+    e.link_pending = loss;
+    e.link_handed = 2;
+    e.link_offer = .{ .to = boss, .batch = 1 };
+    e.link_lost = loss;
+    e.link_said = true;
+    try testing.expect(b.noteUnhousedAt(worker, true, 20));
+    const closed = b.get(worker).?;
+    try testing.expect(closed.pending == null);
+    try testing.expectEqual(@as(u8, 0), closed.handed_over);
+    try testing.expect(!closed.silent_pending);
+    try testing.expectEqual(@as(u8, 0), closed.silent_handed);
+    try testing.expect(closed.agent.pending == null);
+    try testing.expectEqual(@as(u8, 0), closed.agent.handed);
+    try testing.expect(closed.link_pending == null);
+    try testing.expectEqual(@as(u8, 0), closed.link_handed);
+    try testing.expect(closed.link_offer == null);
+    try testing.expect(closed.link_lost != null);
+    try testing.expect(!closed.link_said);
+    try testing.expect(closed.wait_recheck);
+    try testing.expect(b.noteUnhousedAt(worker, false, 30));
+    var buf: [255]u8 = undefined;
+    try testing.expect(b.drain(boss, 30, &buf, .none) == null);
+    try testing.expect(!b.hasFreshWaiting(boss, .none));
+}
+
+test "3572: link refusal retries independently and closure requires a new run check" {
+    var b = try hookedBus();
+    defer b.deinit();
+    var buf: [255]u8 = undefined;
+    b.noteAgentHere(worker, true, .{ .pid = 77, .started = 1 }, 100);
+    b.noteAgentHere(worker, false, null, 200);
+    const due = 200 + link_grace_ms;
+    try testing.expect(b.considerLinks(due, &alive_ctx, aliveYes));
+    _ = b.drainIfDue(boss, due, &buf, .none) orelse return error.MissingLinkNotice;
+    try testing.expect(!b.hasFreshWaiting(boss, .none));
+    b.deliveryRefused(boss, .none);
+    try testing.expect(b.hasFreshWaiting(boss, .none));
+    _ = b.drainIfDue(boss, due + 1, &buf, .none) orelse return error.MissingRetry;
+    try testing.expect(b.noteUnhousedAt(worker, true, due + 2));
+    try testing.expect(!b.considerLinks(due + 3, &alive_ctx, aliveYes));
+    try testing.expect(b.noteUnhousedAt(worker, false, due + 4));
+    try testing.expect(!b.hasFreshWaiting(boss, .none));
+    try testing.expect(b.considerLinks(due + 5, &alive_ctx, aliveYes));
+    _ = b.drainIfDue(boss, due + 5, &buf, .none) orelse return error.MissingRecheck;
+    b.delivered(boss, .none);
+    try testing.expect(!b.considerLinks(due + 6, &alive_ctx, aliveYes));
+    try testing.expect(b.noteUnhousedAt(worker, true, due + 7));
+    _ = b.considerLinks(due + 8, &alive_ctx, aliveNo);
+    try testing.expect(b.noteUnhousedAt(worker, false, due + 9));
+    try testing.expect(!b.considerLinks(due + 10, &alive_ctx, aliveNo));
+    try testing.expect(!b.hasFreshWaiting(boss, .none));
+}
+
+test "3572: persistent startup wait needs fresh observation after undo" {
+    var b = testBus();
+    defer b.deinit();
+    try b.addSupervisor(boss);
+    try testing.expect(b.noteUnhousedAt(worker, true, 100));
+    try testing.expect(!b.noteStartupQuestion(worker, "trust folder?", boss, 110));
+    try testing.expect(b.noteUnhousedAt(worker, false, 120));
+    try testing.expect(b.agentOf(worker).pending == null);
+    try testing.expect(!b.hasFreshWaiting(boss, .none));
+    try testing.expect(b.noteStartupQuestion(worker, "trust folder?", boss, 130));
+    try testing.expectEqual(@as(u64, 110), b.agentOf(worker).since_ms);
+    try testing.expect(b.hasFreshWaiting(boss, .none));
+    try testing.expect(!b.noteStartupQuestion(worker, "trust folder?", boss, 140));
+    try testing.expect(!b.noteStartupQuestion(worker, null, boss, 150));
+    try testing.expect(!b.hasFreshWaiting(boss, .none));
+}
+
+test "3572: persistent agent wait needs fresh hook observation after undo" {
+    var b = try hookedBus();
+    defer b.deinit();
+    var ask = hookEv(.awaiting_approval);
+    ask.detail = "Bash";
+    try testing.expect(try b.agentEvent(worker, ask, 100));
+    try testing.expect(b.noteUnhousedAt(worker, true, 110));
+    try testing.expect(!try b.agentEvent(worker, ask, 120));
+    try testing.expect(b.noteUnhousedAt(worker, false, 130));
+    try testing.expect(b.agentOf(worker).pending == null);
+    try testing.expect(try b.agentEvent(worker, ask, 140));
+    try testing.expectEqual(@as(u64, 100), b.agentOf(worker).since_ms);
+    try testing.expect(!try b.agentEvent(worker, ask, 150));
+    try testing.expect(b.noteUnhousedAt(worker, true, 160));
+    _ = try b.agentEvent(worker, hookEv(.turn_started), 170);
+    try testing.expect(b.noteUnhousedAt(worker, false, 180));
+    try testing.expect(!b.hasFreshWaiting(boss, .none));
+    try testing.expect(!b.get(worker).?.wait_recheck);
+}
+
+test "3572: already delivered agent wait is not replayed just for undo" {
+    var b = try hookedBus();
+    defer b.deinit();
+    var ask = hookEv(.awaiting_approval);
+    ask.detail = "Bash";
+    try testing.expect(try b.agentEvent(worker, ask, 100));
+    var buf: [255]u8 = undefined;
+    _ = b.drain(boss, 110, &buf, .none) orelse return error.MissingWait;
+    try testing.expect(b.noteUnhousedAt(worker, true, 120));
+    try testing.expect(b.noteUnhousedAt(worker, false, 130));
+    try testing.expect(!try b.agentEvent(worker, ask, 140));
+    try testing.expect(!b.hasFreshWaiting(boss, .none));
+}
+
+test "3572: title wait rechecks only new evidence after undo" {
+    var b = try hookedBus();
+    defer b.deinit();
+    try testing.expect(try b.noteTitle(worker, "codex", codex_wait, 100));
+    try testing.expect(b.noteUnhousedAt(worker, true, 110));
+    try testing.expect(!try b.noteTitle(worker, "codex", codex_wait, 120));
+    try testing.expect(b.noteUnhousedAt(worker, false, 130));
+    try testing.expect(!b.hasFreshWaiting(boss, .none));
+    try testing.expect(try b.noteTitle(worker, "codex", codex_wait, 140));
+    try testing.expect(!try b.noteTitle(worker, "codex", codex_wait, 150));
+    try testing.expect(!try b.noteTitle(worker, null, "ordinary title", 160));
+    try testing.expect(!b.hasFreshWaiting(boss, .none));
+}
+
+test "3572: screen reobservation renews prompt identity and replaces changed text" {
+    var b = try hookedBus();
+    defer b.deinit();
+    _ = try b.agentEvent(worker, agyEv(.turn_started), 10);
+    var tool = agyEv(.tool_started);
+    tool.detail = "run_command";
+    _ = try b.agentEvent(worker, tool, 20);
+    try testing.expect(b.noteScreenApproval(worker, "Allow first command?", 30));
+    try testing.expect(b.promptStanding(worker, 30, 30, 30, null));
+    try testing.expect(b.noteUnhousedAt(worker, true, 40));
+    try testing.expect(b.noteUnhousedAt(worker, false, 50));
+    try testing.expect(!b.promptStanding(worker, 30, 30, 50, null));
+    try testing.expect(b.noteScreenApproval(worker, "Allow first command?", 60));
+    try testing.expectEqual(@as(u64, 30), b.agentOf(worker).since_ms);
+    try testing.expectEqual(@as(u64, 60), b.agentOf(worker).eventMs());
+    try testing.expect(!b.promptStanding(worker, 30, 30, 60, null));
+    try testing.expect(b.promptStanding(worker, 30, 60, 60, null));
+    try testing.expect(b.noteScreenApproval(worker, "Allow second command?", 70));
+    try testing.expectEqual(@as(u64, 70), b.agentOf(worker).since_ms);
+    try testing.expectEqualStrings("Allow second command?", b.agentOf(worker).note.get().?);
+    try testing.expect(!b.promptStanding(worker, 30, 60, 70, null));
+    try testing.expect(b.promptStanding(worker, 70, 70, 70, null));
+    var buf: [255]u8 = undefined;
+    const line = b.drain(boss, 70, &buf, .none) orelse return error.MissingNewQuestion;
+    try testing.expect(std.mem.indexOf(u8, line, "Allow second command?") != null);
+}
+
+test "3572: startup reobservation preserves same since but changed question starts a new one" {
+    var b = testBus();
+    defer b.deinit();
+    try b.addSupervisor(boss);
+    try testing.expect(b.noteUnhousedAt(worker, true, 10));
+    try testing.expect(!b.noteStartupQuestion(worker, "trust folder?", boss, 20));
+    try testing.expect(b.noteUnhousedAt(worker, false, 30));
+    try testing.expect(b.noteStartupQuestion(worker, "trust folder?", boss, 40));
+    try testing.expectEqual(@as(u64, 20), b.agentOf(worker).since_ms);
+    try testing.expectEqual(@as(u64, 40), b.agentOf(worker).eventMs());
+    try testing.expectEqualStrings("trust folder?", b.agentOf(worker).note.get().?);
+    var buf: [255]u8 = undefined;
+    const first = b.drain(boss, 40, &buf, .none) orelse return error.MissingRestoredQuestion;
+    try testing.expect(std.mem.indexOf(u8, first, "waiting for the person") != null);
+    try testing.expect(std.mem.indexOf(u8, first, "trust folder?") == null);
+    try testing.expect(!b.noteStartupQuestion(worker, "trust folder?", boss, 45));
+    try testing.expect(b.drain(boss, 45, &buf, .none) == null);
+
+    try testing.expect(b.noteStartupQuestion(worker, "use this API key?", boss, 50));
+    try testing.expectEqual(@as(u64, 50), b.agentOf(worker).since_ms);
+    try testing.expectEqual(@as(u64, 50), b.agentOf(worker).eventMs());
+    try testing.expectEqualStrings("use this API key?", b.agentOf(worker).note.get().?);
+    try testing.expect(b.hasFreshWaiting(boss, .none));
+    const line = b.drain(boss, 50, &buf, .none) orelse return error.MissingNewQuestion;
+    try testing.expect(std.mem.indexOf(u8, line, "waiting for the person") != null);
+    // #3170: the actual text is state, not injected notification text.
+    // Quoting it can make the recipient detect its own echo as a startup box.
+    try testing.expect(std.mem.indexOf(u8, line, "use this API key?") == null);
+    try testing.expect(std.mem.indexOf(u8, line, "trust folder?") == null);
+    try testing.expect(!b.noteStartupQuestion(worker, "use this API key?", boss, 55));
+    try testing.expect(b.drain(boss, 55, &buf, .none) == null);
+}
+
+test "3572: title blink refreshes actual text without replacing since but changed title does" {
+    var b = try hookedBus();
+    defer b.deinit();
+    try testing.expect(try b.noteTitle(worker, "codex", codex_wait, 10));
+    try testing.expect(b.noteUnhousedAt(worker, true, 20));
+    try testing.expect(b.noteUnhousedAt(worker, false, 30));
+    try testing.expect(!b.promptStanding(worker, 10, 10, 30, null));
+    try testing.expect(try b.noteTitle(worker, "codex", codex_blink, 40));
+    try testing.expectEqualStrings(codex_blink, b.agentOf(worker).note.get().?);
+    try testing.expectEqual(@as(u64, 10), b.agentOf(worker).since_ms);
+    try testing.expectEqual(@as(u64, 40), b.agentOf(worker).eventMs());
+    try testing.expect(!b.promptStanding(worker, 10, 10, 40, null));
+    try testing.expect(b.promptStanding(worker, 10, 40, 40, null));
+    try testing.expect(!try b.noteTitle(worker, "codex", codex_wait, 50));
+    try testing.expectEqualStrings(codex_wait, b.agentOf(worker).note.get().?);
+    try testing.expect(b.promptStanding(worker, 10, 40, 50, null));
+    const next = "[ ! ] Action Required | different prompt";
+    try testing.expect(try b.noteTitle(worker, "codex", next, 60));
+    try testing.expectEqualStrings(next, b.agentOf(worker).note.get().?);
+    try testing.expectEqual(@as(u64, 60), b.agentOf(worker).since_ms);
+    try testing.expect(!b.promptStanding(worker, 10, 40, 60, null));
+}
+
+test "3572: hook events are arrival ordered and live hooks outrank later title evidence" {
+    var b = try hookedBus();
+    defer b.deinit();
+    var ask = hookEv(.awaiting_approval);
+    ask.detail = "Bash";
+    try testing.expect(try b.agentEvent(worker, ask, 100));
+    try testing.expect(b.noteUnhousedAt(worker, true, 110));
+    try testing.expect(b.noteUnhousedAt(worker, false, 120));
+    try testing.expect(!b.promptStanding(worker, 100, 100, 120, null));
+    // No source epoch in hook protocol: the next received event is real
+    // input, stamped at arrival, even if it was emitted earlier.
+    try testing.expect(try b.agentEvent(worker, ask, 130));
+    try testing.expectEqual(@as(u64, 100), b.agentOf(worker).since_ms);
+    try testing.expectEqual(@as(u64, 130), b.agentOf(worker).eventMs());
+    try testing.expect(!try b.noteTitle(worker, "codex", codex_wait, 140));
+    try testing.expectEqual(SaidBy.hooks, b.agentOf(worker).said_by);
+    try testing.expectEqualStrings("Bash", b.agentOf(worker).detail.get().?);
+    try testing.expectEqual(@as(u64, 130), b.agentOf(worker).eventMs());
+}
+
+test "3572: refusing fast agent box does not revive link excluded from that handover" {
+    var b = try hookedBus();
+    defer b.deinit();
+    var buf: [255]u8 = undefined;
+    b.noteAgentHere(worker, true, .{ .pid = 77, .started = 1 }, 100);
+    b.noteAgentHere(worker, false, null, 200);
+    const due = 200 + link_grace_ms;
+    try testing.expect(b.considerLinks(due, &alive_ctx, aliveYes));
+    const link = b.drainIfDue(boss, due, &buf, .none) orelse return error.MissingFirstLink;
+    try testing.expect(std.mem.indexOf(u8, link, "lost its Polter connection") != null);
+    try testing.expectEqual(@as(u8, 1), b.get(worker).?.link_handed);
+
+    // Same entry now has a fresh agent wait; the fast box deliberately
+    // excludes its already-handed link. Refusing the fast line must not
+    // undo the first line's count. Nor may successful fast delivery
+    // consume that unrelated old link.
+    var ask = hookEv(.awaiting_approval);
+    ask.detail = "Bash";
+    try testing.expect(try b.agentEvent(worker, ask, due + 1));
+    const fast = b.drainIfDue(boss, due + 1, &buf, .none) orelse return error.MissingFast;
+    try testing.expect(std.mem.indexOf(u8, fast, "awaiting approval") != null);
+    try testing.expect(std.mem.indexOf(u8, fast, "lost its Polter connection") == null);
+    b.deliveryRefused(boss, .none);
+    try testing.expectEqual(@as(u8, 1), b.get(worker).?.link_handed);
+    try testing.expectEqual(@as(u8, 0), b.agentOf(worker).handed);
+    const retry = b.drainIfDue(boss, due + 2, &buf, .none) orelse return error.MissingRetry;
+    try testing.expect(std.mem.indexOf(u8, retry, "lost its Polter connection") == null);
+    b.delivered(boss, .none);
+    try testing.expect(b.get(worker).?.link_pending != null);
+    try testing.expectEqual(@as(u8, 1), b.get(worker).?.link_handed);
+    // A fresh link in another slot really was carried by the next fast
+    // box: only its receipt is rolled back, even with the old link waiting.
+    const other: Id = 0x3333;
+    try b.watch(other, boss);
+    b.noteAgentHere(other, true, .{ .pid = 88, .started = 1 }, due + 3);
+    b.noteAgentHere(other, false, null, due + 4);
+    const next = due + 4 + link_grace_ms;
+    try testing.expect(b.considerLinks(next, &alive_ctx, aliveYes));
+    const new_link = b.drainIfDue(boss, next, &buf, .none) orelse return error.MissingSecondLink;
+    try testing.expect(std.mem.indexOf(u8, new_link, "pid 88") != null);
+    try testing.expect(std.mem.indexOf(u8, new_link, "pid 77") == null);
+    b.deliveryRefused(boss, .none);
+    try testing.expectEqual(@as(u8, 1), b.get(worker).?.link_handed);
+    try testing.expectEqual(@as(u8, 0), b.get(other).?.link_handed);
+    try testing.expect(b.hasFreshWaiting(boss, .none));
+}
+
+test "3572: prompt revalidation in the same millisecond still changes its identity" {
+    var b = try hookedBus();
+    defer b.deinit();
+    try testing.expect(try b.noteTitle(worker, "codex", codex_wait, 100));
+    try testing.expect(b.noteUnhousedAt(worker, true, 100));
+    try testing.expect(b.noteUnhousedAt(worker, false, 100));
+    try testing.expect(try b.noteTitle(worker, "codex", codex_blink, 100));
+    try testing.expectEqual(@as(u64, 100), b.agentOf(worker).since_ms);
+    try testing.expect(!b.promptStanding(worker, 100, 100, 100, null));
+    try testing.expect(b.promptStanding(worker, 100, b.promptEventAt(worker).?, 101, null));
+}
+
+test "3572: actual refusal on last scheduled link attempt still rolls back that attempt" {
+    var b = try hookedBus();
+    defer b.deinit();
+    var buf: [255]u8 = undefined;
+    b.noteAgentHere(worker, true, .{ .pid = 77, .started = 1 }, 100);
+    b.noteAgentHere(worker, false, null, 200);
+    const due = 200 + link_grace_ms;
+    try testing.expect(b.considerLinks(due, &alive_ctx, aliveYes));
+    const interval = b.config.notice_interval_ms;
+    _ = b.drainIfDue(boss, due, &buf, .none) orelse return error.MissingLink;
+    _ = b.drainIfDue(boss, due + interval, &buf, .none) orelse return error.MissingSecond;
+    _ = b.drainIfDue(boss, due + 2 * interval, &buf, .none) orelse return error.MissingLast;
+    try testing.expectEqual(@as(u8, max_hand_overs), b.get(worker).?.link_handed);
+    b.deliveryRefused(boss, .none);
+    try testing.expectEqual(@as(u8, max_hand_overs - 1), b.get(worker).?.link_handed);
+    try testing.expect(b.get(worker).?.link_pending != null);
+    _ = b.drainIfDue(boss, due + 3 * interval, &buf, .none) orelse return error.MissingRetriedLast;
+    try testing.expect(b.drainIfDue(boss, due + 4 * interval, &buf, .none) == null);
+}
+
+test "3572: same-millisecond hidden hook never rewinds prompt identity or advances the arrival clock" {
+    var b = try hookedBus();
+    defer b.deinit();
+    const now: u64 = 100;
+    var ask = hookEv(.awaiting_approval);
+    ask.detail = "Bash";
+    try testing.expect(try b.agentEvent(worker, ask, now));
+    const first = b.promptEventAt(worker).?;
+    try testing.expect(b.promptStanding(worker, now, first, now, null));
+
+    // A repeated wait in the very same millisecond has a distinct token
+    // but not a fabricated later event time.
+    try testing.expect(!try b.agentEvent(worker, ask, now));
+    const second = b.promptEventAt(worker).?;
+    try testing.expect(second > first);
+    try testing.expectEqual(@as(?u64, now), b.agentOf(worker).last_event_ms);
+    try testing.expect(!b.promptStanding(worker, now, first, now, null));
+    try testing.expect(b.promptStanding(worker, now, second, now, null));
+
+    // Hidden hook arrivals are still real state, never usable prompts.
+    try testing.expect(b.noteUnhousedAt(worker, true, now));
+    try testing.expect(!try b.agentEvent(worker, ask, now));
+    const hidden1 = b.promptEventAt(worker).?;
+    try testing.expect(hidden1 > second);
+    try testing.expect(!try b.agentEvent(worker, ask, now));
+    const hidden2 = b.promptEventAt(worker).?;
+    try testing.expect(hidden2 > hidden1);
+    try testing.expectEqual(@as(?u64, now), b.agentOf(worker).last_event_ms);
+    try testing.expect(!b.promptStanding(worker, now, hidden2, now, null));
+    try testing.expect(b.noteUnhousedAt(worker, false, now));
+    try testing.expect(!b.promptStanding(worker, now, second, now, null));
+    try testing.expect(!b.promptStanding(worker, now, hidden2, now, null));
+
+    // The next arrival can re-confirm that wait; no previously published
+    // token (including one from the hidden interval) is accepted now.
+    try testing.expect(try b.agentEvent(worker, ask, now));
+    const current = b.promptEventAt(worker).?;
+    try testing.expect(current > hidden2);
+    try testing.expectEqual(now, b.agentOf(worker).since_ms);
+    try testing.expectEqual(@as(?u64, now), b.agentOf(worker).last_event_ms);
+    try testing.expectEqual(now, b.agentOf(worker).eventMs());
+    try testing.expectEqual(@as(?u64, now), b.facts(worker, now, .none).last_event_ms);
+    for ([_]u64{ first, second, hidden1, hidden2 }) |old| try testing.expect(!b.promptStanding(worker, now, old, now, null));
+    try testing.expect(b.promptStanding(worker, now, current, now, null));
+
+    // The production notice exposes the token, not the real arrival clock.
+    var buf: [255]u8 = undefined;
+    const line = b.drain(boss, now, &buf, .none) orelse return error.MissingRestoredNotice;
+    var expected_buf: [64]u8 = undefined;
+    const expected = try std.fmt.bufPrint(&expected_buf, "state_at_ms=100 event_at_ms={d}", .{current});
+    try testing.expect(std.mem.indexOf(u8, line, expected) != null);
+
+    // A further repeat cannot bring back the restored token either.
+    try testing.expect(!try b.agentEvent(worker, ask, now));
+    const latest = b.promptEventAt(worker).?;
+    try testing.expect(latest > current);
+    try testing.expect(!b.promptStanding(worker, now, current, now, null));
+    try testing.expect(b.promptStanding(worker, now, latest, now, null));
+    try testing.expectEqual(@as(?u64, now), b.agentOf(worker).last_event_ms);
 }

@@ -256,9 +256,10 @@ const TableGroup = struct {
 
 const Polter = struct {
     total_mib: u64,
-    /// **The whole tree Polter is responsible for**, MiB: its own process
-    /// plus every terminal's tree, which is what the system charges to it
-    /// (task 3012; `Overall.treeMib`). **Not `total_mib`**, which is
+    /// **The live observed tree**, MiB: its own process plus each housed
+    /// terminal's tree. Processes retained for undo may still use OS memory
+    /// but are not live pane readings (task 3572; `Overall.treeMib`).
+    /// **Not `total_mib`**, which is
     /// Polter's own rows. Converted by the same whole-MiB rule as every
     /// other number here.
     ///
@@ -982,7 +983,7 @@ fn chatRow(overall: *const Overall, group: []const u8) ?u8 {
     var i: usize = 0;
     while (i < overall.tracked) : (i += 1) {
         const t = overall.slotAt(@intCast(i));
-        if (!t.used or t.kind != .chat) continue;
+        if (!t.used or !t.alive or t.kind != .chat) continue;
         if (std.mem.eql(u8, t.groupName(), group)) return @intCast(i);
     }
     return null;
@@ -2188,4 +2189,43 @@ test "3179: core supplies ascending and descending sibling orders without changi
     try testing.expectEqualSlices(u32, &.{ 12, 11 }, plans[4].children[0].order); // child name asc
     try testing.expectEqual(@as(u32, 11), rows[1].children[0].pid);
     try testing.expectEqual(@as(u32, 3), rows[0].pid); // legacy wire order is untouched
+}
+
+test "3572: dead chat stays historical but group own and live tree only count current chat" {
+    var overall = try Overall.create(testing.allocator);
+    defer overall.destroy();
+    var live: Overall.LivePanes = .{};
+    defer live.deinit(testing.allocator);
+    const start: i64 = 1_700_000_000_000;
+    const main: Overall.PaneReading = .{ .id = 0, .root_pid = 1, .mem = 100 * mib };
+    var old = Overall.PaneReading.named(2, .chat, "g", 200 * mib, 2);
+    old.root_pid = 20;
+    try live.replace(testing.allocator, &.{old});
+    overall.sample(.{ .now_ms = start, .start_ms = start, .main = main, .panes = &.{old} });
+    live.paneGone(overall, 2, start + 1);
+
+    var scratch = Scratch.init();
+    defer scratch.deinit();
+    const facts: []const GroupFacts = &.{.{ .group = "g" }};
+    const closed = try scratch.parse(try scratch.reply(overall, .{ .now_ms = start + 1, .offset_ms = 0, .groups = facts }));
+    const closed_group = (try arr(closed, "groups"))[0].object;
+    const own = try obj(closed_group, "own");
+    try testing.expectEqual(@as(i64, 0), try num(own, "chat_mib"));
+    try testing.expect(own.get("chat_pid").? == .null);
+    try testing.expectEqual(@as(i64, 100), try num(try obj(closed, "polter"), "tree_mib"));
+    const dead = for (try arr(try obj(closed, "polter"), "processes")) |p| {
+        if (std.mem.eql(u8, try str(p.object, "kind"), "chat")) break p.object;
+    } else return error.NoHistoricalChat;
+    try testing.expect(!try flag(dead, "alive"));
+    try testing.expectEqual(@as(i64, 200), try num(dead, "mem_mib"));
+
+    var fresh = Overall.PaneReading.named(3, .chat, "g", 300 * mib, 3);
+    fresh.root_pid = 30;
+    try live.replace(testing.allocator, &.{fresh});
+    overall.sample(.{ .now_ms = start + 2, .start_ms = start, .main = main, .panes = &.{fresh} });
+    const restored = try scratch.parse(try scratch.reply(overall, .{ .now_ms = start + 2, .offset_ms = 0, .groups = facts }));
+    const current_own = try obj((try arr(restored, "groups"))[0].object, "own");
+    try testing.expectEqual(@as(i64, 300), try num(current_own, "chat_mib"));
+    try testing.expectEqual(@as(i64, 30), try num(current_own, "chat_pid"));
+    try testing.expectEqual(@as(i64, 400), try num(try obj(restored, "polter"), "tree_mib"));
 }
