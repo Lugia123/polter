@@ -13,7 +13,7 @@ export function binding({ worker, task, intent, session }) {
   require(typeof session === 'string' && label.test(session), '会话标签不合法');
   return { worker, task, intent, session };
 }
-function body(value) {
+export function body(value) {
   require(typeof value === 'string' && value.trim() && value.length <= MAX_TEXT &&
     !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/u.test(value), '正文为空、超限或含控制字符');
   return value;

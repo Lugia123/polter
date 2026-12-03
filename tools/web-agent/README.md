@@ -30,6 +30,44 @@ Exported/copied material is outside the page's memory lifecycle. Unsaved
 drafts disappear on refresh. Use one workspace tab at a time; saving replaces
 the prior snapshot. P1 remains a separate synthetic demo and fixed probe.
 
+## #3614: detached offline review/design record contract
+
+The extension source module `src/text-record.js` is an independent pure-data
+contract, not wired to an extension page, model, CLI, or transport. It reuses
+P2's worker/task/intent/session and text validation and 20-record / 32,000
+UTF-16 code-unit limits; P2 and the P3 fixed probe remain unchanged in behavior.
+The user wants unattended operation; it is **not implemented**. Gemini Web is
+the first and only recognized service ID (`gemini-web`). Explicit future
+service IDs would require a reviewed metadata allowlist change, not a URL or
+adapter configuration. `claude-code`, `codex` and `opencode` are compatibility
+target labels only; no actual compatibility is asserted.
+
+`recordDraft(records, input, now)` validates exactly service, cliTarget,
+worker, task, intent, session, request and text. Request IDs are unique in the
+bounded caller-owned ledger even across different workers/services; a new
+request must use a new ID. A draft means a local text record, not a send.
+`recordOutcome(records, input, now)` requires the exact same identity plus
+phase and only the corresponding payload: text for complete, reason for
+failed (invalid_result/unavailable/other), neither for cancelled. Each draft
+may transition once, with nondecreasing explicitly supplied integer time;
+late/repeated outcomes, wrong relationships, unknown fields (including tools,
+commands, hidden instructions), invalid text and over-limit inputs fail
+without changing the input. Both calls return only metadata, never bodies;
+no storage or automatic transfer occurs. Records are local assertions, not
+authenticated identities, proof of model provenance or actual execution.
+The API accepts ordinary plain data objects, not untrusted JS code or proxies;
+text is inert, not a command, and no semantic safety or confidentiality
+classification of free-form prose is claimed. No retry/dispatch logic.
+
+Test handoff (in poltertest, disposable copy): run
+`taskpolicy -b nice -n 19 node --test --test-name-pattern=zz-nothing tests/text-record.test.js`
+then `taskpolicy -b nice -n 19 node --test tests/text-record.test.js` from
+tools/web-agent. Negative control: replace only the
+`identity.every(key => records[index][key] === input[key])` condition with
+`true`; filter `text contract mismatch` must fail at the missing-exception
+assertion. Restore before positive suite and pack verification. No real
+browser/model/CLI, account, native host or network is required or exercised.
+
 ## Plugin mechanism and limits
 
 - `plugins/web-agent/plugin.json` follows the page-plugin schema. Today
@@ -105,8 +143,8 @@ the prior snapshot. P1 remains a separate synthetic demo and fixed probe.
 
 ## Resource artifact and manual loading
 
-`plugins/web-agent/PACKAGED.json` is the SHA-256 manifest for exactly 28
-resource files, plus the manifest itself (29 files). `pack.py` has the
+`plugins/web-agent/PACKAGED.json` is the SHA-256 manifest for exactly 29
+resource files, plus the manifest itself (30 files). `pack.py` has the
 literal allowlist and rejects extra/missing files/directories, symlinks,
 manifest tampering and payload tampering. The host is **source only**:
 reviewed fixed one-frame Zig implementation, and the inert manifest template.
@@ -298,9 +336,9 @@ taskpolicy -b nice -n 19 python3 tools/every-shipped-plugin-string-has-chinese.p
 taskpolicy -b nice -n 19 python3 tools/the-files-a-plugin-names-can-be-started.py
 ```
 Standalone host test target covers only the fixed host, not the core. It has
-25 declared tests, JS has 89 declared tests (77 P1 + 12 P2), Python has 14 declared tests (7 direct + 7 actual CLI subprocesses),
+25 declared tests, JS has 96 declared tests (77 P1 + 12 P2 + 7 offline contract), Python has 14 declared tests (7 direct + 7 actual CLI subprocesses),
 core filter 3565 adds two declared tests. These are static counts only.
-Node no-match may count each test file (10), not actual subtests.
+Node no-match may count each test file (11), not actual subtests.
 
 Existing generic regression filters to run individually against the same
 baseline (`zig build test` via watchdog, -j4, --summary all):
