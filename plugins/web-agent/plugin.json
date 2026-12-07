@@ -2,7 +2,7 @@
   "key": "web-agent",
   "name": "Web Agent (manual handoff preview)",
   "version": "0.1.0",
-  "description": "Local manual handoff and separate offline synthetic preview. Disabled by default; no resident process, site access, browser installation, or CLI connection. See the Page tab for manual loading instructions.",
+  "description": "Local manual handoff and separate offline synthetic preview. Disabled by default; no resident process, automatic site access, browser installation, or CLI connection. Separately loaded extension allows a user-clicked official Gemini page marker only; no model connection. See the Page tab for manual loading instructions.",
   "wants": {"events": [], "calls": [], "groups": [], "network": false, "exec": []},
   "preview": {
     "extensions": [".polter-web-agent-preview"],

@@ -44,7 +44,7 @@ export const SYNTHETIC_FIXTURES = Object.freeze([
       '本地测试计划（A2 骨架）：',
       '- 正控：A/B 独立状态、人工确认后显示/移除状态头；',
       '- 负控：未确认动作被拒绝、过期/解绑/断连后不能显示状态头；',
-      '- 静态审计：manifest 无站点权限、无内容脚本、无网络 API。',
+      '- 静态审计：manifest 无永久站点权限、无内容脚本、无网络 API。',
     ].join('\n'),
   }),
 ]);

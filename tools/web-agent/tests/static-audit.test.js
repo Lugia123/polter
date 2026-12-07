@@ -61,9 +61,32 @@ function filesMatching(pattern) {
   return relative(runtimeFiles.filter((file) => pattern.test(readFileSync(file, 'utf8'))));
 }
 
+// Keep allowlisted paths in the same platform syntax as path.relative.
+function assertMarkerFileAllowlist(matches, paths = path) {
+  const marker = paths.join('src', 'page-marker.js');
+  const probe = paths.join('src', 'probe.js');
+  const popup = paths.join('ui', 'popup.js');
+  assert.deepEqual(matches(/https?:\/\//), [marker]);
+  assert.deepEqual(matches(/\b(?:executeScript|tabs\.query)\b/), [marker]);
+  assert.deepEqual(matches(/\bglobalThis\.chrome\b/).filter(f => f !== probe), [popup]);
+}
+
+test('marker allowlist uses matching macOS/POSIX and Windows path semantics', () => {
+  for (const [paths, root, files] of [
+    [path.posix, '/fixture', ['/fixture/src/page-marker.js', '/fixture/src/probe.js', '/fixture/ui/popup.js']],
+    [path.win32, 'C:\\fixture', ['C:\\fixture\\src\\page-marker.js', 'C:\\fixture\\src\\probe.js', 'C:\\fixture\\ui\\popup.js']],
+  ]) {
+    const [marker, probe, popup] = files.map(file => paths.relative(root, file));
+    const matches = pattern => pattern.test('globalThis.chrome') ? [probe, popup] : [marker];
+    assertMarkerFileAllowlist(matches, paths);
+    // Extra access must still be rejected on either path implementation.
+    assert.throws(() => assertMarkerFileAllowlist(pattern => [...matches(pattern), paths.join('ui', 'extra.js')], paths), assert.AssertionError);
+  }
+});
+
 // --- A2 静态审计（8 条，按 A5 范围更新了 manifest 与 nativeMessaging 两条）---
 
-test('manifest 是 MV3，只申请 nativeMessaging 权限与固定公开 key，不申请站点权限', () => {
+test('manifest 是 MV3，只申请固定探针与临时标记权限，不申请持久站点权限', () => {
   const manifest = JSON.parse(read('manifest.json'));
   assert.deepEqual(Object.keys(manifest).sort(), [
     'action',
@@ -75,13 +98,14 @@ test('manifest 是 MV3，只申请 nativeMessaging 权限与固定公开 key，�
     'version',
   ]);
   assert.equal(manifest.manifest_version, 3);
-  assert.deepEqual(manifest.permissions, ['nativeMessaging']);
+  assert.deepEqual(manifest.permissions, ['nativeMessaging', 'activeTab', 'scripting']);
   assert.equal(typeof manifest.key, 'string');
   assert.equal(manifest.action.default_popup, 'popup.html');
   assert.equal(existsSync(path.join(ROOT, manifest.action.default_popup)), true);
   for (const forbidden of [
     'host_permissions',
     'optional_permissions',
+    'optional_host_permissions',
     'content_scripts',
     'background',
     'oauth2',
@@ -92,7 +116,7 @@ test('manifest 是 MV3，只申请 nativeMessaging 权限与固定公开 key，�
   assert.equal(JSON.stringify(manifest).includes('<all_urls>'), false);
 });
 
-test('运行时文件没有网络、浏览器历史或站点注入；nativeMessaging 只有 probe.js 一处固定调用', () => {
+test('运行时文件没有网络、浏览器历史或任意站点注入；nativeMessaging 只有 probe.js 一处固定调用', () => {
   const text = runtimeText();
   const forbidden = [
     [/\bfetch\s*\(/, 'fetch('],
@@ -112,7 +136,6 @@ test('运行时文件没有网络、浏览器历史或站点注入；nativeMessa
     [/\bchild_process\b/, 'child_process'],
     [/\bexec\s*\(/, 'exec('],
     [/\bspawn\s*\(/, 'spawn('],
-    [/https?:\/\//, 'http(s) URL'],
     [/javascript:/i, 'javascript: URL'],
   ];
 
@@ -124,6 +147,9 @@ test('运行时文件没有网络、浏览器历史或站点注入；nativeMessa
   assert.deepEqual(filesMatching(/\bsendNativeMessage\b/), [path.join('src', 'probe.js')]);
   const probe = read(path.join('src', 'probe.js'));
   assert.equal((probe.match(/runtime\.sendNativeMessage\s*\(/g) ?? []).length, 1);
+  // Only the fixed literal origin is allowed in runtime source.
+  assertMarkerFileAllowlist(filesMatching);
+  assert.deepEqual(read(path.join('src', 'page-marker.js')).match(/https?:\/\/[^'"]+/g), ['https://gemini.google.com', 'https://gemini.google.com']);
   // 没有其它 chrome.* API。
   assert.equal(/\bchrome\s*\./.test(text), false, '不应出现其它 chrome.* API');
 });

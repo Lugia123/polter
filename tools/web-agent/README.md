@@ -175,8 +175,7 @@ The plugin settings Page tab includes the human instructions. If approved by
 the user, open Chrome's extensions manager, turn on developer mode, select
 Load unpacked and point to the verified `chrome-extension/` directory.
 Expected ID `kfncngcfohmfhebnnpfickijiefheieb` is derived from the public
-manifest key; template origin is exactly that ID. Only nativeMessaging
-permission, no site permissions, no background or content scripts. The popup defaults to the manual workspace and separately
+manifest key; template origin is exactly that ID. Permissions are nativeMessaging (unchanged fixed probe), activeTab and scripting (explicit current-page marker only). No persistent host permissions, background or content scripts. The popup defaults to the manual workspace and separately
 links to the synthetic control page. The fixed version/status button is
 manual; no host registered means not connected/unavailable. Even a successful
 probe only means the fixed host answered with protocol 1 and component
@@ -191,6 +190,34 @@ taskpolicy -b nice -n 19 zig build -j4 --summary all -Doptimize=ReleaseSafe
 # actual standalone exe: tools/web-agent/zig-out/bin/chrome-gemini-web-native-host
 ```
 No binary from this step belongs in the generic plugin directory.
+
+## Explicit Gemini page marker (#3617)
+
+In the current official Gemini tab, open the extension popup and explicitly
+click **显示本页标记** or **移除本页标记**. The marker is a small,
+non-interactive top-center label reading “Polter Web Agent · 本页已标记，模型尚未接入”.
+It is not a binding, a model identity assertion, a probe result or a busy status.
+Both commands are idempotent. Navigation/pagehide clears the document-local
+marker; reopening the popup does not query or automatically restore it. No
+storage carries the marker between tabs/documents.
+
+The popup queries only the selected tab in the current window after a trusted
+click, uses its ID and HTTPS origin only, and rejects all origins other than
+`https://gemini.google.com`. The single fixed main-frame function repeats the
+origin check before DOM access to cover navigation races. It owns its DOM
+node and closed shadow label; it does not inspect existing content or use
+URL paths/parameters. No network, input/send, external payload or CLI forwarding.
+The status/error texts are fixed; raw browser errors are not surfaced.
+P2 manual workspace and P3 fixed Native Messaging probe are separate and unchanged.
+
+Test in the test account with the offline Node suite and pack fixtures only.
+Ground checks: temporarily bypass the injected origin guard and run the
+“injected origin guard” test (wrong-origin assertion); temporarily bypass the
+preflight guard and run “preflight exact origin” (wrong-origin assertion).
+Restore both before running the suite and baseline. For ordinary Chrome,
+the user separately reviews the new temporary permissions and manually checks
+show twice, remove twice, reload/navigation, non-Gemini rejection, and visual
+placement; no real browser/profile/account is exercised by development.
 
 ## P3: developer source tool for a local read-only probe on macOS Chrome
 
@@ -251,7 +278,7 @@ the two fixed messages' expected replies, not the identity of the host publisher
 or model; the returned status is still
 `not-connected` and **Gemini / Polter CLI 未接入**. The default P2 manual
 workspace remains unchanged. No website, model, account, CLI, arbitrary
-message, or background service is connected.
+message, or background service is connected by the probe.
 
 P3 fixture tests (test account only; no actual registration):
 ```sh

@@ -17,10 +17,10 @@ FILES = (
     "chrome-extension/test-page.html", "chrome-extension/workspace.html",
     "chrome-extension/src/codec.js", "chrome-extension/src/expiry-timer.js",
     "chrome-extension/src/fixture.js", "chrome-extension/src/header-view.js",
-    "chrome-extension/src/manual.js", "chrome-extension/src/model.js", "chrome-extension/src/probe.js",
+    "chrome-extension/src/page-marker.js", "chrome-extension/src/manual.js", "chrome-extension/src/model.js", "chrome-extension/src/probe.js",
     "chrome-extension/src/text-record.js", "chrome-extension/src/test-page-model.js", "chrome-extension/src/ui-store.js",
     "chrome-extension/ui/app.css", "chrome-extension/ui/app.js",
-    "chrome-extension/ui/base.css", "chrome-extension/ui/popup.css",
+    "chrome-extension/ui/base.css", "chrome-extension/ui/popup.css", "chrome-extension/ui/popup.js",
     "chrome-extension/ui/manual.js", "chrome-extension/ui/test-page.css",
     "chrome-extension/ui/test-page.js",
 )
