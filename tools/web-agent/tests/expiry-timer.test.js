@@ -1,14 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createExpiryTimer } from '../../../plugins/web-agent/chrome-extension/src/expiry-timer.js';
+import { createExpiryTimer } from '../offline-fixtures/src/expiry-timer.js';
 import {
   STATUS,
   applyAction,
   applyExpiry,
   createInitialState,
-} from '../../../plugins/web-agent/chrome-extension/src/model.js';
-import { buildTestPageView } from '../../../plugins/web-agent/chrome-extension/src/test-page-model.js';
+} from '../offline-fixtures/src/model.js';
+import { buildTestPageView } from '../offline-fixtures/src/test-page-model.js';
 
 const NOW = 1_700_000_000_000;
 

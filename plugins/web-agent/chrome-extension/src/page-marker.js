@@ -18,7 +18,7 @@ export function setPageMarker(show) {
   const shadow = node.attachShadow({ mode: 'closed' });
   const label = document.createElement('span');
   label.textContent = 'Polter Web Agent · 本页已标记，模型尚未接入';
-  label.style.cssText = 'all:initial;display:block;font:650 13px/1.4 system-ui,sans-serif;color:#625d70;background:#f0edf7;border:1px solid #d9d4e4;border-top:0;border-radius:0 0 6px 6px;padding:4px 10px;text-align:center;overflow-wrap:anywhere;';
+  label.style.cssText = 'all:initial;display:block;font:650 13px/1.4 system-ui,sans-serif;color:#5b3fa8;background:#f0edf7;border:1px solid #d9d4e4;border-top:0;border-radius:0 0 12px 12px;padding:6px 12px;text-align:center;overflow-wrap:anywhere;';
   shadow.append(label);
   node.style.cssText = 'all:initial;position:fixed;top:0;left:50%;transform:translateX(-50%);max-width:90vw;z-index:1000;pointer-events:none;';
   const remove = () => {

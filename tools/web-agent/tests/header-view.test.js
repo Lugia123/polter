@@ -5,13 +5,13 @@ import {
   HEADER_KIND,
   buildHeaderViewModel,
   formatExpiresAt,
-} from '../../../plugins/web-agent/chrome-extension/src/header-view.js';
+} from '../offline-fixtures/src/header-view.js';
 import {
   STATUS,
   applyAction,
   createInitialState,
   getBinding,
-} from '../../../plugins/web-agent/chrome-extension/src/model.js';
+} from '../offline-fixtures/src/model.js';
 
 const NOW = 1_700_000_000_000;
 

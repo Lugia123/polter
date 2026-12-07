@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { applyAction, createInitialState } from '../../../plugins/web-agent/chrome-extension/src/model.js';
+import { applyAction, createInitialState } from '../offline-fixtures/src/model.js';
 import {
   WORKER_SELECTION,
   buildTestPageView,
   resolveWorkerSelection,
-} from '../../../plugins/web-agent/chrome-extension/src/test-page-model.js';
+} from '../offline-fixtures/src/test-page-model.js';
 
 const NOW = 1_700_000_000_000;
 

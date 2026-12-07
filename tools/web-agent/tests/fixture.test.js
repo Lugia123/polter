@@ -6,7 +6,7 @@ import {
   MAX_TEXT_LENGTH,
   SYNTHETIC_FIXTURES,
   buildHandoffCard,
-} from '../../../plugins/web-agent/chrome-extension/src/fixture.js';
+} from '../offline-fixtures/src/fixture.js';
 
 const NOW = 1_700_000_000_000;
 

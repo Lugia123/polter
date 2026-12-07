@@ -8,10 +8,10 @@
 </head>
 <body>
 <header class="page-header">
-  <p class="eyebrow">Web Agent · P2</p>
-  <h1>人工交接工作区</h1>
+  <p class="eyebrow">Web Agent · 会话管理</p>
+  <h1>会话管理 · 人工交接工作区</h1>
   <p>真实指用户实际输入；不验证 Gemini 或任何模型身份。不与 Polter CLI 或网站相连。</p>
-  <a href="app.html" target="_blank" rel="noopener">另开 P1 离线模拟与固定探针页面</a>
+  <a href="settings.html" target="_blank" rel="noopener">返回设置</a>
 </header>
 <main>
   <section class="panel">
@@ -33,6 +33,7 @@
   </section>
   <section class="panel">
     <h2>本地记录</h2>
+    <p id="session-summary" role="status">当前工作区：暂无记录</p>
     <p>默认空工作区；正文只在当前页面内存。仅点击保存才保存元数据（标识、任务、意图、会话、请求、服务、CLI 标签、时间、状态），重开必须手动载入；关闭或刷新丢失正文，保存的记录恢复为归档，不会重放。</p>
     <label class="check"><input id="storage-confirm" type="checkbox"> 我确认本地元数据操作（载入会替换当前记录并丢失正文；删除仅清除已保存元数据）</label>
     <div class="button-row">

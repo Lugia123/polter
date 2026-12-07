@@ -1,9 +1,55 @@
-# Web Agent · manual handoff workspace (#3591) + independent offline preview (#3565)
+# Web Agent · formal manual handoff UI (#3626)
 
-Source-only preview, plugin version 0.1.0, extension version 0.3.0. This is
+Source-only release resources, plugin and extension version 0.4.0. This is
 **not** a Gemini web adapter or model provider. The fixed local probe host
 name and public key/ID remain unchanged from #3556. No account or real
 browser is involved in the unit tests.
+
+## 0.4.0 release UI
+
+The popup starts with an unknown local host state, not an inferred connection.
+Only the explicit fixed version/status probe can report a response; it never
+authenticates a host or connects a model. Results are scoped to that open
+page, not cached. Settings has six sections: General, Web AI, CLI Support,
+Session Management, Connection Diagnostics, About. No provider/CLI is
+connected. Active manual records are visible in their own open workspace;
+the popup/settings only report the saved metadata count when opened (archived on load), not
+live sessions. Reopening the popup or refreshing settings reads a new snapshot. Unavailable or malformed storage remains unknown. No extra
+Chrome permissions. The marker uses the same purple visual palette, still
+user-initiated, origin-restricted, inert and removed on navigation.
+
+The old demonstration and all synthetic models/assets are kept only under
+`tools/web-agent/offline-fixtures/` for offline regression; never load it as
+the official extension. The exact pack inventory excludes this directory and
+all simulation payload. Native host component version intentionally stays
+0.1.0 (protocol 1). No new host binary or installer is shipped.
+
+For #3626 handoff, the dedicated test seat runs Node baseline/suite and Python
+pack baseline/suite in an isolated ordinary-account copy, no large builds and
+no Chrome/account/install operations.
+Negative controls in a disposable test-account copy:
+- add a stale `test-page.html` to the candidate package; `pack.py verify`
+  must reject unexpected/missing paths.
+- put an `href="app.html"` on the popup and rerun the formal entry static
+  test; expect its no-fixture assertion, not a syntax error.
+- change diagnostics to invoke the controller automatically; the UI fixture
+  must flag calls before the click.
+- replace the displayed saved count expression `records.length` with `0` (only
+  inside the template string); the saved metadata snapshot tests must fail at
+  the valid nonempty count assertion. Replace the catch display with the empty
+  display; the same tests must fail at the malformed/exception distinction.
+- leave the diagnostics button disabled in `onResult`; the host failure and
+  incompatible probe tests must fail at the button-enabled assertion. Replace
+  the returned incompatible label with the ready label; the incompatible probe
+  test must fail at the exact label assertion.
+- remove only the call to `summarize()` in record replacement; the UI session
+  summary test must fail when an answered record leaves the pending count.
+- replace the settings navigation's `#about` with `#missing`; the six-linked-
+  sections test must fail at the anchor list equality assertion.
+Restore after every control before repeating the positive suite.
+Create and separately verify a fresh temporary artifact against the trusted
+source PACKAGED.json; list its exact file hashes. The final user directory is
+the supervisor's responsibility.
 
 ## P2 / #3621: human-only handoff and versioned text exchange
 
@@ -53,8 +99,7 @@ its CLI compatibility default is not historical source or identity).
 Saving never includes text or confirmation. Reload starts empty; loading
 archives all saved records, and recovery requires a fresh request. One
 workspace tab at a time; saving replaces the prior snapshot. Deleting the
-snapshot does not delete current memory. P1 synthetic demo, P3 fixed probe
-and marker remain separate and unchanged.
+snapshot does not delete current memory. P1 synthetic demo is now isolated in tools/web-agent/offline-fixtures and never shipped. The P3 fixed probe and manual marker remain independent.
 
 No actual model or CLI gateway, transport, network, tool execution, webpage
 content access, automated submit, or account integration. Test instructions:
@@ -273,8 +318,7 @@ the verified probe files, leaving shared Chrome directories and the extension
 alone. A system-wide same-name host is a conflict, never overwritten.
 
 Status verifies local registration/receipt only; it does not launch Chrome
-or test reachability. In Chrome open the extension's separate P1 fixed probe
-panel and explicitly click the button. “本机固定探针已应答” means it received
+or test reachability. In Chrome open the extension's popup or Settings > Connection diagnostics and explicitly click the button. “本机固定探针已应答” means it received
 the two fixed messages' expected replies, not the identity of the host publisher
 or model; the returned status is still
 `not-connected` and **Gemini / Polter CLI 未接入**. The default P2 manual
@@ -334,12 +378,12 @@ all mutations before the baseline/full suite and trusted package verification.
 The UI fixture also interleaves two bindings through handoff, return,
 cancel, archive and restore, and checks the actual receipt Blob bytes,
 explicit metadata save/load/delete, and reopening without body replay.
-P1 entry remains covered by static audit; probe.test.js exercises the fixed
+Absence of P1 entry and payload is covered by static audit; probe.test.js exercises the fixed
 probe transport and click-only trigger, without Chrome.
 
 On an isolated browser, verify multiple custom bindings, manual input/output,
 cancel/archive/resume, wrong task/session, save/close/reopen/load/delete,
-plain-text download, and the separate P1 entry/probe. Use only ordinary
+plain-text download, and the fixed probe in the popup and settings. Use only ordinary
 non-sensitive fixture text. No browser/real site or account was opened by
 the development seat.
 
@@ -364,9 +408,11 @@ taskpolicy -b nice -n 19 python3 tools/every-shipped-plugin-string-has-chinese.p
 taskpolicy -b nice -n 19 python3 tools/the-files-a-plugin-names-can-be-started.py
 ```
 Standalone host test target covers only the fixed host, not the core. It has
-25 declared tests, JS has 96 declared tests (77 P1 + 12 P2 + 7 offline contract), Python has 14 declared tests (7 direct + 7 actual CLI subprocesses),
-core filter 3565 adds two declared tests. These are static counts only.
-Node no-match may count each test file (11), not actual subtests.
+25 declared tests, JS has 122 declared cases across 13 files (including eight
+formal UI cases: four per entry), Python pack has 15 declared cases (8 direct
++ 7 actual CLI subprocesses); core filter 3565 adds two declared tests. These
+are static counts only. Node no-match may count each test file (13), not actual
+subtests.
 
 Existing generic regression filters to run individually against the same
 baseline (`zig build test` via watchdog, -j4, --summary all):

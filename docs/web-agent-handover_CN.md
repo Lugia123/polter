@@ -1,0 +1,68 @@
+# Web Agent 插件交接
+
+日期：2026-12-08。主任务：Polter #3610。本文是现状、验收证据、遗留和边界的交接记录，不是已完成声明。
+
+## 1. 产品目标和明确未交付的需求
+
+用户要求将 Web Agent 作为独立 Polter 插件，首先支持已登录普通 Chrome 的 Gemini Web，未来可扩展其他 Web AI；希望兼容 Codex、Claude Code、OpenCode，作为 Worker 的主推理模型，用于审核、设计等任务。模型相关协议应归属插件，不改 Polter 核心角色机制，不以 Gemini CLI 或 MCP 副模型替代目标。希望多 Worker 独立会话、页面顶部明确提示关联状态，无需重复人工交接。完整原始设计见 `docs/polter-web-gateway-design_CN.md`。
+
+截至交接，以下三项仍未实现，不能将固定探针、人工文本记录或网页标记认作完成：
+
+- Gemini Web 自动问答。
+- Polter 实际模型接入。
+- Codex / Claude Code / OpenCode 实际主模型协议适配及独立 Worker 真机端到端验收。
+
+此前只验证过独立的合成 PoC 和本地人工文本协议，不证明真实模型接入。当前开发环境不支持交付无人值守网页问答与自主执行工具的 CLI 链路；这是未交付的边界，并非 Chrome 未登录或构建卡死。真实服务的使用条件、权限及接口支持仍需独立确认，不应把未验证的兼容性或权限当成已满足。
+
+## 2. 已交付的功能
+
+| 功能 | 状态 |
+|---|---|
+| 独立插件、Manifest V3、打包与可信资源清单 | 已实现 |
+| 固定 Native Host version/status 探测 | 已有普通 Chrome 实测应答；仅探针，不代表模型连接 |
+| 本地文本 / JSON 交接 | 已实现，人工确认；非 CLI wire protocol |
+| 会话及请求身份、关联、取消、过期、归档 | 已实现本地记录；非实际 Worker 生命周期 |
+| 网页顶部本地关联标记 | 已实现用户主动操作；未完成真实网页验收，不代表已接管模型 |
+| 0.4.0 正式弹窗、六分类设置、会话工作区 | 已实现，离线验收通过，真实 Chrome GUI 待验 |
+| 移除模拟页、夹具和调试入口 | 正式 0.4.0 发行资源已移除；测试保留于 tools |
+
+## 3. 位置、源码与版本
+
+- 主仓当前分支 `feature/v0.11`，HEAD `f07ac4192`（此前已提交本地纯文本转换与会话集成）。
+- **0.4.0 还未 Git 提交**：#3626 验收补丁已应用至当前工作区，原独立工作树 `wt-3626` 保留；不要清理、覆盖或误提交其他工作。完整补丁 `/tmp/web-agent-3626-review-diff.9hv3ZV`（临时路径，可能被系统清理），SHA-256 `5c638300eb7467f798e12729482fdc959dfa3e1c76558f205f2b4b07634acd1e`。原树在相邻 `ghostty-wt/polter/wt-3626`。
+- 主设计：`docs/polter-web-gateway-design_CN.md`。
+- 插件：`plugins/web-agent/`，扩展源码 `chrome-extension/`；`popup.html`、`settings.html`、`workspace.html`；`src/text-record.js`、`src/manual.js`、`src/page-marker.js`、`src/probe.js`、`src/ui-store.js`；`ui/` 提供正式页面脚本及样式。
+- 插件固定探针宿主：`plugins/web-agent/native-host/`；协议 1，组件版本 0.1.0。现有探针只有固定版本与状态应答，不包含模型通信能力。
+- 测试、验包及开发夹具：`tools/web-agent/README.md`、`tests/`、`offline-fixtures/`、`pack.py`、`test_pack.py`、`test_probe_install.py`、`test_release_inventory.py`。
+- 既有未跟踪 `.agents/skills/` 别名不属于本轮，不要整体 `git add -A`。
+
+## 4. 为什么刷新 Chrome 没更新
+
+截至 2026-12-08 实际读取三个目录的 manifest：
+
+| 目录（主仓相对路径，另注明绝对路径） | 版本 |
+|---|---|
+| `zig-out/Polter/Contents/Resources/ghostty/polter/plugins/web-agent/chrome-extension` | **0.4.0，已验包** |
+| `zig-out/Polter.app/Contents/Resources/ghostty/polter/plugins/web-agent/chrome-extension` | 0.3.0 |
+| `/Applications/Polter.app/Contents/Resources/ghostty/polter/plugins/web-agent/chrome-extension` | 0.2.0 |
+
+用户指定的第一条路径没有 `.app`，已单独交付资源包，不等于新的签名 App 已构建或覆盖安装。普通 Chrome 实际引用哪个目录尚未独立核实；仅刷新原目录无法更新不同目录的资源。用户自行在 `chrome://extensions/` 加载第一条路径并确认 0.4.0。不要直接改已签名 App 内部资源。新版只有 popup/settings/workspace 三张 HTML，旧 `app.html`、`test-page.html` 和模拟夹具均不在正式包。
+
+## 5. 0.4.0 验证证据
+
+原样隔离副本、普通账户（UID 501），不使用 poltertest 或测试 Chrome。#3627 独审及 #3628 离线测试已关闭。
+
+- Node 总计 122/122，空过滤基线 13 个文件级结果（增量109），退出码0。
+- Python pack 15/15、installer 24/24、inventory 16/16；空过滤 0 项退出码5。installer 初次因 /private/tmp 祖先权限失败，改用普通账号私有系统 TMPDIR 隔离后通过，未改守卫。
+- 5项纯 UI 负向断言分别实际失败（计数、读取错误、按钮恢复、摘要、导航），恢复后全套122/122通过。
+- 独立包 create/verify 成功：22 SHA-256 载荷 + manifest。`PACKAGED.json` SHA-256 `7adb0df72b7f2d3875861a540c0f4dd905ce3bae0123ef8a4335b0e129b5d28e`；指定目标目录与 fresh 包逐文件相同，`manifest.json` SHA-256 `bf1da79fe34e85c3f587d593e179694eea2cfab0daed32f6a756b7ab752ae0a7`。
+- 日志 `/tmp/web-agent-3626-mac.vE1rcc/logs/`，含 `rc.txt`、`fresh-sha256.txt` 及各测试原始日志（临时路径）。
+- 没有真实 Chrome GUI 检查、实际模型请求、CLI 运行验收或新签名 App 构建；不得外推。
+
+## 6. 剩余事项与接手注意
+
+1. **0.4.0 实际使用验收**：先确认普通 Chrome 加载目录及 manifest 版本，查看真实弹窗、六类设置、会话空状态；核对固定探针正常/异常提示、用户主动显示和移除网页标记、人工记录导入导出与归档，不接触真实账号凭据或泄露聊天正文。验收实际功能，禁止以模拟记录冒充连接。用户已明确普通 Chrome 已登录 Gemini，不使用测试 Chrome。
+2. **源码收尾**：复查 0.4.0 未提交改动与已审补丁一致，按仓库 AGENTS.md 和用户授权处理局部提交、构建及清理；未提交版本或未落地树不得删除。若需要新的完整 App，使用项目现有正式构建/签名流程，不将独立扩展资源包冒充 App。
+3. **原始主目标仍未完成**：三个 CLI 的实际可行性、真实 Web AI 访问、Polter 连接与端到端运行均未验。不得把历史合成 POC、本地 JSON 记录、Native Host 探针或网页标记用作这些验收的替代证据。可在独立、受支持的文本推理接口约束下验证非执行类设计/审核用途；任何新增实际服务能力需先核对官方支持范围、权限和数据处理条件。
+4. **任务面板**：#3610 主任务仍 open；#3591 人工交接待真实 Chrome 验收；#3626 0.4 开发/离线交付 done、工作树仍保留；#3627 审核及 #3628 测试 closed。历史任务 #3535/#3538 属于探索，不是生产接入。不要重复创建同一外围开发任务。
+5. **小队约定**：`squad-polter`，开发/测试 GPT-6.2 Sol low，审核 medium，只有一个 mac 专席；不改全局角色，不让 Worker Git 写，构建/测试遵守 AGENTS.md，主线由总管核验。用户自己更新普通 Chrome；未授权不要修改其他浏览器、真实账号或安装目录。

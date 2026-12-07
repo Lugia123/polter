@@ -26,7 +26,7 @@ import {
   createChromeTransport,
   describeProbeResult,
   describeProbeStart,
-} from '../src/probe.js';
+} from '../../../../plugins/web-agent/chrome-extension/src/probe.js';
 
 const MAX_LOG_ENTRIES = 20;
 

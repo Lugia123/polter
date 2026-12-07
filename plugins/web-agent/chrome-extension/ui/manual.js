@@ -106,6 +106,7 @@ function card(record, index) {
     if (!valid()) throw new Error('旧记录不可操作');
     records[index] = next;
     panel.replaceWith(card(next, index));
+    summarize();
   };
   if (record.phase === 'draft') {
     const text = field(panel, '待审文本', 'textarea', MAX_TEXT);
@@ -142,14 +143,19 @@ function card(record, index) {
   }
   return panel;
 }
+function summarize() {
+  const pending = records.filter(r => ['draft', 'handoff'].includes(r.phase)).length;
+  $('session-summary').textContent = `当前工作区：${records.length} 条人工记录 · ${pending} 条待人工处理（有效期见各记录）· 真实模型会话未接入`;
+}
 function render() {
+  summarize();
   $('records').replaceChildren(...(records.length ? records.map(card) : [node('p', '暂无实际记录')]));
 }
 $('create').addEventListener('click', () => attempt(() => {
   const r = workspaceDraft(records, { ...Object.fromEntries(ID_FIELDS.filter(k => k !== 'request').map(k => [k, $(k).value])), request: fresh() }, Date.now());
   records.push(r);
   $('records').append(card(r, records.length - 1));
-  if (records.length === 1) render();
+  if (records.length === 1) render(); else summarize();
   for (const key of ['worker', 'task', 'session']) $(key).value = '';
 }));
 function storageAction(id, fn) {
@@ -167,7 +173,7 @@ $('import-card').addEventListener('click', () => attempt(() => {
   if (!importConsent()) throw new Error('需要人工确认');
   const r = workspaceImport(records, $('import-text').value, Date.now());
   records.push(r);
-  if (records.length === 1) render(); else $('records').append(card(r, records.length - 1));
+  if (records.length === 1) render(); else { $('records').append(card(r, records.length - 1)); summarize(); }
   $('import-text').value = '';
   // Programmatic clear also invalidates the previous consent snapshot.
   importConsent();

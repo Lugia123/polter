@@ -1,4 +1,4 @@
-/* 本地合成 UI 骨架的共享样式。无外部字体、图片或网络资源。 */
+/* Web Agent的共享样式。无外部字体、图片或网络资源。 */
 
 :root {
   color-scheme: light dark;
@@ -155,30 +155,6 @@ section {
   box-shadow: var(--shadow);
 }
 
-.worker-grid {
-  display: grid;
-  gap: 16px;
-  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
-}
-
-.worker-card {
-  display: grid;
-  gap: 12px;
-  padding: 18px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  background: var(--panel);
-  box-shadow: var(--shadow);
-}
-
-.worker-card-head {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  justify-content: space-between;
-}
-
 .meta {
   display: grid;
   gap: 2px 14px;
@@ -218,31 +194,6 @@ section {
   border-radius: 50%;
   background: currentColor;
   content: "";
-}
-
-.badge[data-status="pending_verify"] {
-  background: var(--warn-soft);
-  color: var(--warn);
-}
-
-.badge[data-status="linked"] {
-  background: var(--ok-soft);
-  color: var(--ok);
-}
-
-.badge[data-status="queued"] {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.badge[data-status="busy"] {
-  background: var(--bad-soft);
-  color: var(--bad);
-}
-
-.badge[data-status="disconnected"] {
-  background: var(--panel-soft);
-  color: var(--muted);
 }
 
 .button-row {
@@ -369,18 +320,6 @@ select {
   background: var(--panel);
 }
 
-.event-log {
-  display: grid;
-  gap: 6px;
-  padding-left: 22px;
-  color: var(--muted);
-  font-size: 0.86rem;
-}
-
-.event-log li::marker {
-  color: var(--accent);
-}
-
 .page-footer {
   max-width: 1120px;
   margin: 0 auto;
@@ -397,31 +336,6 @@ select {
   gap: 14px;
 }
 
-.popup-status-list {
-  display: grid;
-  gap: 8px;
-}
-
-.popup-worker {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  background: var(--panel);
-}
-
-.popup-worker strong {
-  font-size: 0.92rem;
-}
-
-.popup-worker .meta {
-  grid-template-columns: 1fr;
-  gap: 0;
-}
-
 @media (max-width: 720px) {
   .page-header,
   main,
@@ -430,3 +344,13 @@ select {
     padding-right: 18px;
   }
 }
+
+.settings-layout { grid-template-columns: minmax(150px, 200px) minmax(0, 1fr); align-items: start; }
+.settings-nav, .settings-sections { display: grid; gap: 14px; }
+.settings-nav a, a.button { text-decoration: none; }
+.settings-nav a { padding: 7px 10px; border-radius: 8px; }
+.settings-nav a:hover { background: var(--panel-soft); }
+.badge[data-state="ready"] { color: var(--ok); background: var(--ok-soft); }
+.badge[data-state="probing"] { color: var(--warn); background: var(--warn-soft); }
+.badge[data-state="unavailable"], .badge[data-state="not_connected"], .badge[data-state="incompatible"] { color: var(--bad); background: var(--bad-soft); }
+@media (max-width: 640px) { .settings-layout { grid-template-columns: 1fr; } .settings-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

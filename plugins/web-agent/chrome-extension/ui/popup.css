@@ -12,22 +12,5 @@
   font-size: 1.2rem;
 }
 
-.popup-worker {
-  display: grid;
-  gap: 6px;
-  grid-template-columns: 1fr auto;
-  align-items: start;
-}
-
-.popup-worker .badge {
-  justify-self: end;
-}
-
-.popup-worker .popup-meta {
-  color: var(--muted);
-  font-size: 0.8rem;
-}
-
-.popup-worker a {
-  font-size: 0.82rem;
-}
+.popup-body .panel { padding: 14px; gap: 9px; }
+.popup-body a.button { text-align: center; }

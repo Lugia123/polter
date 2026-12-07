@@ -1,18 +1,18 @@
 <!doctype html>
 <html lang="zh-CN">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Web Agent · 离线预览</title>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Web Agent · 人工交接</title>
 <style>
 body{font:16px system-ui,sans-serif;max-width:720px;margin:24px auto;padding:0 20px;line-height:1.6;color:CanvasText;background:Canvas} section{border:1px solid GrayText;border-radius:10px;padding:16px;margin:16px 0} small{color:GrayText} code{overflow-wrap:anywhere}
 </style></head>
-<body><small>Polter / 插件预览 0.1.0</small>
+<body><small>Polter / 插件 0.4.0</small>
 <h1>Web Agent</h1>
-<section><h2>未就绪 · 离线预览</h2><p>本页面不探测 host、不读取文件或设置、不发请求。启用插件不会启动任何进程。</p>
-<p>扩展默认提供人工交接工作区；用户输入真实内容并手工提交及回贴，不验证模型身份、不向 CLI 发送。另有 P1 Worker A/B 合成演示。</p></section>
+<section><h2>未就绪 · 人工交接</h2><p>本页面不探测 host、不读取文件或设置、不发请求。启用插件不会启动任何进程。</p>
+<p>扩展默认提供人工交接工作区；用户输入真实内容并手工提交及回贴，不验证模型身份、不向 CLI 发送。</p></section>
 <section><h2>手工加载（仅经用户确认）</h2><ol>
 <li>从独立插件资源包核验 <code>PACKAGED.json</code> 所列文件及 SHA-256。</li>
 <li>在 Chrome 的扩展程序管理页开启开发者模式，选择「加载已解压的扩展程序」，选择插件内的 <code>chrome-extension/</code> 目录。</li>
 <li>核对扩展 ID：<code>kfncngcfohmfhebnnpfickijiefheieb</code>。权限为 Native Messaging（固定探针）及 activeTab + scripting（用户主动标记当前页）；无永久网站权限。</li>
-<li>打开扩展弹窗的人工交接工作区；仅输入获准披露的非敏感文本。固定探针另在 P1 离线演示入口。未注册 host 时，手动探针应显示未连接/不可用。</li>
+<li>打开扩展弹窗的人工交接工作区；仅输入获准披露的非敏感文本。固定探针可在弹窗与设置的连接诊断中手动运行。未注册 host 时，手动探针应显示未连接/不可用。</li>
 <li>在官方 Gemini 标签页打开扩展弹窗，主动点击「显示本页标记」或「移除本页标记」。网页顶部只显示 Polter Web Agent · 本页已标记，模型尚未接入；导航后不会自动恢复。非官方页面拒绝操作。标记不读取聊天、账号或路径参数，也不代表探针或模型连接。</li>
 </ol><p>开发者源工具（P3）：仅在可信 Polter 源码 checkout，已安装 Python 3 和对应 Zig 工具链时，开发者可主动执行 <code>python3 -B tools/web-agent/probe_install.py install</code> 查看目标，确认后追加 <code>--confirm</code>。无需输入路径、端口或密钥，但当前 App 不随包提供安装器或 host 二进制；面向普通用户的正式随包安装将在 P4 独立交付，尚未完成。仅适用 macOS 普通 Chrome 默认用户数据目录；不接入 Gemini 或 Polter CLI。停用插件不卸载外部探针；开发者用同一源工具的 <code>uninstall --confirm</code> 明确卸载，扩展另在 Chrome 中手工移除。</p></section>
 </body></html>

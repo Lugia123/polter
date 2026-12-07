@@ -5,7 +5,7 @@
   "type": "module",
   "description": "A5：A2 本地 UI 骨架 + 固定 Native Messaging version/status 探针（template-only host manifest）；仅主动点击临时标记官方 Gemini 页、无永久站点权限、无网络。",
   "scripts": {
-    "test": "node --test tests/manual.test.js tests/manual-ui.test.js tests/model.test.js tests/fixture.test.js tests/codec.test.js tests/header-view.test.js tests/test-page-model.test.js tests/expiry-timer.test.js tests/probe.test.js tests/static-audit.test.js tests/text-record.test.js tests/page-marker.test.js",
-    "test:baseline": "node --test --test-name-pattern=zz-nothing-matches tests/manual.test.js tests/manual-ui.test.js tests/model.test.js tests/fixture.test.js tests/codec.test.js tests/header-view.test.js tests/test-page-model.test.js tests/expiry-timer.test.js tests/probe.test.js tests/static-audit.test.js tests/text-record.test.js tests/page-marker.test.js"
+    "test": "node --test tests/manual.test.js tests/manual-ui.test.js tests/model.test.js tests/fixture.test.js tests/codec.test.js tests/header-view.test.js tests/test-page-model.test.js tests/expiry-timer.test.js tests/probe.test.js tests/static-audit.test.js tests/text-record.test.js tests/page-marker.test.js tests/formal-ui.test.js",
+    "test:baseline": "node --test --test-name-pattern=zz-nothing-matches tests/manual.test.js tests/manual-ui.test.js tests/model.test.js tests/fixture.test.js tests/codec.test.js tests/header-view.test.js tests/test-page-model.test.js tests/expiry-timer.test.js tests/probe.test.js tests/static-audit.test.js tests/text-record.test.js tests/page-marker.test.js tests/formal-ui.test.js"
   }
 }

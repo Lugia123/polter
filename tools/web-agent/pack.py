@@ -13,16 +13,11 @@ FILES = (
     "plugin.json", "settings.json", "i18n/zh-Hans.json", "ui/index.html",
     "native-host/host-manifest.template.json", "native-host/src/main.zig",
     "chrome-extension/manifest.json", "chrome-extension/package.json",
-    "chrome-extension/app.html", "chrome-extension/popup.html",
-    "chrome-extension/test-page.html", "chrome-extension/workspace.html",
-    "chrome-extension/src/codec.js", "chrome-extension/src/expiry-timer.js",
-    "chrome-extension/src/fixture.js", "chrome-extension/src/header-view.js",
-    "chrome-extension/src/page-marker.js", "chrome-extension/src/manual.js", "chrome-extension/src/model.js", "chrome-extension/src/probe.js",
-    "chrome-extension/src/text-record.js", "chrome-extension/src/test-page-model.js", "chrome-extension/src/ui-store.js",
-    "chrome-extension/ui/app.css", "chrome-extension/ui/app.js",
+    "chrome-extension/popup.html", "chrome-extension/settings.html", "chrome-extension/workspace.html",
+    "chrome-extension/src/page-marker.js", "chrome-extension/src/manual.js", "chrome-extension/src/probe.js",
+    "chrome-extension/src/text-record.js", "chrome-extension/src/ui-store.js",
     "chrome-extension/ui/base.css", "chrome-extension/ui/popup.css", "chrome-extension/ui/popup.js",
-    "chrome-extension/ui/manual.js", "chrome-extension/ui/test-page.css",
-    "chrome-extension/ui/test-page.js",
+    "chrome-extension/ui/manual.js", "chrome-extension/ui/diagnostics.js", "chrome-extension/ui/settings.js",
 )
 EXTENSION_ID = "kfncngcfohmfhebnnpfickijiefheieb"
 
@@ -57,7 +52,7 @@ def metadata(directory):
     return {
         "format": 1,
         "plugin": "web-agent",
-        "version": "0.1.0",
+        "version": "0.4.0",
         "extension_id": EXTENSION_ID,
         "host": "source-only; not installed or built",
         "sha256": {name: digest(directory / name) for name in FILES},

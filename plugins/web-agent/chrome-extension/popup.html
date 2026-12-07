@@ -1,27 +1,21 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Web Agent · 人工交接</title>
-    <link rel="stylesheet" href="ui/base.css" />
-    <link rel="stylesheet" href="ui/popup.css" />
-  </head>
-  <body class="popup-body">
-    <header>
-      <p class="eyebrow">Web Agent · 人工交接</p>
-      <h1>人工交接工作区</h1>
-    </header>
-
-    <p class="notice">用户手工输入、提交及确认回答；不验证模型身份，模型尚未接入，不连接 CLI。</p>
-    <a class="button primary" href="workspace.html" target="_blank" rel="noopener">打开人工交接工作区</a>
-    <p><a href="app.html" target="_blank" rel="noopener">P1 离线模拟与固定探针（另入口）</a></p>
-    <section aria-label="网页标记">
-      <p>仅对当前官方 Gemini 标签页手动显示或移除本地标记；不读取聊天，不代表模型接入。</p>
-      <button class="button" type="button" id="mark-page">显示本页标记</button>
-      <button class="button" type="button" id="unmark-page">移除本页标记</button>
-      <p id="marker-status" role="status"></p>
-    </section>
-    <script type="module" src="ui/popup.js"></script>
-  </body>
-</html>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Polter Web Agent</title><link rel="stylesheet" href="ui/base.css"><link rel="stylesheet" href="ui/popup.css"></head>
+<body class="popup-body">
+<header><p class="eyebrow">Polter · Web Agent 0.4.0</p><h1>连接与会话</h1></header>
+<section class="panel" aria-label="本地连接">
+<h2>本地连接</h2><span id="probe-status" class="badge" role="status">未探测</span>
+<p id="probe-detail" class="note">尚未探测。本结果仅限当前弹窗。</p>
+<button id="probe-button" class="button">探测本地 Native Host（仅手动）</button>
+</section>
+<section class="panel"><h2>服务</h2><dl class="meta"><dt>Gemini Web</dt><dd>模型未接入</dd><dt>CLI</dt><dd>未接入</dd><dt>活跃会话</dt><dd>未接入；人工记录仅在工作区查看</dd></dl>
+<p id="saved-sessions" class="note" role="status">尚未检查已保存记录</p>
+<a class="button primary" href="workspace.html" target="_blank" rel="noopener">会话管理 / 人工交接</a>
+<a class="button" href="settings.html" target="_blank" rel="noopener">设置</a>
+</section>
+<section class="panel" aria-label="网页标记"><h2>当前页标记</h2><p class="notice">仅对当前官方 Gemini 页面主动操作，不读取聊天，不代表模型接入。</p>
+<div class="button-row"><button class="button" id="mark-page">显示本页标记</button><button class="button" id="unmark-page">移除本页标记</button></div><p id="marker-status" role="status"></p></section>
+<script type="module" src="ui/popup.js"></script><script type="module" src="ui/diagnostics.js"></script>
+<script type="module" src="ui/settings.js"></script>
+</body></html>

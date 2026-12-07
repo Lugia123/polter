@@ -12,7 +12,7 @@ import {
   describeStatus,
   getBinding,
   isExpired,
-} from '../../../plugins/web-agent/chrome-extension/src/model.js';
+} from '../offline-fixtures/src/model.js';
 
 const NOW = 1_700_000_000_000;
 const confirmed = (extra = {}) => ({ now: NOW, confirmed: true, ...extra });

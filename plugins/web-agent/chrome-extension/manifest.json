@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Polter Web Agent（人工交接）",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "本地人工交接、固定 version/status 探针；仅主动点击可标记当前官方 Gemini 页，模型尚未接入。无永久站点权限、网络或网页内容读取。",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtrpJCpMg3lYTD4IoN4UdMU+SzQvh9EBvrWqySk/w1y54luZ1YHWlPSQCG4U6zvjJKWkAPzuo5g0SmC1S0Hc6j0SC+SYHpdtzhwcciNz8rJPQsfiGHU9tl73yncqLAdvR4uZAfxalbuq2j3GYTJSJDZo0n2vrvl7R2FbAmRzrSsm4Se9MoKnLx8IyRZyCwWN30cceMa4XjaqYHiVfXcwnhOyPV/K9Io8H1GzF8sJJ1GGZ1vEEVLmkMGIU+xJ/7SOYaU77QbhQhmgaN01pSOSw+PN+k4pLrs3pm8b1/M++GdbCnboGSteDXgdPvdcRtmmTBFZcACXX/ISubeASBySNKwIDAQAB",
   "permissions": [
@@ -12,5 +12,9 @@
   "action": {
     "default_title": "Polter Web Agent 人工交接",
     "default_popup": "popup.html"
+  },
+  "options_ui": {
+    "page": "settings.html",
+    "open_in_tab": true
   }
 }

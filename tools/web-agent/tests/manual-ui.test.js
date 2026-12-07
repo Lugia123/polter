@@ -347,6 +347,7 @@ test('UI versioned imports and exports are bound to fresh confirmation and reque
   assert.equal(control(imported,'待审文本').value,payload.question);
   assert.equal(control(imported,approveQuestion).checked,false);
   noOutput(imported);
+  assert.match(newUi['session-summary'].textContent,/1 条人工记录 · 1 条待人工处理/);
 });
 
 test('UI legacy P2 array under existing key loads archived and resumes without old confirmation', async t => {
@@ -465,4 +466,42 @@ test('UI interleaved versioned result imports reject cross-card and old recovere
   assert.match(outputs(card(ui,A[0]))[0].value,/A 新回答/);
   assert.equal(card(ui,B[0]),completedB);
   assert.doesNotMatch(outputs(completedB)[0].value,/A 新回答/);
+});
+
+test('UI session summary follows create, handoff, answer, cancel, archive, resume and load', async t => {
+  const f = await fixture(t);
+  const ui = await f.open();
+  function summary(total, pending, page = ui) {
+    assert.equal(page['session-summary'].textContent,
+      `当前工作区：${total} 条人工记录 · ${pending} 条待人工处理（有效期见各记录）· 真实模型会话未接入`);
+  }
+  summary(0, 0);
+  createRecord(ui,A);
+  summary(1, 1);
+  createRecord(ui,B);
+  summary(2, 2);
+  question(card(ui,A[0]), 'A 原文');
+  send(card(ui,A[0]));
+  summary(2, 2);
+  reply(card(ui,A[0]), A, 'A 回答');
+  receive(card(ui,A[0]));
+  summary(2, 1);
+  state(card(ui,B[0]), '取消');
+  summary(2, 0);
+  state(card(ui,A[0]), '归档');
+  summary(2, 0);
+  state(card(ui,B[0]), '恢复为新待确认交接');
+  summary(2, 1);
+  ui['storage-confirm'].click();
+  ui.save.click();
+  summary(2, 1);
+  const reopened = await f.open();
+  summary(0, 0, reopened);
+  reopened['storage-confirm'].click();
+  reopened.load.click();
+  summary(2, 0, reopened);
+  assert.match(card(reopened,A[0]).textContent,/已归档/);
+  assert.match(card(reopened,B[0]).textContent,/已归档/);
+  state(card(reopened,B[0]), '恢复为新待确认交接');
+  summary(2, 1, reopened);
 });

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web Agent · 设置</title><link rel="stylesheet" href="ui/base.css"></head>
+<body>
+<header class="page-header"><p class="eyebrow">Polter · Web Agent 0.4.0</p><h1>设置</h1><p class="lede">本地人工交接及固定只读探针。当前没有模型或 CLI 连接。</p></header>
+<main class="settings-layout">
+<nav class="panel settings-nav" aria-label="设置分类"><a href="#general">常规</a><a href="#web-ai">Web AI</a><a href="#cli">CLI 支持</a><a href="#sessions">会话管理</a><a href="#diagnostics">连接诊断</a><a href="#about">关于</a></nav>
+<div class="settings-sections">
+<section class="panel" id="general"><h2>常规</h2><dl class="meta"><dt>工作方式</dt><dd>用户主动操作</dd><dt>存储</dt><dd>正文仅在工作区内存；元数据须手动保存</dd><dt>后台服务</dt><dd>无</dd></dl></section>
+<section class="panel" id="web-ai"><h2>Web AI</h2><dl class="meta"><dt>Gemini Web</dt><dd>模型未接入</dd><dt>页面标记</dt><dd>仅支持从官方 Gemini 标签页的扩展弹窗主动显示或移除</dd></dl><p class="notice">不读取、发送或轮询网页聊天，不读取账号。</p></section>
+<section class="panel" id="cli"><h2>CLI 支持</h2><dl class="meta"><dt>Codex</dt><dd>未接入</dd><dt>Claude Code</dt><dd>未接入</dd><dt>OpenCode</dt><dd>未接入</dd></dl><p class="notice">人工记录可选择兼容目标标签，不是 CLI 连接，不自动执行或发送。</p></section>
+<section class="panel" id="sessions"><h2>会话管理</h2><p id="saved-sessions" role="status">尚未检查已保存记录</p><p>数量仅为打开时快照，刷新设置页可重新读取。已保存元数据重开仅恢复为归档；活跃人工会话只存在于打开的工作区内，不能在此推断。真实模型会话未接入。</p><a class="button" href="workspace.html">打开会话管理及人工交接工作区</a></section>
+<section class="panel" id="diagnostics"><h2 id="probe-title">连接诊断</h2><p class="notice">只表示收到了符合固定协议的应答，不验证 host 发布者或模型身份。Gemini / Polter CLI 未接入。</p><button id="probe-button" class="button">探测本地 Native Host（仅手动）</button><span id="probe-status" class="badge" role="status">未探测</span><p id="probe-detail" class="note">尚未探测。本结果仅限当前设置页。</p></section>
+<section class="panel" id="about"><h2>关于</h2><dl class="meta"><dt>扩展版本</dt><dd>0.4.0</dd><dt>权限</dt><dd>nativeMessaging（固定探针）、activeTab 和 scripting（主动标记）</dd></dl><p>无永久站点权限、网络请求或自动执行转发。探针组件独立版本 0.1.0，协议 1。</p></section>
+</div></main>
+<script type="module" src="ui/diagnostics.js"></script><script type="module" src="ui/settings.js"></script>
+</body></html>

@@ -94,10 +94,13 @@ test('manifest 是 MV3，只申请固定探针与临时标记权限，不申请�
     'key',
     'manifest_version',
     'name',
+    'options_ui',
     'permissions',
     'version',
   ]);
   assert.equal(manifest.manifest_version, 3);
+  assert.equal(manifest.version, '0.4.0');
+  assert.deepEqual(manifest.options_ui, {page: 'settings.html', open_in_tab: true});
   assert.deepEqual(manifest.permissions, ['nativeMessaging', 'activeTab', 'scripting']);
   assert.equal(typeof manifest.key, 'string');
   assert.equal(manifest.action.default_popup, 'popup.html');
@@ -154,11 +157,11 @@ test('运行时文件没有网络、浏览器历史或任意站点注入；nativ
   assert.equal(/\bchrome\s*\./.test(text), false, '不应出现其它 chrome.* API');
 });
 
-test('只有 expiry-timer.js 与一次性的 probe 超时使用 setTimeout，运行时没有轮询', () => {
+test('只有一次性的 probe 超时使用 setTimeout，运行时没有轮询', () => {
   const timeoutUsers = filesMatching(/\bsetTimeout\s*\(/).sort();
   assert.deepEqual(
     timeoutUsers,
-    [path.join('src', 'expiry-timer.js'), path.join('src', 'probe.js')].sort(),
+    [path.join('src', 'probe.js')],
   );
   // probe.js 只允许那个默认的 setTimeout 兜底；超时本身是一次性的，不是轮询。
   assert.equal((read(path.join('src', 'probe.js')).match(/\bsetTimeout\s*\(/g) ?? []).length, 1);
@@ -197,29 +200,15 @@ test('只有 ui-store.js 直接使用 localStorage，且存储只保存白名单
   const users = filesMatching(/\blocalStorage\s*\./);
   assert.deepEqual(users, [path.join('src', 'ui-store.js')]);
 
-  const codec = read(path.join('src', 'codec.js'));
-  for (const field of [
-    'workerId',
-    'label',
-    'taskAlias',
-    'cliSessionAlias',
-    'status',
-    'associated',
-    'expired',
-    'headerVisible',
-    'disconnectReason',
-    'expiresAt',
-    'revision',
-  ]) {
-    assert.ok(codec.includes(field), `codec 白名单应包含 ${field}`);
-  }
+  assert.match(read('src/ui-store.js'), /encodeManualMetadata\(records\)/);
+  assert.doesNotMatch(read('src/ui-store.js'), /synthetic|writeState/);
 });
 
 test('本地合成测试页没有输入控件，也不调用任何写入口', () => {
-  const html = read('test-page.html');
+  const html = readFileSync(new URL('../offline-fixtures/test-page.html', import.meta.url), 'utf8');
   assert.equal(/<\s*(input|textarea|button)\b/i.test(html), false);
 
-  const script = read(path.join('ui', 'test-page.js'));
+  const script = readFileSync(new URL('../offline-fixtures/ui/test-page.js', import.meta.url), 'utf8');
   assert.ok(script.includes('buildTestPageView'), '测试页必须用纯函数选择 worker');
   assert.equal(script.includes("?? 'A'"), false, '测试页不能回退到 Worker A');
   assert.equal(script.includes(": 'A'"), false, '测试页不能回退到 Worker A');
@@ -366,17 +355,14 @@ test('probe.js 只发送两条固定请求，没有接收用户载荷的入口',
 });
 
 test('控制页只通过点击按钮触发探测：没有自动探测，也没有任意消息输入', () => {
-  const html = read('app.html');
-  assert.match(html, /id="probe-button"/);
-  assert.match(html, /探测本地 Native Host（仅手动）/);
-
-  const panelStart = html.indexOf('id="probe-title"');
-  const panelEnd = html.indexOf('id="fixture-title"');
-  assert.ok(panelStart > 0 && panelEnd > panelStart, '探测面板必须存在且在夹具面板之前');
-  const panel = html.slice(panelStart, panelEnd);
-  assert.equal(/<(input|textarea|select)\b/i.test(panel), false, '探测面板不应有任意输入控件');
-
-  const script = read(path.join('ui', 'app.js'));
+  for (const page of ['popup.html', 'settings.html']) {
+    const html = read(page);
+    assert.match(html, /id="probe-button"/);
+    assert.match(html, /探测本地 Native Host（仅手动）/);
+    assert.match(html, /src="ui\/diagnostics.js"/);
+    assert.doesNotMatch(html, /<(input|textarea|select)\b/i);
+  }
+  const script = read('ui/diagnostics.js');
   assert.ok(script.includes('bindProbeButton'), '控制页必须通过 bindProbeButton 接线');
   assert.ok(script.includes('createChromeTransport'), '控制页必须使用 Chrome transport');
   assert.ok(script.includes('describeProbeStart'), '点击后必须显示探测中');
@@ -385,13 +371,15 @@ test('控制页只通过点击按钮触发探测：没有自动探测，也没�
   assert.equal(script.includes('setInterval'), false);
 });
 
-test('P2 primary entry is empty manual workspace, P1 an explicitly separate link', () => {
+test('formal entries contain no mock or fixture; workspace starts empty', () => {
   const popup = read('popup.html');
   assert.match(popup, /class="button primary" href="workspace.html"/);
-  assert.match(popup, /href="app.html"[^>]*>P1 离线模拟/);
+  assert.match(popup, /href="settings.html"/);
   assert.doesNotMatch(popup, /popup-status-list/);
   const workspace = read('workspace.html');
-  assert.match(workspace, /href="app.html"[^>]*>另开 P1 离线模拟与固定探针/);
+  assert.match(workspace, /href="settings.html"/);
+  assert.doesNotMatch(runtimeText(), /app\.html|test-page|SYNTHETIC_FIXTURES|polter\.synthetic\.bindings/);
+  assert.deepEqual(relative(runtimeFiles.filter(file => file.endsWith('.html'))).sort(), ['popup.html', 'settings.html', 'workspace.html']);
   assert.doesNotMatch(workspace, /id="probe-button"/);
   const source = read('ui/manual.js');
   assert.match(source, /let records = \[\]/);
@@ -407,7 +395,7 @@ test('P2 primary entry is empty manual workspace, P1 an explicitly separate link
 });
 
 test('P3 UI：开发者源工具不是正式随包安装，固定应答不证明身份', () => {
-  const app = read('app.html');
+  const app = read('settings.html');
   const preview = read('../ui/index.html');
   assert.match(app, /只表示收到了符合固定协议的应答，不验证 host 发布者或模型身份/);
   assert.match(app, /Gemini \/ Polter CLI 未接入/);
@@ -416,4 +404,22 @@ test('P3 UI：开发者源工具不是正式随包安装，固定应答不证明
   assert.match(preview, /Python 3 和对应 Zig 工具链/);
   assert.match(preview, /当前 App 不随包提供安装器或 host 二进制/);
   assert.match(preview, /P4 独立交付，尚未完成/);
+});
+
+test('formal settings has exactly six linked sections and both metadata snapshot entries', () => {
+  const settings = read('settings.html');
+  const nav = settings.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/);
+  assert.ok(nav, 'settings category navigation must exist');
+  const expected = [
+    ['general', '常规'], ['web-ai', 'Web AI'], ['cli', 'CLI 支持'],
+    ['sessions', '会话管理'], ['diagnostics', '连接诊断'], ['about', '关于'],
+  ];
+  assert.deepEqual([...nav[1].matchAll(/<a href="#([^"]+)">([^<]+)<\/a>/g)].map(m => m.slice(1)), expected);
+  assert.deepEqual([...settings.matchAll(/<section\b[^>]*\bid="([^"]+)"[^>]*>\s*<h2\b[^>]*>([^<]+)<\/h2>/g)].map(m => m.slice(1)), expected);
+  assert.match(settings, /数量仅为打开时快照，刷新设置页可重新读取/);
+  for (const page of ['popup.html', 'settings.html']) {
+    const html = read(page);
+    assert.equal((html.match(/id="saved-sessions"/g) ?? []).length, 1);
+    assert.equal((html.match(/src="ui\/settings\.js"/g) ?? []).length, 1);
+  }
 });
