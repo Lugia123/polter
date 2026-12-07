@@ -64,20 +64,21 @@ function filesMatching(pattern) {
 // Keep allowlisted paths in the same platform syntax as path.relative.
 function assertMarkerFileAllowlist(matches, paths = path) {
   const marker = paths.join('src', 'page-marker.js');
+  const bridge = paths.join('src', 'page-bridge.js');
   const probe = paths.join('src', 'probe.js');
   const popup = paths.join('ui', 'popup.js');
-  assert.deepEqual(matches(/https?:\/\//), [marker]);
-  assert.deepEqual(matches(/\b(?:executeScript|tabs\.query)\b/), [marker]);
+  assert.deepEqual(matches(/https?:\/\//), [bridge, marker]);
+  assert.deepEqual(matches(/\b(?:executeScript|tabs\.query)\b/), [bridge, marker]);
   assert.deepEqual(matches(/\bglobalThis\.chrome\b/).filter(f => f !== probe), [popup]);
 }
 
 test('marker allowlist uses matching macOS/POSIX and Windows path semantics', () => {
   for (const [paths, root, files] of [
-    [path.posix, '/fixture', ['/fixture/src/page-marker.js', '/fixture/src/probe.js', '/fixture/ui/popup.js']],
-    [path.win32, 'C:\\fixture', ['C:\\fixture\\src\\page-marker.js', 'C:\\fixture\\src\\probe.js', 'C:\\fixture\\ui\\popup.js']],
+    [path.posix, '/fixture', ['/fixture/src/page-bridge.js', '/fixture/src/page-marker.js', '/fixture/src/probe.js', '/fixture/ui/popup.js']],
+    [path.win32, 'C:\\fixture', ['C:\\fixture\\src\\page-bridge.js', 'C:\\fixture\\src\\page-marker.js', 'C:\\fixture\\src\\probe.js', 'C:\\fixture\\ui\\popup.js']],
   ]) {
-    const [marker, probe, popup] = files.map(file => paths.relative(root, file));
-    const matches = pattern => pattern.test('globalThis.chrome') ? [probe, popup] : [marker];
+    const [bridge, marker, probe, popup] = files.map(file => paths.relative(root, file));
+    const matches = pattern => pattern.test('globalThis.chrome') ? [probe, popup] : [bridge, marker];
     assertMarkerFileAllowlist(matches, paths);
     // Extra access must still be rejected on either path implementation.
     assert.throws(() => assertMarkerFileAllowlist(pattern => [...matches(pattern), paths.join('ui', 'extra.js')], paths), assert.AssertionError);
@@ -99,7 +100,7 @@ test('manifest 是 MV3，只申请固定探针与临时标记权限，不申请�
     'version',
   ]);
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, '0.4.0');
+  assert.equal(manifest.version, '0.4.1');
   assert.deepEqual(manifest.options_ui, {page: 'settings.html', open_in_tab: true});
   assert.deepEqual(manifest.permissions, ['nativeMessaging', 'activeTab', 'scripting']);
   assert.equal(typeof manifest.key, 'string');
@@ -153,19 +154,24 @@ test('运行时文件没有网络、浏览器历史或任意站点注入；nativ
   // Only the fixed literal origin is allowed in runtime source.
   assertMarkerFileAllowlist(filesMatching);
   assert.deepEqual(read(path.join('src', 'page-marker.js')).match(/https?:\/\/[^'"]+/g), ['https://gemini.google.com', 'https://gemini.google.com']);
+  assert.deepEqual(read('src/page-bridge.js').match(/https?:\/\/[^'"]+/g), [
+    'https://gemini.google.com', 'https://accounts.google.com/ServiceLogin', 'https://accounts.google.com/signin', 'https://gemini.google.com',
+  ]);
+  assert.equal((read('src/page-bridge.js').match(/browser\.scripting\.executeScript\s*\(/g) ?? []).length, 1);
   // 没有其它 chrome.* API。
   assert.equal(/\bchrome\s*\./.test(text), false, '不应出现其它 chrome.* API');
 });
 
-test('只有一次性的 probe 超时使用 setTimeout，运行时没有轮询', () => {
+test('只有 probe 超时与用户触发的 bridge 截止/静默计时使用 setTimeout，运行时没有轮询', () => {
   const timeoutUsers = filesMatching(/\bsetTimeout\s*\(/).sort();
   assert.deepEqual(
     timeoutUsers,
-    [path.join('src', 'probe.js')],
+    [path.join('src', 'page-bridge.js'), path.join('src', 'probe.js')],
   );
   // probe.js 只允许那个默认的 setTimeout 兜底；超时本身是一次性的，不是轮询。
   assert.equal((read(path.join('src', 'probe.js')).match(/\bsetTimeout\s*\(/g) ?? []).length, 1);
 
+  assert.equal((read('src/page-bridge.js').match(/\bsetTimeout\s*\(/g) ?? []).length, 2);
   const text = runtimeText();
   assert.equal(/\bsetInterval\b/.test(text), false);
   assert.equal(/\brequestAnimationFrame\b/.test(text), false);
@@ -354,13 +360,17 @@ test('probe.js 只发送两条固定请求，没有接收用户载荷的入口',
   assert.equal(/\bpayload\b/.test(probe), false, '探针模块不应有任意载荷概念');
 });
 
-test('控制页只通过点击按钮触发探测：没有自动探测，也没有任意消息输入', () => {
+test('控制页只通过点击按钮触发探测：没有自动探测，也仅 popup 有明确发送入口', () => {
   for (const page of ['popup.html', 'settings.html']) {
     const html = read(page);
     assert.match(html, /id="probe-button"/);
     assert.match(html, /探测本地 Native Host（仅手动）/);
     assert.match(html, /src="ui\/diagnostics.js"/);
-    assert.doesNotMatch(html, /<(input|textarea|select)\b/i);
+    if (page === 'popup.html') {
+      assert.equal((html.match(/<textarea\b/g) ?? []).length, 1);
+      assert.match(html, /<textarea id="bridge-message"/);
+      assert.doesNotMatch(html, /<(input|select)\b/i);
+    } else assert.doesNotMatch(html, /<(input|textarea|select)\b/i);
   }
   const script = read('ui/diagnostics.js');
   assert.ok(script.includes('bindProbeButton'), '控制页必须通过 bindProbeButton 接线');

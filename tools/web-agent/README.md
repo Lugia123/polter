@@ -555,3 +555,69 @@ the mismatch exception in `verify`, then run `-k test_modified_bytes_refused`;
 expect the missing-exception assertion, not a compile/import failure.
 Restore the production guard before any positive run. This is distinct
 from and does not change the existing P3 source checks.
+
+## P1 / #3634: experimental Gemini page automation
+
+This is **page automation, not a model protocol or provider connection**.
+In ordinary Chrome, sign in yourself and select the official Gemini tab.
+Both `/app` and `/u/<n>/app` conversation routes (including subpaths and
+query parameters) are recognized. Open the popup, enter a message and click “发送并取回” once to authorize
+sending that exact message. Alternatively click “仅抓取当前回答” to read
+only the latest recognized response container, without sending. Keep the
+popup open. Text and diagnostics are displayed as text only and are not
+saved or passed to the native host. No manifest change, permanent site
+permission, background script, automatic retry, or periodic polling.
+
+The send operation observes DOM changes only for that request (maximum
+120 seconds), with a 2.5-second quiet window and candidate generation
+indicators. Same-origin navigation within either app route continues waiting;
+leaving the app route or unloading the document aborts the operation. A
+quiet window is a heuristic, not proof that the service has finished.
+The supervisor observed the real Chinese Gemini UI: a Quill editor under
+`rich-textarea` with `role="textbox"` and `aria-label="为 Gemini 输入提示"`,
+a `button[aria-label="发送"]` appearing only after native text insertion,
+and `model-response message-content` for the answer body. The bridge uses
+selection-based native insertion and prefers the body over the enclosing
+response. It keeps observing DOM mutations while waiting for the button.
+Other fallback selectors, generation indicators and the complete popup
+workflow remain unverified. If
+recognition fails, inspect the bounded visible candidate summaries
+(tag, role, aria-label, class; no surrounding page text). If CAPTCHA,
+verification or rate limiting appears, stop; there is no bypass. Do not
+resend after timeout without first checking whether the message was sent.
+
+Only the user can perform the actual ordinary Chrome acceptance: in an
+existing conversation, click once and check one sent message and the
+returned plain-text answer; record the screenshot or pasted result.
+Also check capture-only, internal SPA navigation and navigation interruption.
+The selectors above were observed independently; the extension's complete
+send-and-capture path, streaming indicators, sign-in and popup lifetime
+remain unverified on the real site.
+
+Offline verification measured by the supervisor **before the real-DOM revision**
+(ordinary account, isolated
+APFS clone of the #3634 candidate based on `6b86f4893`; the development
+worktree was not mutated):
+
+| Command / control | Measured result |
+| --- | --- |
+| `npm run test:baseline` | 14 file-level container results, no subtests, 0 fail; confirms the empty filter is effective |
+| `npm test` | 132/132 subtests pass, 0 fail; includes 10 new P1 subtests (0.4.0 had 122) |
+| A: replace `if (!event.isTrusted || pending) return;` with `if (pending) return;` | 1 fail, AssertionError in trusted-click fixture: “untrusted click must not query or send” |
+| B: replace the `answer` selector's final `return null;` with `return document.body;` | 1 fail, AssertionError in capture-only fixture expecting `no-answer` |
+| Restore each mutation and rerun its targeted fixture | 1/1 pass each |
+
+The negative controls were performed only on the isolated clone, not the
+development worktree. These are offline measurements; they do not establish
+the actual Gemini DOM selectors or a successful real-page interaction.
+
+Real-DOM revision: three additional fixtures are declared (internal SPA
+transition, external navigation/document unload, failed native insertion).
+The existing normal send fixture now also verifies deferred button
+appearance, native editor insertion and response-body priority. Proposed
+additional negative controls: unconditionally abort the `navigate` callback
+(the same-app transition must fail); replace native insertion with direct
+text assignment (the native insertion/deferred-send assertions must fail);
+return the latest wrapper without checking its body (the normal reply
+assertion must fail because it contains the wrapper heading). These
+revision-specific controls and the revised suite are awaiting execution.

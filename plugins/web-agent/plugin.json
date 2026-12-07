@@ -1,7 +1,7 @@
 {
   "key": "web-agent",
   "name": "Web Agent (manual handoff)",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Local manual handoff and fixed read-only host probe. Disabled by default; no resident process, automatic site access, browser installation, or CLI connection. See the Page tab for manual loading instructions.",
   "wants": {
     "events": [],

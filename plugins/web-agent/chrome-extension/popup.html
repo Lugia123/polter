@@ -16,6 +16,12 @@
 </section>
 <section class="panel" aria-label="网页标记"><h2>当前页标记</h2><p class="notice">仅对当前官方 Gemini 页面主动操作，不读取聊天，不代表模型接入。</p>
 <div class="button-row"><button class="button" id="mark-page">显示本页标记</button><button class="button" id="unmark-page">移除本页标记</button></div><p id="marker-status" role="status"></p></section>
+<section class="panel" aria-label="Gemini 页面自动化"><h2>Gemini 页面自动化（实验）</h2>
+<p class="notice">仅操作当前官方页面；点击发送即确认提交消息。保持弹窗打开，结果不保存。</p>
+<label for="bridge-message">消息</label><textarea id="bridge-message" rows="4"></textarea>
+<div class="button-row"><button class="button" id="bridge-send">发送并取回</button><button class="button" id="bridge-capture">仅抓取当前回答</button></div>
+<p id="bridge-status" role="status"></p><pre id="bridge-result" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre><pre id="bridge-candidates" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+</section>
 <script type="module" src="ui/popup.js"></script><script type="module" src="ui/diagnostics.js"></script>
 <script type="module" src="ui/settings.js"></script>
 </body></html>
