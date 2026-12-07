@@ -398,9 +398,12 @@ test('P2 primary entry is empty manual workspace, P1 an explicitly separate link
   assert.match(source, /暂无实际记录/);
   assert.match(source, /\.textContent = text/);
   assert.match(source, /box\.value = text/);
-  assert.match(source, /type: 'text\/plain;charset=utf-8'/);
+  assert.match(source, /download\(text, kind === 'result' \? 'manual-receipt\.txt' : 'manual-handoff\.txt', 'text\/plain;charset=utf-8'\)/);
+  assert.match(source, /download\(serializeExchange\(value\), 'manual-' \+ kind \+ '\.json', 'application\/json;charset=utf-8'\)/);
+  assert.match(source, /new Blob\(\[text\], \{ type \}\)/);
+  assert.match(source, /link\.click\(\)/);
   assert.match(source, /writeManualMetadata\(records\)/);
-  assert.match(source, /answer\(record, \{ worker: worker\.value, task: task\.value, session: session\.value \}/);
+  assert.match(source, /workspaceAnswer\(record,/);
 });
 
 test('P3 UI：开发者源工具不是正式随包安装，固定应答不证明身份', () => {

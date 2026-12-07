@@ -88,3 +88,73 @@ test('text contract rejects malformed prior metadata instead of propagating it',
   assert.throws(() => result([{ ...records[0], reason: 'other' }]), /invalid reason/);
   assert.throws(() => result(Object.assign([...records], { hidden: 'something' })), /invalid record list/);
 });
+
+import { workspaceDraft, workspaceImport, workspaceHandoff, workspaceAnswer, workspaceTransition,
+  encodeWorkspace, decodeWorkspace, exchange, serializeExchange, parseExchange, TTL } from '../../../plugins/web-agent/chrome-extension/src/text-record.js';
+
+test('workspace exchange exact canonical round trip, original text and provenance', () => {
+  const q = '原文\r\n"answer": <b>\\\nPOLTER TEXT 1\n尾部  ';
+  const a = '回答\r\n"question": 🐾';
+  const record = workspaceHandoff(workspaceDraft([], id, 100), q, true, 101);
+  const handoff = exchange(record, 'handoff');
+  const value = { ...handoff, kind: 'result', answer: a };
+  for (const format of ['text', 'json']) {
+    const raw = serializeExchange(value, format);
+    assert.deepEqual(parseExchange(raw), value);
+    if (format === 'text') assert.deepEqual(parseExchange(raw.replaceAll('\n', '\r\n')), value);
+    assert.equal(serializeExchange(parseExchange(raw), format), raw);
+    assert.equal(workspaceAnswer(record, parseExchange(raw), true, 102).answer, a);
+    const imported = workspaceImport([], serializeExchange(handoff, format), 102);
+    assert.equal(imported.question, q);
+    assert.equal(imported.phase, 'draft');
+    assert.throws(() => workspaceAnswer(imported, value, true, 103), /状态/);
+  }
+  assert.throws(() => parseExchange(JSON.stringify({ ...value, tool: 'no' })), /fields/);
+  assert.throws(() => parseExchange(JSON.stringify(value).replace('"version":1', '"version":2,"version":1')), /duplicate/);
+  assert.throws(() => parseExchange(JSON.stringify({ ...value, source: 'model' })), /source/);
+  assert.throws(() => parseExchange('x'.repeat(400001)), /limit/);
+});
+
+test('workspace request mismatch, expiry, cancellation, error, recovery and metadata', () => {
+  const r = workspaceHandoff(workspaceDraft([], id, 100), '原文', true, 101);
+  const value = { ...exchange(r, 'handoff'), kind: 'result', answer: '回答' };
+  for (const fields of [{ worker: 'B' }, { task: '2' }, { session: 'B' }, { request: 'B' },
+    { cliTarget: 'opencode' }, { intent: '设计' }, { question: '不同文本' }, { createdAt: 101, expiresAt: 101 + TTL }]) {
+    assert.throws(() => workspaceAnswer(r, { ...value, ...fields }, true, 102), /不匹配/);
+  }
+  assert.throws(() => workspaceAnswer(r, { ...value, createdAt: 101 }, true, 102), /expiry/);
+  assert.throws(() => workspaceAnswer(r, { ...value, expiresAt: 101 + TTL }, true, 102), /expiry/);
+  assert.throws(() => workspaceHandoff(workspaceDraft([], id, 100), '原文', true, 100 + TTL), /过期/);
+  assert.throws(() => workspaceAnswer(r, value, false, 102), /确认/);
+  assert.throws(() => workspaceAnswer(r, value, true, 100 + TTL), /过期/);
+  assert.throws(() => workspaceImport([r], serializeExchange(exchange(r, 'handoff')), 102), /重复/);
+  const done = workspaceAnswer(r, value, true, 102);
+  assert.throws(() => workspaceAnswer(done, value, true, 103), /状态/);
+  for (const action of ['cancelled', 'failed', 'expired']) {
+    const terminal = workspaceTransition(r, action, true, 100 + TTL);
+    assert.equal(terminal.question, undefined);
+    assert.throws(() => workspaceAnswer(terminal, value, true, 103), /状态/);
+    const next = workspaceTransition(terminal, 'draft', true, 100 + TTL, 'fresh', [terminal]);
+    const handed = workspaceHandoff(next, '原文', true, 101 + TTL);
+    assert.throws(() => workspaceAnswer(handed, value, true, 102 + TTL), /不匹配/);
+  }
+  const raw = encodeWorkspace([done]);
+  assert.doesNotMatch(raw, /原文|回答/);
+  const [restored] = decodeWorkspace(raw);
+  assert.equal(restored.phase, 'archived');
+  assert.throws(() => workspaceAnswer(restored, value, true, 103), /状态/);
+});
+
+test('workspace recovery rejects a request already owned by another record without mutation', () => {
+  const a = workspaceTransition(workspaceDraft([], id, 100), 'cancelled', true, 101);
+  const b = workspaceDraft([a], { ...id, worker: 'B', session: 's-B', request: 'r-B' }, 102);
+  const records = Object.freeze([Object.freeze(a), Object.freeze(b)]);
+  const before = JSON.stringify(records);
+  assert.throws(() => workspaceTransition(a, 'draft', true, 103, b.request, records), /重复请求/);
+  assert.equal(JSON.stringify(records), before);
+  assert.throws(() => workspaceTransition(a, 'draft', true, 103, 'fresh'), /当前工作区/);
+  const recovered = workspaceTransition(a, 'draft', true, 103, 'fresh', records);
+  assert.equal(recovered.phase, 'draft');
+  assert.equal(recovered.request, 'fresh');
+  assert.equal(JSON.stringify(records), before);
+});

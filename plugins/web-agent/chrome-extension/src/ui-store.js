@@ -3,7 +3,7 @@
 //! 只保存绑定状态等非敏感 UI 元数据；不保存交接文本、网页内容或账号信息。
 //! 测试页只调用 readState，不调用 writeState。
 
-import { encode as encodeManualMetadata } from './manual.js';
+import { encodeWorkspace as encodeManualMetadata } from './text-record.js';
 import { applyExpiry } from './model.js';
 import { decodeState, encodeState } from './codec.js';
 

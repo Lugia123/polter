@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { create, handoff, answer, transition, handoffText, receipt, encode, decode, MAX_TEXT } from '../../../plugins/web-agent/chrome-extension/src/manual.js';
 import { readManualMetadata, writeManualMetadata, deleteManualMetadata } from '../../../plugins/web-agent/chrome-extension/src/ui-store.js';
+import { workspaceDraft, workspaceHandoff, workspaceAnswer, exchange, decodeWorkspace, workspaceTransition } from '../../../plugins/web-agent/chrome-extension/src/text-record.js';
 const a = { worker: 'reviewer-甲', task: '3591', intent: '审核', session: 'review-1' };
 const b = { worker: 'designer-乙', task: '3592', intent: '设计', session: 'design-2' };
 const draft = () => create([], a);
@@ -67,11 +68,22 @@ test('manual explicit metadata storage never writes bodies and delete clears onl
     removeItem: key => storage.delete(key),
   } };
   try {
-    const complete = answer(ready(), a, '普通回答', true);
+    const record = workspaceHandoff(workspaceDraft([], { ...a, service: 'gemini-web', cliTarget: 'codex', request: 'new-request' }, 100), '普通待审文本', true, 101);
+    const complete = workspaceAnswer(record, { ...exchange(record, 'handoff'), kind: 'result', answer: '普通回答' }, true, 102);
     assert.equal(readManualMetadata(), null);
     writeManualMetadata([complete]);
     assert.equal(readManualMetadata().includes('普通'), false);
-    assert.equal(decode(readManualMetadata())[0].phase, 'archived');
+    assert.equal(JSON.parse(readManualMetadata()).version, 1);
+    assert.equal(decodeWorkspace(readManualMetadata())[0].phase, 'archived');
+    storage.set('polter.manual.metadata.v1', encode([answer(ready(), a, '普通回答', true)]));
+    const legacy = decodeWorkspace(readManualMetadata());
+    assert.equal(legacy[0].phase, 'archived');
+    assert.equal(legacy[0].question, undefined);
+    assert.equal(legacy[0].answer, undefined);
+    const resumed = workspaceTransition(legacy[0], 'draft', true, 200, 'fresh-request', legacy);
+    assert.notEqual(resumed.request, legacy[0].request);
+    assert.throws(() => workspaceHandoff(resumed, '新文本', false, 201), /确认/);
+    assert.throws(() => exchange(resumed, 'handoff'), /state/);
     deleteManualMetadata();
     assert.equal(readManualMetadata(), null);
     assert.equal(storage.get('polter.synthetic.bindings.v1'), 'P1');

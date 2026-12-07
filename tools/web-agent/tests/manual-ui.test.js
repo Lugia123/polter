@@ -52,8 +52,12 @@ async function fixture(t) {
   const storage = new Map([['polter.synthetic.bindings.v1', 'P1']]);
   const downloads = [];
   const objects = new Map();
+  let now = 1700000000000;
+  const savedNow = Date.now;
+  Date.now = () => now;
   const saved = { document: globalThis.document, window: globalThis.window, create: URL.createObjectURL, revoke: URL.revokeObjectURL };
   t.after(() => {
+    Date.now = savedNow;
     if (saved.document === undefined) delete globalThis.document; else globalThis.document = saved.document;
     if (saved.window === undefined) delete globalThis.window; else globalThis.window = saved.window;
     URL.createObjectURL = saved.create;
@@ -76,6 +80,8 @@ async function fixture(t) {
     const elements = Object.fromEntries([...html.matchAll(/<(\w+)[^>]*\bid="([^"]+)"[^>]*>/g)].map(([,tag,id]) => [id,new Element(tag)]));
     elements['storage-confirm'].type = 'checkbox';
     elements.intent.value = '审核';
+    elements.service.value = 'gemini-web';
+    elements.cliTarget.value = 'codex';
     globalThis.document = {
       getElementById: id => elements[id],
       createElement(tag) {
@@ -91,7 +97,7 @@ async function fixture(t) {
     await import(entry.href + '?fixture=' + instance++);
     return elements;
   }
-  return { open, storage, downloads, objects };
+  return { open, storage, downloads, objects, advance: ms => { now += ms; } };
 }
 const A = ['审阅甲', '3591', '审核', 'review-a'];
 const B = ['设计乙', '3592', '设计', 'design-b'];
@@ -128,7 +134,7 @@ function outputs(c) { return c.all(el => el.tag === 'textarea' && el.readOnly); 
 function noOutput(c) { assert.equal(outputs(c).length, 0); }
 function question(c, text) { edit(c, '待审文本', text); }
 function reply(c, [worker, task, , session], text) {
-  for (const [label, value] of [['再次核对 worker', worker], ['再次核对任务号', task], ['再次核对会话标签', session], ['粘贴实际回答', text]]) edit(c, label, value);
+  for (const [label, value] of [['再次核对 worker', worker], ['再次核对任务号', task], ['再次核对会话标签', session], ['再次核对请求号', c.textContent.match(/请求: ([^ ]+)/)[1]], ['粘贴实际回答', text]]) edit(c, label, value);
 }
 function send(c) { control(c, approveQuestion).click(); click(c, submitQuestion); }
 function receive(c) { control(c, approveAnswer).click(); click(c, submitAnswer); }
@@ -170,7 +176,7 @@ test('UI answer rejects no consent, all edited binding fields and body, and wron
   click(c,submitAnswer);
   assert.match(ui.message.textContent,/需要人工确认/);
   assert.equal(outputs(c).length,1,'only the previously approved handoff is available');
-  for (const [label, wrong, right] of [['再次核对 worker',B[0],A[0]],['再次核对任务号',B[1],A[1]],['再次核对会话标签',B[3],A[3]],['粘贴实际回答','改过回答','回答 A']]) {
+  for (const [label, wrong, right] of [['再次核对 worker',B[0],A[0]],['再次核对任务号',B[1],A[1]],['再次核对会话标签',B[3],A[3]],['再次核对请求号','wrong-request',control(c,'再次核对请求号').value],['粘贴实际回答','改过回答','回答 A']]) {
     control(c,approveAnswer).click();
     edit(c,label,wrong);
     assert.equal(control(c,approveAnswer).checked,false,label);
@@ -305,4 +311,158 @@ test('UI opt-in save/load/delete, reopen no replay, literal text and explicit do
   assert.equal(f.storage.has('polter.manual.metadata.v1'),false);
   assert.equal(f.storage.get('polter.synthetic.bindings.v1'),'P1');
   assert.match((await f.open()).records.textContent,/暂无实际记录/);
+});
+
+test('UI versioned imports and exports are bound to fresh confirmation and request', async t => {
+  const f = await fixture(t);
+  const ui = await f.open();
+  createRecord(ui,A);
+  question(card(ui,A[0]),'原文 <b>\n第二行');
+  send(card(ui,A[0]));
+  const handed = card(ui,A[0]);
+  click(handed,'下载结构化 JSON');
+  assert.equal(f.downloads[0].name,'manual-handoff.json');
+  assert.equal(f.downloads[0].blob.type,'application/json;charset=utf-8');
+  const payload = JSON.parse(await f.downloads[0].blob.text());
+  assert.equal(payload.source,'user-provided');
+  assert.equal(payload.cliTarget,'codex');
+  const result = { ...payload, kind:'result', answer:'<i>回答</i>' };
+  edit(handed,'或粘贴版本化结果',JSON.stringify({ ...result, request:'wrong' }));
+  control(handed,'我确认导入此原样').click();
+  click(handed,'确认导入结果');
+  assert.match(ui.message.textContent,/不匹配/);
+  edit(handed,'或粘贴版本化结果',JSON.stringify(result));
+  click(handed,'确认导入结果');
+  assert.match(ui.message.textContent,/需要人工确认/);
+  control(handed,'我确认导入此原样').click();
+  click(handed,'确认导入结果');
+  assert.match(outputs(card(ui,A[0]))[0].value,/<i>回答<\/i>/);
+  const newUi = await f.open();
+  newUi['import-text'].value = JSON.stringify(payload);
+  newUi['import-card'].click();
+  assert.match(newUi.message.textContent,/需要人工确认/);
+  control(newUi['import-panel'],'我确认导入原样').click();
+  newUi['import-card'].click();
+  const imported = card(newUi,A[0]);
+  assert.equal(control(imported,'待审文本').value,payload.question);
+  assert.equal(control(imported,approveQuestion).checked,false);
+  noOutput(imported);
+});
+
+test('UI legacy P2 array under existing key loads archived and resumes without old confirmation', async t => {
+  const f = await fixture(t);
+  const ui = await f.open();
+  f.storage.set('polter.manual.metadata.v1', JSON.stringify([
+    { worker:A[0], task:A[1], intent:A[2], session:A[3], phase:'complete' },
+    { worker:B[0], task:B[1], intent:B[2], session:B[3], phase:'handoff' },
+  ]));
+  ui['storage-confirm'].click();
+  ui.load.click();
+  const a = card(ui,A[0]);
+  const b = card(ui,B[0]);
+  assert.match(a.textContent,/已归档/);
+  assert.match(b.textContent,/已归档/);
+  noOutput(a);
+  noOutput(b);
+  assert.equal(a.all(el => el.tag === 'textarea').length,0);
+  const old = a.textContent.match(/请求: ([^ ]+)/)[1];
+  state(a,'恢复为新待确认交接');
+  const resumed = card(ui,A[0]);
+  assert.notEqual(resumed.textContent.match(/请求: ([^ ]+)/)[1],old);
+  assert.equal(control(resumed,'待审文本').value,'');
+  assert.equal(control(resumed,approveQuestion).checked,false);
+  question(resumed,'新原文');
+  click(resumed,submitQuestion);
+  assert.match(ui.message.textContent,/需要人工确认/);
+  noOutput(resumed);
+  assert.equal(card(ui,B[0]),b);
+});
+
+test('UI expiry blocks handoff confirmation and local export, terminal actions clear current bodies', async t => {
+  const f = await fixture(t);
+  const ui = await f.open();
+  createRecord(ui,A);
+  createRecord(ui,B);
+  const a = card(ui,A[0]);
+  question(a,'未交接原文');
+  question(card(ui,B[0]),'已交接原文');
+  send(card(ui,B[0]));
+  const b = card(ui,B[0]);
+  const displayed = outputs(b)[0];
+  f.advance(30 * 60 * 1000);
+  send(a);
+  assert.match(ui.message.textContent,/过期/);
+  noOutput(a);
+  for (const action of ['全选（请手工复制）','下载纯文本交接卡','下载结构化 JSON']) {
+    click(b,action);
+    assert.match(ui.message.textContent,/过期/);
+  }
+  assert.equal(displayed.selected,undefined);
+  assert.equal(f.downloads.length,0);
+  assert.match(displayed.value,/已交接原文/); // Cannot retract already displayed material.
+  state(a,'标记过期');
+  state(b,'标记过期');
+  for (const who of [A[0],B[0]]) {
+    const expired = card(ui,who);
+    assert.match(expired.textContent,/已过期/);
+    assert.equal(expired.all(el => el.tag === 'textarea').length,0);
+    state(expired,'恢复为新待确认交接');
+    const resumed = card(ui,who);
+    assert.equal(control(resumed,'待审文本').value,'');
+    assert.equal(control(resumed,approveQuestion).checked,false);
+  }
+  question(card(ui,A[0]),'错误原文');
+  send(card(ui,A[0]));
+  state(card(ui,A[0]),'标记错误');
+  assert.match(card(ui,A[0]).textContent,/已标记错误/);
+  assert.equal(card(ui,A[0]).all(el => el.tag === 'textarea').length,0);
+});
+
+test('UI interleaved versioned result imports reject cross-card and old recovered request', async t => {
+  const f = await fixture(t);
+  const ui = await f.open();
+  createRecord(ui,A);
+  createRecord(ui,B);
+  for (const [who,text] of [[A[0],'A 原文'],[B[0],'B 原文']]) {
+    question(card(ui,who),text);
+    send(card(ui,who));
+    click(card(ui,who),'下载结构化 JSON');
+  }
+  const pa = JSON.parse(await f.downloads[0].blob.text());
+  const pb = JSON.parse(await f.downloads[1].blob.text());
+  const ra = { ...pa, kind:'result', answer:'A 回答' };
+  const rb = { ...pb, kind:'result', answer:'B 回答' };
+  const a = card(ui,A[0]);
+  const b = card(ui,B[0]);
+  function approveResult(c, value) {
+    edit(c,'或粘贴版本化结果',JSON.stringify(value));
+    control(c,'我确认导入此原样').click();
+  }
+  approveResult(a,rb);
+  approveResult(b,rb);
+  click(a,'确认导入结果');
+  assert.match(ui.message.textContent,/不匹配/);
+  assert.equal(card(ui,A[0]),a);
+  assert.equal(control(b,'我确认导入此原样').checked,true);
+  state(a,'取消');
+  assert.equal(card(ui,A[0]).all(el => el.tag === 'textarea').length,0);
+  state(card(ui,A[0]),'恢复为新待确认交接');
+  question(card(ui,A[0]),pa.question);
+  send(card(ui,A[0]));
+  const resumed = card(ui,A[0]);
+  approveResult(resumed,ra);
+  click(resumed,'确认导入结果');
+  assert.match(ui.message.textContent,/不匹配/);
+  assert.equal(card(ui,A[0]),resumed);
+  click(b,'确认导入结果');
+  const completedB = card(ui,B[0]);
+  assert.match(outputs(completedB)[0].value,/B 回答/);
+  click(resumed,'下载结构化 JSON');
+  const pnew = JSON.parse(await f.downloads.at(-1).blob.text());
+  assert.notEqual(pnew.request,pa.request);
+  approveResult(resumed,{ ...pnew, kind:'result', answer:'A 新回答' });
+  click(resumed,'确认导入结果');
+  assert.match(outputs(card(ui,A[0]))[0].value,/A 新回答/);
+  assert.equal(card(ui,B[0]),completedB);
+  assert.doesNotMatch(outputs(completedB)[0].value,/A 新回答/);
 });

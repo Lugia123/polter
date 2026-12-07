@@ -5,68 +5,69 @@ Source-only preview, plugin version 0.1.0, extension version 0.3.0. This is
 name and public key/ID remain unchanged from #3556. No account or real
 browser is involved in the unit tests.
 
-## P2: human-only handoff
+## P2 / #3621: human-only handoff and versioned text exchange
 
-Open the primary workspace from the popup. It starts empty even after a
-reload. Create up to 20 records using distinct worker/task/session bindings,
-select review or design, enter approved non-sensitive text (max 32,000 UTF-16
-code units), and confirm the exact content and intended destination. Editing the question
-or any answer/rebinding field invalidates that card’s confirmation; the
-submit action also compares all currently confirmed values exactly. Select
-and manually copy the text; independently open official Gemini, check the
-conversation and submit yourself. Paste the actual answer back into that
-record, re-enter worker/task/session, confirm and select or download the
-plain-text receipt. No identity or provenance verification is performed:
-the result is user-provided, not machine-authenticated.
+Open the existing primary workspace from the popup. Up to 20 independent
+records use worker/task/session labels, review or design intent, an explicit
+service (currently only `gemini-web`) and a CLI compatibility **label**
+(`codex`, `claude-code`, `opencode`). Each new or resumed record receives
+a fresh request ID and a 30-minute deadline. No connection to a CLI or
+provider exists. Confirm exact content and destination before producing a
+handoff; edits invalidate confirmation. Manually submit only permitted content
+to the service yourself, then paste the answer and re-enter worker/task/session/
+request or import a matching versioned result. Both require confirmation.
+Results are user-provided, never authenticated model messages.
 
-Cancel or archive clears that record's bodies; restore explicitly starts a
-new draft requiring fresh text and confirmation. Cancel does not recall
-anything already submitted externally. Storage is opt-in: save only the
-displayed binding metadata and phase, explicitly load or delete the saved
-snapshot. Loading replaces current records; previously handed-off or completed
-records reopen archived, with no body or receipt. No automatic persistence,
-clipboard reading, website access, CLI integration, or model gateway.
-Exported/copied material is outside the page's memory lifecycle. Unsaved
-drafts disappear on refresh. Use one workspace tab at a time; saving replaces
-the prior snapshot. P1 remains a separate synthetic demo and fixed probe.
+The P1b `src/text-record.js` contract is now used by the workspace, with
+version 1 neutral handoff and result envelopes. JSON and `POLTER TEXT 1`
+(line-based key + JSON-encoded scalar) are deterministic reversible forms,
+not Codex/Claude Code/OpenCode wire messages. Both preserve the question
+verbatim, source, review/design intent, all identity fields and timestamps;
+a result also includes the verbatim answer. Canonical text framing uses LF;
+CRLF framing is accepted and escaped CR/LF inside bodies is preserved.
+Manually entered textarea text follows the browser’s newline normalization;
+an unchanged imported question retains its original decoded line endings.
+Paste either form into the
+workspace; imported handoffs are drafts and require new confirmation.
+Unknown fields, duplicates, mismatches including the original question,
+invalid dates, expired requests and over-limit text are rejected. Each
+body has the existing 32,000 UTF-16 code-unit limit; whole exchange input
+is bounded to 400,000. No executable fields or identity claims are supported.
+The readonly text and explicit local downloads do not interpret markup.
 
-## #3614: detached offline review/design record contract
+Expiry is checked at confirmation/export, with a visible deadline and explicit
+mark-expired action; no polling or background submit occurs. Expiry blocks
+local confirmation, selection and handoff downloads, not visibility of text
+already displayed, manually copied or sent elsewhere. Completed receipts
+remain exportable until archived. Cancel, mark
+error, mark expired or archive clears the record's bodies. Recovery allocates
+a new request and requires new text/confirmation; collision with any other
+current card rejects recovery without changing either card. Old results cannot bind
+to recovered or completed requests. This is a local bounded workspace, not
+a durable global replay registry: clearing/loading/reopening replaces its
+memory, and exported or copied material is outside the lifecycle.
 
-The extension source module `src/text-record.js` is an independent pure-data
-contract, not wired to an extension page, model, CLI, or transport. It reuses
-P2's worker/task/intent/session and text validation and 20-record / 32,000
-UTF-16 code-unit limits; P2 and the P3 fixed probe remain unchanged in behavior.
-The user wants unattended operation; it is **not implemented**. Gemini Web is
-the first and only recognized service ID (`gemini-web`). Explicit future
-service IDs would require a reviewed metadata allowlist change, not a URL or
-adapter configuration. `claude-code`, `codex` and `opencode` are compatibility
-target labels only; no actual compatibility is asserted.
+Explicit save/load/delete uses the existing metadata key, now with a
+versioned metadata snapshot (legacy P2 metadata migrates as archived;
+its CLI compatibility default is not historical source or identity).
+Saving never includes text or confirmation. Reload starts empty; loading
+archives all saved records, and recovery requires a fresh request. One
+workspace tab at a time; saving replaces the prior snapshot. Deleting the
+snapshot does not delete current memory. P1 synthetic demo, P3 fixed probe
+and marker remain separate and unchanged.
 
-`recordDraft(records, input, now)` validates exactly service, cliTarget,
-worker, task, intent, session, request and text. Request IDs are unique in the
-bounded caller-owned ledger even across different workers/services; a new
-request must use a new ID. A draft means a local text record, not a send.
-`recordOutcome(records, input, now)` requires the exact same identity plus
-phase and only the corresponding payload: text for complete, reason for
-failed (invalid_result/unavailable/other), neither for cancelled. Each draft
-may transition once, with nondecreasing explicitly supplied integer time;
-late/repeated outcomes, wrong relationships, unknown fields (including tools,
-commands, hidden instructions), invalid text and over-limit inputs fail
-without changing the input. Both calls return only metadata, never bodies;
-no storage or automatic transfer occurs. Records are local assertions, not
-authenticated identities, proof of model provenance or actual execution.
-The API accepts ordinary plain data objects, not untrusted JS code or proxies;
-text is inert, not a command, and no semantic safety or confidentiality
-classification of free-form prose is claimed. No retry/dispatch logic.
-
-Test handoff (in poltertest, disposable copy): run
-`taskpolicy -b nice -n 19 node --test --test-name-pattern=zz-nothing tests/text-record.test.js`
-then `taskpolicy -b nice -n 19 node --test tests/text-record.test.js` from
-tools/web-agent. Negative control: replace only the
-`identity.every(key => records[index][key] === input[key])` condition with
-`true`; filter `text contract mismatch` must fail at the missing-exception
-assertion. Restore before positive suite and pack verification. No real
-browser/model/CLI, account, native host or network is required or exercised.
+No actual model or CLI gateway, transport, network, tool execution, webpage
+content access, automated submit, or account integration. Test instructions:
+run the Node baseline and unit suite in the designated disposable test user
+(`npm run test:baseline`, `npm test` in tools/web-agent), including the actual
+workspace module's inert DOM fixture. Negative control: in the workspace
+answer guard replace the full identity/question/timestamp comparison with
+`true`; the workspace request mismatch test must fail at its missing-exception
+assertion. For recovery collision, temporarily replace the filtered current workspace
+list passed to workspaceDraft with an empty list; the recovery conflict
+negative control must fail at its missing-exception assertion. Restore before
+positive suite and pack verification. Real Chrome,
+model, CLI, account and native host are not tested by these unit tests.
 
 ## Plugin mechanism and limits
 

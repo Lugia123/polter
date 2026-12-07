@@ -21,11 +21,19 @@
     <label>任务号 <input id="task" maxlength="10" inputmode="numeric" autocomplete="off"></label>
     <label>意图 <select id="intent"><option>审核</option><option>设计</option></select></label>
     <label>手工会话标签 <input id="session" maxlength="64" autocomplete="off"></label>
+    <label>服务标签 <select id="service"><option value="gemini-web">Gemini Web</option></select></label>
+    <label>CLI 兼容目标（仅标签） <select id="cliTarget"><option value="codex">Codex</option><option value="claude-code">Claude Code</option><option value="opencode">OpenCode</option></select></label>
+    <p>请求号自动生成，30 分钟有效，不代表真实 CLI 连接。</p>
     <button id="create" class="button primary">新建记录</button>
+  </section>
+  <section id="import-panel" class="panel">
+    <h2>导入交接卡</h2>
+    <label>粘贴纯文本或 JSON <textarea id="import-text" maxlength="400000" autocomplete="off"></textarea></label>
+    <button id="import-card" class="button">确认导入交接卡</button>
   </section>
   <section class="panel">
     <h2>本地记录</h2>
-    <p>默认空工作区；正文只在当前页面内存。仅点击保存才保存元数据（标识、任务、意图、会话、状态），重开必须手动载入；关闭或刷新丢失正文，已交接/完成的记录恢复为归档，不会重放。</p>
+    <p>默认空工作区；正文只在当前页面内存。仅点击保存才保存元数据（标识、任务、意图、会话、请求、服务、CLI 标签、时间、状态），重开必须手动载入；关闭或刷新丢失正文，保存的记录恢复为归档，不会重放。</p>
     <label class="check"><input id="storage-confirm" type="checkbox"> 我确认本地元数据操作（载入会替换当前记录并丢失正文；删除仅清除已保存元数据）</label>
     <div class="button-row">
       <button id="save" class="button">保存元数据</button>
