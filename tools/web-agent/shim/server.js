@@ -1,7 +1,7 @@
 import { createServer } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { driveGemini, conversationUrl } from './driver-applescript.js';
+import { createGeminiDriver, validTab, sameTab } from './driver-applescript.js';
 
 export const MODEL = 'gemini-web';
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
@@ -9,7 +9,7 @@ export const MAX_PROMPT_CHARS = 8192;
 const MAX_SYSTEM_CHARS = 2000;
 const MAX_CONVERSATIONS = 8;
 const statuses = {
-  'no-tab': 503, 'wrong-browser-instance': 503, 'not-logged-in': 401, blocked: 429, busy: 429,
+  'no-tab': 503, 'wrong-browser-instance': 503, 'tab-lost': 502, 'not-logged-in': 401, blocked: 429, busy: 429,
   timeout: 504, 'empty-message': 400, 'page-changed': 502,
 };
 
@@ -86,7 +86,7 @@ export function mergeMessages(messages) {
   return {prompt: system + retained + question, dropped: start, droppedSystem};
 }
 
-export function createShim(driver = driveGemini) {
+export function createShim(driver = createGeminiDriver(), {closeTab = driver.closeTab} = {}) {
   let pending = false;
   const conversations = new Map();
   return createServer(async (req, res) => {
@@ -129,18 +129,24 @@ export function createShim(driver = driveGemini) {
       if (typeof first !== 'string' || !first.trim()) return error(res, 400, 'empty-message');
       const key = createHash('sha256').update(first).digest('hex');
       const target = conversations.get(key) ?? null;
-      const result = await driver(merged.prompt, {conversationUrl: target});
+      const result = await driver(merged.prompt, {tab: target});
       if (typeof result?.error === 'string') return error(res, statuses[result.error] ?? 502, result.error);
       if (typeof result?.text !== 'string') return error(res, 502, 'driver-error');
-      const url = conversationUrl(result.conversationUrl);
-      // Never route a new key to an existing key's chat or accept a changed
-      // conversation for a known key.
-      if (!url || (target ? url !== target : [...conversations.values()].includes(url))) {
-        return error(res, 502, target ? 'page-changed' : 'new-conversation-failed');
+      const tab = result.tab;
+      // No key may claim a different owned tab or another key's conversation.
+      if (!validTab(tab) || (target ? !sameTab(tab, target) || tab.conversationUrl !== target.conversationUrl
+        : [...conversations.values()].some(existing => sameTab(existing, tab) || existing.conversationUrl === tab.conversationUrl))) {
+        return error(res, 502, target ? 'tab-lost' : 'new-conversation-failed');
       }
       conversations.delete(key);
-      conversations.set(key, url);
-      if (conversations.size > MAX_CONVERSATIONS) conversations.delete(conversations.keys().next().value);
+      conversations.set(key, tab);
+      if (conversations.size > MAX_CONVERSATIONS) {
+        const oldest = conversations.keys().next().value;
+        const evicted = conversations.get(oldest);
+        conversations.delete(oldest);
+        // The driver independently verifies that this is still its own tab.
+        if (!await closeTab?.(evicted)) console.warn('[gemini-shim] evicted tab could not be verified/closed');
+      }
       const metadata = {
         id: 'chatcmpl-' + randomUUID(),
         created: Math.floor(Date.now() / 1000), model: MODEL,

@@ -48,23 +48,47 @@ on run argv
 end run
 `;
 
-const navigate = `
+const createTab = `
 on run argv
   set wi to item 1 of argv as integer
-  set ti to item 2 of argv as integer
-  set destination to item 3 of argv
+  set destination to item 2 of argv
   if application "Google Chrome" is not running then error number -600
   tell application "Google Chrome"
     set w to window id wi
-    set URL of tab id ti of w to destination
+    set madeTab to make new tab at end of tabs of w with properties {URL:destination}
+    return (id of madeTab) as text
+  end tell
+end run
+`;
+
+// Check the private document marker immediately before closing the precise ID.
+// A reloaded/navigated, moved or replaced tab is left alone rather than guessed.
+const closeOwnedTab = `
+on run argv
+  set wi to item 1 of argv as integer
+  set ti to item 2 of argv as integer
+  set proof to item 3 of argv
+  if application "Google Chrome" is not running then return "lost"
+  tell application "Google Chrome"
+    set w to window id wi
+    set t to tab id ti of w
+    tell t to set verified to execute javascript proof
+    if verified is not "owned" then return "lost"
+    close t
+    return "closed"
   end tell
 end run
 `;
 
 // Navigation is not permission to send: verify the actual document URL and
 // visible input on the selected tab before injecting the prompt.
+const answerSelector = 'model-response, message-content, [data-message-author-role="assistant"], .model-response-text';
+const userSelector = 'user-query, user-query-content, [data-message-author-role="user"]';
 const inspectPage = `JSON.stringify({
   url: location.href,
+  owner: window.__polterShimOwner ?? null,
+  answers: document.querySelectorAll(${JSON.stringify(answerSelector)}).length,
+  users: document.querySelectorAll(${JSON.stringify(userSelector)}).length,
   ready: document.readyState !== 'loading' && [...document.querySelectorAll(
     'rich-textarea .ql-editor[role="textbox"], rich-textarea [contenteditable="true"], .ql-editor[contenteditable="true"], [contenteditable="true"][role="textbox"], textarea, [contenteditable="true"]'
   )].some(node => node.getClientRects().length > 0 && !node.closest('[hidden], [aria-hidden="true"]') &&
@@ -105,61 +129,103 @@ function normalize(error, selected) {
   return 'driver-error';
 }
 
-export async function driveGemini(prompt, { conversationUrl: target = null, run = exec } = {}) {
-  const deadline = Date.now() + 150000;
-  const call = async (script, ...args) => {
+function tabRows(rows) {
+  return rows.split('\n').map(row => row.split(FIELD_SEPARATOR)).filter(row =>
+    row.length === 3 && /^\d+$/.test(row[0]) && /^\d+$/.test(row[1]));
+}
+
+export function sameTab(a, b) {
+  return Boolean(a && b && a.windowId === b.windowId && a.tabId === b.tabId);
+}
+
+export function validTab(tab) {
+  return Boolean(tab && typeof tab.windowId === 'string' && /^\d+$/.test(tab.windowId) &&
+    typeof tab.tabId === 'string' && /^\d+$/.test(tab.tabId) &&
+    typeof tab.conversationUrl === 'string' && conversationUrl(tab.conversationUrl) === tab.conversationUrl);
+}
+
+// Each shim instance owns its own set of tab identities. Nothing supplied by
+// an HTTP client is ever accepted as an owned tab.
+export function createGeminiDriver({run = exec, wait = sleep} = {}) {
+  const owned = new Map();
+  const call = async (deadline, script, ...args) => {
     const timeout = Math.min(10000, deadline - Date.now());
-    if (timeout <= 0) throw Object.assign(new Error('deadline'), { code: 'ETIMEDOUT' });
-    const { stdout } = await run('/usr/bin/osascript', ['-e', script, ...args], {
+    if (timeout <= 0) throw Object.assign(new Error('deadline'), {code:'ETIMEDOUT'});
+    const {stdout} = await run('/usr/bin/osascript', ['-e', script, ...args], {
       timeout, maxBuffer: 1024 * 1024,
     });
     return stdout.trim();
   };
-  let selected;
-  try {
-    const rows = await call(enumerate);
-    selected = rows.split('\n').map(row => row.split(FIELD_SEPARATOR)).find(row =>
-      row.length === 3 && /^\d+$/.test(row[0]) && /^\d+$/.test(row[1]) && isGeminiApp(row[2]));
-    if (!selected) {
-      // AppleScript may address a different Chrome instance than the one
-      // containing Gemini. Check only top-level browser executables, not helpers.
-      try {
-        const pattern = '^/.*Google Chrome[.]app/Contents/MacOS/Google Chrome([[:space:]]|$)';
-        const {stdout} = await run('/usr/bin/pgrep', ['-af', pattern], {
-          timeout: 5000, maxBuffer: 1024 * 1024,
-        });
-        if (stdout.trim().split('\n').filter(line => line.trim()).length > 1) {
-          return {error: 'wrong-browser-instance'};
-        }
-      } catch {
-        // pgrep exits nonzero when nothing matches; diagnostics are best effort.
-      }
-      return {error: 'no-tab'};
-    }
-    const [windowId, tabId, currentUrl] = selected;
-    const fresh = target === null;
-    if (!fresh && conversationUrl(target) !== target) return {error: 'page-changed'};
-    const destination = fresh ? appRoot(currentUrl) : target;
-    const failedNavigation = fresh ? 'new-conversation-failed' : 'page-changed';
-    const evaluate = (js, activate = 'no') => call(execute, windowId, tabId, js, activate);
-    const sameDestination = url => {
-      try {
-        const actual = new URL(url);
-        return actual.origin + actual.pathname.replace(/\/$/, '') === destination;
-      } catch {
-        return false;
-      }
-    };
 
+  async function drive(prompt, {tab: target = null} = {}) {
+    const deadline = Date.now() + 150000;
+    const invoke = (script, ...args) => call(deadline, script, ...args);
+    const fresh = target === null;
+    let selected, marker, destination;
+    const fail = step => {
+      console.warn(`[gemini-shim] ${fresh ? 'new conversation failed' : 'owned tab lost'}: ${step}`);
+      return {error:fresh ? 'new-conversation-failed' : 'tab-lost'};
+    };
     try {
-      // Always navigate for a new key (never send into an existing chat).
-      if (fresh || !sameDestination(currentUrl)) await call(navigate, windowId, tabId, destination);
+      const rows = tabRows(await invoke(enumerate));
+      if (!fresh) {
+        const entry = owned.get(target.tabId);
+        if (!entry || !sameTab(entry.tab, target) || entry.tab.conversationUrl !== target.conversationUrl) return fail('not owned');
+        selected = rows.find(row => row[0] === target.windowId && row[1] === target.tabId);
+        if (!selected || conversationUrl(selected[2]) !== target.conversationUrl) return fail('tab missing or URL changed');
+        marker = entry.marker;
+        destination = target.conversationUrl;
+      } else {
+        const anchor = rows.find(row => isGeminiApp(row[2]));
+        if (!anchor) {
+          // AppleScript may address a second Chrome instance. Diagnostic only.
+          try {
+            const pattern = '^/.*Google Chrome[.]app/Contents/MacOS/Google Chrome([[:space:]]|$)';
+            const {stdout} = await run('/usr/bin/pgrep', ['-af', pattern], {
+              timeout: 5000, maxBuffer: 1024 * 1024,
+            });
+            if (stdout.trim().split('\n').filter(line => line.trim()).length > 1) return {error:'wrong-browser-instance'};
+          } catch {}
+          return {error:'no-tab'};
+        }
+        destination = appRoot(anchor[2]);
+        // Snapshot every existing tab ID, including non-Gemini tabs. Never
+        // allow an existing tab to become ours, even if Chrome returns its ID.
+        const originalIds = new Set(rows.map(row => row[1]));
+        let newId;
+        try {
+          newId = await invoke(createTab, anchor[0], destination);
+        } catch {
+          return fail('create tab');
+        }
+        if (!/^\d+$/.test(newId) || originalIds.has(newId) || owned.has(newId)) return fail('created tab ID is not new');
+        selected = [anchor[0], newId];
+        marker = randomUUID();
+      }
+
+      const [windowId, tabId] = selected;
+      const evaluate = (js, activate = 'no') => invoke(execute, windowId, tabId, js, activate);
+      const sameDestination = url => {
+        try {
+          const actual = new URL(url);
+          return actual.origin + actual.pathname.replace(/\/$/, '') === destination;
+        } catch {
+          return false;
+        }
+      };
+
+      // The only target is the captured ID, never the active tab or anchor.
       const navigationDeadline = Math.min(Date.now() + 20000, deadline);
       let ready = false;
-      while (Date.now() < navigationDeadline) {
+      for (let attempt = 0; attempt < 50 && Date.now() < navigationDeadline; attempt++) {
         try {
           const page = JSON.parse(await evaluate(inspectPage, 'yes'));
-          if (sameDestination(page.url) && page.ready) {
+          if (page.ready) {
+            if (!sameDestination(page.url)) return fail('unexpected page URL');
+            if (fresh && (page.answers !== 0 || page.users !== 0)) {
+              return fail(`new tab not empty: ${page.answers ?? 'unknown'} existing answer nodes, ${page.users ?? 'unknown'} existing user nodes`);
+            }
+            if (!fresh && page.owner !== marker) return fail('ownership marker missing');
             ready = true;
             break;
           }
@@ -168,49 +234,68 @@ export async function driveGemini(prompt, { conversationUrl: target = null, run 
           // Chrome may temporarily refuse JS while replacing the document.
           if (['automation-denied', 'page-changed', 'timeout'].includes(normalize(error, true))) break;
         }
-        await sleep(400);
+        await wait(400);
       }
-      if (!ready) return {error: failedNavigation};
-    } catch {
-      return {error: failedNavigation};
-    }
+      if (!ready) return fail('tab did not reach a ready page');
 
-    const key = '__polterBridge_' + randomUUID().replaceAll('-', '');
-    const slot = 'window[' + JSON.stringify(key) + ']';
-    const bootstrap = `(() => {
-      // Recheck immediately before sending in case the user switched chats.
-      if (location.origin + location.pathname.replace(/\\/$/, '') !== ${JSON.stringify(destination)}) return 'page-changed';
-      ${slot} = {state:'pending'};
-      (${runPageBridge.toString()})('send', ${JSON.stringify(prompt)})
-        .then(result => { ${slot} = {state:'done', result}; },
-              () => { ${slot} = {state:'done', result:{error:'driver-error'}}; });
-      return 'started';
-    })()`;
-    if (await evaluate(bootstrap, 'yes') !== 'started') return { error: failedNavigation };
-    let observedConversation = fresh ? null : target;
-    while (Date.now() < deadline) {
-      await sleep(400);
-      const state = JSON.parse(await evaluate(`JSON.stringify({state: ${slot} ?? null, url: location.href})`));
-      if (!state.state) return { error: 'page-changed' };
-      const url = conversationUrl(state.url);
-      // Only a new chat may transition from the app root to its own ID.
-      if (observedConversation ? url !== observedConversation
-        : !sameDestination(state.url) && (!url || appRoot(url) !== destination)) return {error: 'page-changed'};
-      if (url) observedConversation = url;
-      if (state.state.state === 'done') {
-        // Do not turn a successful answer into an error if cleanup fails.
-        await evaluate(`delete ${slot}`).catch(() => {});
-        const result = state.state.result;
-        if (result?.error) {
-          if (fresh && ['not-logged-in', 'no-input'].includes(result.error)) return {error: failedNavigation};
-          return result;
+      const key = '__polterBridge_' + randomUUID().replaceAll('-', '');
+      const slot = 'window[' + JSON.stringify(key) + ']';
+      const bootstrap = `(() => {
+        if (location.origin + location.pathname.replace(/\\/$/, '') !== ${JSON.stringify(destination)}) return 'page-changed';
+        if (${fresh}) {
+          if (document.querySelectorAll(${JSON.stringify(answerSelector)}).length !== 0 ||
+              document.querySelectorAll(${JSON.stringify(userSelector)}).length !== 0) return 'not-empty';
+          window.__polterShimOwner = ${JSON.stringify(marker)};
+        } else if (window.__polterShimOwner !== ${JSON.stringify(marker)}) return 'tab-lost';
+        ${slot} = {state:'pending'};
+        (${runPageBridge.toString()})('send', ${JSON.stringify(prompt)})
+          .then(result => { ${slot} = {state:'done', result}; },
+                () => { ${slot} = {state:'done', result:{error:'driver-error'}}; });
+        return 'started';
+      })()`;
+      const started = await evaluate(bootstrap, 'yes');
+      if (started !== 'started') return fail(started === 'not-empty' ? 'pre-send recheck not empty' : 'pre-send tab or URL changed');
+      let observedConversation = fresh ? null : destination;
+      while (Date.now() < deadline) {
+        await wait(400);
+        const state = JSON.parse(await evaluate(`JSON.stringify({state: ${slot} ?? null, url: location.href, owner: window.__polterShimOwner ?? null})`));
+        if (!state.state || state.owner !== marker) return fail('document lost while waiting');
+        const url = conversationUrl(state.url);
+        if (observedConversation ? url !== observedConversation
+          : !sameDestination(state.url) && (!url || appRoot(url) !== destination)) return fail('conversation URL changed');
+        if (url) observedConversation = url;
+        if (state.state.state === 'done') {
+          await evaluate(`delete ${slot}`).catch(() => {});
+          const result = state.state.result;
+          if (result?.error) {
+            if (fresh && ['not-logged-in', 'no-input'].includes(result.error)) return fail(result.error);
+            return result;
+          }
+          if (!url || typeof result?.text !== 'string') return fail('missing conversation URL or answer');
+          const tab = {windowId, tabId, conversationUrl:url};
+          owned.set(tabId, {tab, marker});
+          return {...result, tab};
         }
-        if (!url) return {error: failedNavigation};
-        return {...result, conversationUrl: url};
       }
+      return {error:'timeout'};
+    } catch (error) {
+      const code = normalize(error, Boolean(selected));
+      if (code === 'page-changed' || (!fresh && code === 'no-tab')) return fail('tab disappeared');
+      return {error:code};
     }
-    return { error: 'timeout' };
-  } catch (error) {
-    return { error: normalize(error, Boolean(selected)) };
   }
+
+  drive.closeTab = async tab => {
+    const entry = owned.get(tab?.tabId);
+    if (!entry || !sameTab(entry.tab, tab) || entry.tab.conversationUrl !== tab.conversationUrl) return false;
+    owned.delete(tab.tabId);
+    const proof = `(() => location.origin + location.pathname.replace(/\\/$/, '') === ${JSON.stringify(tab.conversationUrl)} &&
+      window.__polterShimOwner === ${JSON.stringify(entry.marker)} ? 'owned' : 'lost')()`;
+    try {
+      return await call(Date.now() + 10000, closeOwnedTab, tab.windowId, tab.tabId, proof) === 'closed';
+    } catch {
+      return false;
+    }
+  };
+  return drive;
 }

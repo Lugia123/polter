@@ -1,18 +1,23 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { runInNewContext } from 'node:vm';
 import { createShim, listen, MAX_PROMPT_CHARS } from '../server.js';
-import { driveGemini, isGeminiApp } from '../driver-applescript.js';
+import { createGeminiDriver, isGeminiApp } from '../driver-applescript.js';
 
-async function fixture(t, driver, { autoConversation = true } = {}) {
+const fakeTab = (id, conversationUrl = 'https://gemini.google.com/u/2/app/fake-' + id) =>
+  ({windowId:'1', tabId:String(id), conversationUrl});
+const driveGemini = (prompt, {run, wait} = {}) => createGeminiDriver({run, wait})(prompt);
+
+async function fixture(t, driver, {autoConversation = true, closeTab = driver.closeTab ?? (async () => true)} = {}) {
   let nextId = 0;
   const server = listen(createShim(async (prompt, route) => {
     const result = await driver(prompt, route);
-    if (autoConversation && typeof result?.text === 'string' && !('conversationUrl' in result)) {
-      return {...result, conversationUrl: route.conversationUrl ?? 'https://gemini.google.com/u/2/app/fake-' + ++nextId};
+    if (autoConversation && typeof result?.text === 'string' && !('tab' in result)) {
+      return {...result, tab: route.tab ?? fakeTab(++nextId)};
     }
     return result;
-  }), 0);
+  }, {closeTab}), 0);
   await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
   assert.equal(server.address().address, '127.0.0.1');
@@ -57,7 +62,7 @@ test('models and completion include history before the last user message', async
 });
 
 for (const [code, status] of [
-  ['no-tab',503], ['wrong-browser-instance',503], ['not-logged-in',401], ['timeout',504],
+  ['no-tab',503], ['wrong-browser-instance',503], ['tab-lost',502], ['not-logged-in',401], ['timeout',504],
   ['page-changed',502], ['no-input',502], ['blocked',429],
 ]) {
   test(`preserves ${code}`, async t => {
@@ -111,28 +116,16 @@ test('Gemini tab URL requires exact HTTPS origin and app path', () => {
     assert.equal(isGeminiApp(url), false);
 });
 
-test('enumeration selects real tab-delimited IDs and continues through polling', async () => {
-  const calls = [];
-  const replies = [
-    '123\t456\thttps://example.com/\n311003116\t311004051\thttps://gemini.google.com/u/2/app/761fda98788ed26e?pageId=none\n',
-    '',
-    JSON.stringify({url:'https://gemini.google.com/u/2/app', ready:true}),
-    'started',
-    JSON.stringify({state:{state:'done', result:{text:'fake reply'}}, url:'https://gemini.google.com/u/2/app/new-chat'}),
-    'true',
-  ];
-  const result = await driveGemini('hello', {run: async (file, args) => {
-    calls.push({file, args});
-    return {stdout: replies.shift()};
-  }});
-  assert.deepEqual(result, {text:'fake reply', conversationUrl:'https://gemini.google.com/u/2/app/new-chat'});
-  assert.equal(calls.length, 6);
-  for (const {file, args} of calls.slice(1)) {
-    assert.equal(file, '/usr/bin/osascript');
-    assert.deepEqual(args.slice(2, 4), ['311003116', '311004051']);
-  }
-  assert.equal(calls[1].args.at(-1), 'https://gemini.google.com/u/2/app');
-  assert.equal(calls[3].args.at(-1), 'yes');
+test('enumeration selects a Gemini account and sends only in the newly created tab ID', async () => {
+  const chrome = fakeChrome();
+  const result = await chrome.driver('hello');
+  assert.deepEqual(result, {text:'reply', tab:fakeTab(101, 'https://gemini.google.com/u/2/app/chat-101')});
+  assert.deepEqual(chrome.created, ['101']);
+  assert.deepEqual(chrome.sent, ['101']);
+  assert.ok(chrome.calls.filter(args => args[1]?.includes('execute javascript js')).every(args =>
+    args[2] === '1' && args[3] === '101'));
+  assert.equal(chrome.tabs.has('2'), true);
+  assert.equal(chrome.tabs.has('3'), true);
 });
 
 test('literal tab separators and malformed IDs never reach execution', async () => {
@@ -377,8 +370,8 @@ test('missing or blank current user and oversized user content are rejected', as
 test('different first user keys create separate conversations and same key reuses', async t => {
   const requests = [];
   const api = await fixture(t, async (_prompt, route) => {
-    requests.push(route.conversationUrl);
-    return {text:'ok', conversationUrl:route.conversationUrl ?? 'https://gemini.google.com/u/2/app/chat-' + requests.length};
+    requests.push(route.tab);
+    return {text:'ok', tab:route.tab ?? fakeTab(requests.length)};
   }, {autoConversation:false});
   const send = async messages => assert.equal((await api.complete(messages)).status, 200);
   await send([{role:'user',content:'A original'}]);
@@ -388,34 +381,36 @@ test('different first user keys create separate conversations and same key reuse
     {role:'user',content:'A original'}, {role:'assistant',content:'a reply'},
     {role:'user',content:'follow-up A'},
   ]);
-  assert.deepEqual(requests, [null, null, 'https://gemini.google.com/u/2/app/chat-1']);
+  assert.deepEqual(requests, [null, null, fakeTab(1)]);
 });
 
-test('conversation pool keeps eight most recently used keys and only forgets the oldest', async t => {
-  const requests = [];
-  const api = await fixture(t, async (_prompt, route) => {
-    requests.push(route.conversationUrl);
-    return {text:'ok', conversationUrl:route.conversationUrl ?? 'https://gemini.google.com/app/chat-' + requests.length};
-  }, {autoConversation:false});
+test('conversation pool keeps eight most recently used keys and closes only created tabs', async t => {
+  const chrome = fakeChrome();
+  const api = await fixture(t, chrome.driver, {autoConversation:false});
   const send = async key => assert.equal((await api.complete([{role:'user',content:key}])).status, 200);
   for (let i=0; i<8; i++) await send('key-' + i);
   await send('key-0'); // refresh oldest
   await send('key-8'); // evicts key-1
   await send('key-0');
-  await send('key-1');
-  assert.deepEqual(requests, [
-    ...Array(8).fill(null), 'https://gemini.google.com/app/chat-1',
-    null, 'https://gemini.google.com/app/chat-1', null,
-  ]);
+  await send('key-1'); // creates a new tab and evicts key-2
+  assert.deepEqual(chrome.created, ['101','102','103','104','105','106','107','108','109','110']);
+  assert.deepEqual(chrome.closed, ['102','103']);
+  assert.deepEqual(chrome.sent.slice(-4), ['101','109','101','110']);
+  assert.equal(chrome.tabs.has('2'), true);
+  assert.equal(chrome.tabs.has('3'), true);
+  // A caller cannot use even a valid-looking original tab as an owned close.
+  const before = chrome.calls.length;
+  assert.equal(await chrome.driver.closeTab(fakeTab(2, chrome.tabs.get('2').url)), false);
+  assert.equal(chrome.calls.length, before);
 });
 
 test('new conversation failure never falls back or records an invalid route', async t => {
   const routes = [];
   const api = await fixture(t, async (_prompt, route) => {
-    routes.push(route.conversationUrl);
+    routes.push(route.tab);
     if (routes.length === 1) return {error:'new-conversation-failed'};
-    if (routes.length === 2) return {text:'wrong', conversationUrl:'https://gemini.google.com/u/2/app'};
-    return {text:'ok', conversationUrl:'https://gemini.google.com/u/2/app/good'};
+    if (routes.length === 2) return {text:'wrong', tab:fakeTab(2, 'https://gemini.google.com/u/2/app')};
+    return {text:'ok', tab:fakeTab(3, 'https://gemini.google.com/u/2/app/good')};
   }, {autoConversation:false});
   for (let i=0; i<2; i++) await expectError(await api.complete(), 502, 'new-conversation-failed');
   assert.equal((await api.complete()).status, 200);
@@ -423,50 +418,32 @@ test('new conversation failure never falls back or records an invalid route', as
 });
 
 test('new key cannot claim another active key conversation URL', async t => {
-  const api = await fixture(t, async () => ({text:'reply', conversationUrl:'https://gemini.google.com/app/shared'}), {autoConversation:false});
+  const api = await fixture(t, async () => ({text:'reply', tab:fakeTab(1, 'https://gemini.google.com/app/shared')}), {autoConversation:false});
   assert.equal((await api.complete([{role:'user',content:'A'}])).status, 200);
   await expectError(await api.complete([{role:'user',content:'B'}]), 502, 'new-conversation-failed');
 });
 
-test('driver navigates back to stored conversation before sending and skips navigation when already there', async () => {
-  const target = 'https://gemini.google.com/u/2/app/chat-A';
-  for (const initial of ['https://gemini.google.com/u/2/app/chat-B', target + '?pageId=none']) {
-    const calls = [];
-    const replies = [
-      '1\t2\t' + initial,
-      ...(initial.includes('chat-B') ? [''] : []),
-      JSON.stringify({url:target, ready:true}), 'started',
-      JSON.stringify({state:{state:'done', result:{text:'ok'}}, url:target}),
-      'true',
-    ];
-    const result = await driveGemini('hello', {conversationUrl:target, run: async (_file, args) => {
-      calls.push(args);
-      return {stdout:replies.shift()};
-    }});
-    assert.deepEqual(result, {text:'ok', conversationUrl:target});
-    const navigations = calls.filter(args => /set URL of tab/.test(args[1]));
-    assert.equal(navigations.length, initial.includes('chat-B') ? 1 : 0);
-    if (navigations.length) assert.equal(navigations[0].at(-1), target);
-    assert.ok(calls.some(args => args[4]?.includes('runPageBridge')));
-  }
+test('driver reuses the same owned tab without creating or navigating another', async () => {
+  const chrome = fakeChrome();
+  const first = await chrome.driver('hello');
+  const second = await chrome.driver('again', {tab:first.tab});
+  assert.deepEqual(second, first);
+  assert.deepEqual(chrome.created, ['101']);
+  assert.deepEqual(chrome.sent, ['101','101']);
+  assert.equal(chrome.tabs.has('2'), true);
 });
 
-test('driver reports new conversation navigation or login failure before sending', async () => {
-  for (const failure of ['navigation', 'login']) {
-    const calls = [];
-    const result = await driveGemini('secret prompt', {run:async (_file, args) => {
-      calls.push(args);
-      if (calls.length === 1) return {stdout:'1\t2\thttps://gemini.google.com/u/2/app/old'};
-      if (calls.length === 2) {
-        if (failure === 'navigation') throw Object.assign(new Error('timeout'), {code:'ETIMEDOUT'});
-        return {stdout:''};
-      }
-      if (calls.length === 3) return {stdout:JSON.stringify({url:'https://gemini.google.com/u/2/app', ready:false, login:true})};
-      throw new Error('unexpected execution');
-    }});
+test('driver reports creation and login failures before sending', async () => {
+  for (const failure of ['create', 'login', 'existing-id']) {
+    const chrome = fakeChrome({failure});
+    const result = await chrome.driver('secret prompt');
+    if (failure === 'existing-id') {
+      const originalTabCalls = chrome.calls.filter(args => args[3] === '2');
+      assert.equal(originalTabCalls.length, 0, 'an existing tab ID must be rejected before any script runs there');
+    }
     assert.deepEqual(result, {error:'new-conversation-failed'});
-    assert.equal(calls.length, failure === 'navigation' ? 2 : 3);
-    assert.ok(calls.every(args => !args.some(arg => arg.includes('secret prompt'))));
+    assert.deepEqual(chrome.sent, []);
+    assert.ok(chrome.calls.every(args => !args.some(arg => arg.includes('secret prompt'))));
   }
 });
 
@@ -486,3 +463,127 @@ for (const [count, code] of [[2, 'wrong-browser-instance'], [1, 'no-tab']]) {
     assert.deepEqual(calls, ['/usr/bin/osascript', '/usr/bin/pgrep']);
   });
 }
+
+// A fake Chrome transport with independent tab documents and explicit ownership
+// markers. No subprocess is spawned; even the close proof runs in an isolated VM.
+function fakeChrome({failure} = {}) {
+  const root = 'https://gemini.google.com/u/2/app';
+  const tabs = new Map([
+    ['2', {url:root + '/user-existing', owner:null, answers:6, users:4}],
+    ['3', {url:'https://example.com/', owner:null, answers:0, users:0}],
+  ]);
+  const calls = [], created = [], sent = [], closed = [];
+  let next = 100;
+  const run = async (file,args) => {
+    assert.equal(file, '/usr/bin/osascript');
+    calls.push(args);
+    const script = args[1];
+    if (script.includes('repeat with w in windows')) {
+      return {stdout:[...tabs].map(([id,page]) => ['1',id,page.url].join('\t')).join('\n')};
+    }
+    if (script.includes('make new tab')) {
+      assert.equal(args[2], '1');
+      assert.equal(args[3], root);
+      if (failure === 'create') throw Object.assign(new Error('timeout'), {code:'ETIMEDOUT'});
+      if (failure === 'existing-id') return {stdout:'2'};
+      const id = String(++next);
+      tabs.set(id, {url:root, owner:null, answers:failure === 'nonempty' ? 2 : 0, users:0});
+      created.push(id);
+      return {stdout:id};
+    }
+    const id = args[3];
+    const page = tabs.get(id);
+    if (!page) throw Object.assign(new Error('missing tab'), {stderr:'-1728'});
+    const js = args[4];
+    if (script.includes('close t')) {
+      assert.ok(script.indexOf('verified is not "owned"') < script.indexOf('close t'));
+      const result = runInNewContext(js, {location:new URL(page.url), window:{__polterShimOwner:page.owner}});
+      if (result === 'owned') {
+        closed.push(id);
+        tabs.delete(id);
+        return {stdout:'closed'};
+      }
+      return {stdout:'lost'};
+    }
+    assert.notEqual(id, '2', 'never execute a script in user Gemini tab');
+    assert.notEqual(id, '3', 'never execute a script in user non-Gemini tab');
+    if (js.includes('answers:')) {
+      return {stdout:JSON.stringify({
+        ...page, ready:failure !== 'login', login:failure === 'login',
+      })};
+    }
+    if (js.includes('runPageBridge')) {
+      if (failure === 'pre-send-nonempty') {
+        const document = {querySelectorAll: selector => selector.includes('model-response') ? [1] : []};
+        // Execute actual guard; any attempt to start the bridge would throw.
+        return {stdout:runInNewContext(js, {document,location:new URL(page.url)})};
+      }
+      const marker = JSON.parse(js.match(/window\.__polterShimOwner = ("[^"]+");/)[1]);
+      if (page.owner) assert.equal(marker, page.owner);
+      else page.owner = marker;
+      sent.push(id);
+      page.url = root + '/chat-' + id;
+      page.answers++;
+      return {stdout:'started'};
+    }
+    if (js.includes('state: window[')) return {stdout:JSON.stringify({
+      state:{state:'done',result:{text:'reply'}},url:page.url,owner:page.owner,
+    })};
+    if (js.startsWith('delete ')) return {stdout:'true'};
+    throw new Error('unexpected script');
+  };
+  return {tabs,calls,created,sent,closed,driver:createGeminiDriver({run,wait:async () => {}})};
+}
+
+test('new dedicated tab with existing answer nodes is rejected before sending', async () => {
+  const chrome = fakeChrome({failure:'nonempty'});
+  assert.deepEqual(await chrome.driver('private prompt'), {error:'new-conversation-failed'});
+  assert.deepEqual(chrome.created, ['101']);
+  assert.deepEqual(chrome.sent, []);
+  assert.ok(chrome.calls.every(args => !args.some(arg => arg.includes('private prompt'))));
+});
+
+test('new chat bootstrap independently refuses existing responses immediately before sending', async () => {
+  const chrome = fakeChrome({failure:'pre-send-nonempty'});
+  assert.deepEqual(await chrome.driver('private prompt'), {error:'new-conversation-failed'});
+  assert.deepEqual(chrome.sent, []);
+});
+
+test('lost dedicated tab returns tab-lost without creating or sending in another tab', async t => {
+  const chrome = fakeChrome();
+  const api = await fixture(t, chrome.driver, {autoConversation:false});
+  assert.equal((await api.complete()).status, 200);
+  chrome.tabs.delete('101');
+  await expectError(await api.complete(), 502, 'tab-lost');
+  await expectError(await api.complete(), 502, 'tab-lost');
+  assert.deepEqual(chrome.created, ['101']);
+  assert.deepEqual(chrome.sent, ['101']);
+});
+
+test('reloaded or navigated owned tab is no longer eligible for reuse or closing', async () => {
+  for (const reason of ['marker', 'url']) {
+    const chrome = fakeChrome();
+    const first = await chrome.driver('hello');
+    const page = chrome.tabs.get('101');
+    if (reason === 'marker') page.owner = null;
+    else page.url = 'https://gemini.google.com/u/2/app/user-existing';
+    assert.deepEqual(await chrome.driver('again', {tab:first.tab}), {error:'tab-lost'});
+    assert.equal(await chrome.driver.closeTab(first.tab), false);
+    assert.deepEqual(chrome.closed, []);
+    assert.deepEqual(chrome.sent, ['101']);
+    assert.equal(chrome.tabs.has('101'), true);
+  }
+});
+
+test('different keys send A/B/A into two distinct dedicated tabs', async t => {
+  const chrome = fakeChrome();
+  const api = await fixture(t, chrome.driver, {autoConversation:false});
+  for (const messages of [
+    [{role:'user',content:'A first'}],
+    [{role:'user',content:'B first'}],
+    [{role:'user',content:'A first'}, {role:'assistant',content:'reply'}, {role:'user',content:'A again'}],
+  ]) assert.equal((await api.complete(messages)).status, 200);
+  assert.deepEqual(chrome.created, ['101','102']);
+  assert.deepEqual(chrome.sent, ['101','102','101']);
+  assert.deepEqual(chrome.closed, []);
+});
