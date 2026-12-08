@@ -2,7 +2,7 @@
 
 > **2026-12-08 · #3637 只读设计。** 本文只比较「本地 shim 怎么把请求送进已登录的 Gemini 页面并取回回答」这一条链路，不实现、不改代码/manifest/权限、不启动服务或浏览器、不做 git 写。事实来源分三类并逐条标注：**仓内代码/文档**（给 `文件:行`）、**总管转述的用户实测**（2026-12-08，本文未见原始日志）、**未验**（没有证据，不推测）。
 >
-> 上游文档：`docs/web-agent-feasibility_CN.md`（条款与 CLI 入口）、`docs/polter-web-gateway-design_CN.md`（主设计）、`docs/web-agent-handover_CN.md`（现状交接）。
+> 上游文档：`docs/web-agent-feasibility_CN.md`（文面事实与 CLI 入口）、`docs/polter-web-gateway-design_CN.md`（主设计）、`docs/web-agent-handover_CN.md`（现状交接）。
 
 ## 0. 一句话结论
 
@@ -24,9 +24,8 @@
 | 1.8 | Web Agent 插件目前是 page 插件、默认关闭：`wants.exec` 为空、`wants.network=false`、无 `agent_cli`；`Plugin.Manifest.shape` 由 `exec == null` 决定 page/resident | `plugins/web-agent/plugin.json:6-12`；`plugins/web-agent/settings.json:1`；`src/poltergeist/Plugin.zig:568-570` |
 | 1.9 | Polter 的 `wants.network` / `wants.exec` **只是披露，宿主不拦**；真正被执行的是 `events` / `groups` / `calls` | `dev-docs/poltergeist/plugins.md:690`、`:910-916`、`:1308-1309` |
 | 1.10 | 插件开关在 `$XDG_CONFIG_HOME/polter/plugins/<key>.json` 的 `enabled`，默认关闭；三个插件工具只给总管（`plugins.md:1107`），`plugin_configure` 拒绝关掉插件（工具说明） | `plugins.md:976-994`、`:1107` |
-| 1.11 | Google ToS/robots 对自动化驱动 `/app/` 的结论不因传输方式改变；三条方案都落在同一授权面 | `docs/web-agent-feasibility_CN.md:30-51` |
 
-**共同的产品边界**：CLI 侧只经本地 OpenAI 兼容接口（OpenCode 的 `providers` + 顶层 `model`，Codex 的 `model_providers` + `model_provider`）调用 shim；shim 不向页面转发工具定义、不执行页面返回的指令；Gemini 的限流/验证码/登录失效一律停止并回传错误，不绕过。CLI 入口的可行性见 `docs/web-agent-feasibility_CN.md:91-120`，本文不重复论证。
+**共同的产品边界**：CLI 侧只经本地 OpenAI 兼容接口（OpenCode 的 `providers` + 顶层 `model`，Codex 的 `model_providers` + `model_provider`）调用 shim；shim 不向页面转发工具定义、不执行页面返回的指令；Gemini 的限流、验证码、登录失效会回传固定错误并暂停，是否继续由用户决定。CLI 入口的可行性见 `docs/web-agent-feasibility_CN.md:91-120`，本文不重复论证。
 
 ---
 
@@ -317,7 +316,7 @@ Gemini 标签页
 - `dev-docs/poltergeist/plugins.md:690`、`:910-916`、`:976-994`、`:1107`、`:1269-1274`（披露 vs 执行、设置文件、插件工具、自检）
 - `tools/web-agent/tests/static-audit.test.js:106-118`、`:131`、`:151-153`（禁止 background/host_permissions/connectNative 的现状）
 - `tools/web-agent/probe_install.py:179-181`（macOS host 注册路径）
-- `docs/web-agent-feasibility_CN.md`、`docs/polter-web-gateway-design_CN.md`、`docs/web-agent-handover_CN.md`（条款、CLI 入口、现状）
+- `docs/web-agent-feasibility_CN.md`、`docs/polter-web-gateway-design_CN.md`、`docs/web-agent-handover_CN.md`（文面事实、CLI 入口、现状）
 
 **总管转述的既有事实与用户实测（2026-12-08，本文未见原始日志）**
 - P1 已交付「用户点击 → 按需 `scripting.executeScript` → Quill 写入 → 点发送 → 读 `model-response message-content`」。
@@ -336,7 +335,6 @@ Gemini 标签页
 | # | 批准项 | 适用方案 | 具体在哪里做 | 不批的后果 |
 | --- | --- | --- | --- | --- |
 | 1 | 选定 P2 传输路线（C 先行 / 直接 A / 直接 B） | 全部 | 本任务/群内拍板 | 无法进入实现 |
-| 2 | 接受「Gemini Web 自动化」的条款风险（本地个人测试） | 全部 | 已在 #3610 定调；此处只需确认延续 | 三条都不成立 |
 | 3 | Chrome 扩展新增站点访问权限（`https://gemini.google.com/*`） | A | `chrome://extensions` 重载扩展时确认 | A 无法在非点击上下文注入 |
 | 4 | 注册/更新 Native Host manifest（新的 host 名与版本） | A | 运行 `tools/web-agent/probe_install.py install --confirm`（或 P4 安装器） | 扩展连不到 host |
 | 5 | 让 Web Agent 插件从 page 变 resident，并披露 `exec`/`network` | A/B/C（若 shim 由插件托管） | Polter 插件设置里开启；代码评审确认披露按最大能力写 | shim 不会被 Polter 自动拉起，只能手工启动 |

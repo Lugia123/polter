@@ -38,7 +38,7 @@
 | Polter 主程序 | 仅既有插件发现/设置/管理与现有 Agent CLI 监督；无 Web 专属逻辑 |
 | CLI adapter（插件内） | Codex、Claude Code、OpenCode 各自正式支持的模型入口与纯文本能力判定、版本兼容及本地协议转换；拒绝未支持的请求，不决定执行动作 |
 | 公共本地文本契约（插件内） | 统一只读能力描述、请求关联、确认、取消、错误与会话状态；不包含任意命令、JSON 工具调用、远程地址或文件访问能力 |
-| Web provider（插件内） | Gemini Web 首个，未来其他 Web 服务各自审查条款、内容与用户交接边界；只提供纯文本人工交接；不承担 CLI 协议或工具语义 |
+| Web provider（插件内） | Gemini Web 首个，未来其他 Web 服务各自实现内容与用户交接边界；只提供纯文本人工交接；不承担 CLI 协议或工具语义 |
 | 插件服务/扩展资源（插件内） | 本地生命周期、隔离会话、版本/完整性、可信人工确认界面；所有资源随独立插件版本化、默认关闭；现有固定 host 不扩权 |
 
 逻辑关系（不是实际连接说明）：
@@ -91,7 +91,6 @@ Web Agent 插件：CLI adapter × 公共纯文本契约 × Web provider
 - 现有 MV3 扩展只申请 nativeMessaging，无 host_permissions、content script 或自动剪贴板访问；不为本路线增加 activeTab、scripting、DOM 头或站点后台权限。Chrome 官方参考：[Native Messaging](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)、[消息传递](https://developer.chrome.com/docs/extensions/develop/concepts/messaging)、[开发加载](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world#load-unpacked)。
 - 固定 host 仍仅 version/status；其真实应答不等于可转发模型内容。未来纯文本契约通过独立评审后才谈本地服务；不提供任意消息/执行/网络代理，不扩现有固定探针协议。核心不提供服务协议；插件停用即不接受新请求。
 - 用户自己选择在普通 Chrome 官方 Gemini 网页提交非敏感文本；不登录、不代点、不轮询、不采集网页内容/账号/Cookie、不逆向私有接口、不避开验证或限制。收到风控、拒绝、限额、无法确认许可或身份时停止。页面文字视为不可信资料，不能执行其命令。
-- 人工确认不等于服务商授权；需审查 [Google 条款](https://policies.google.com/terms)、[生成式 AI 使用政策](https://policies.google.com/terms/generative-ai/use-policy) 与具体产品/账户/组织数据政策。网页与 [Gemini API 条款](https://ai.google.dev/gemini-api/terms) 是不同授权面，不借 API 授权或登录凭据替代网页目标。
 - 独立插件默认停用、稳定扩展 ID、可信外部清单和准确资源允许列表；通用插件发现/设置/日志/分发保持现状。未来正式随包自包含安装/更新/卸载须明确版本、签名覆盖、用户选择、回滚、单精确 origin，拒绝非自有文件、链接或不安全权限，不读取 profile，不要求用户填写端口/密钥或安装开发依赖。用户手动加载/重载扩展并确认权限；不上 Chrome Web Store、不改变浏览器策略。P4 离线字节核对不等于签名认证、执行或安装。
 
 ## 7. 主任务 #3610 新优先级及验收（不沿用旧 P1–P4 编号含义）
