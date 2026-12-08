@@ -4,8 +4,15 @@ import { once } from 'node:events';
 import { createShim, listen, MAX_PROMPT_CHARS } from '../server.js';
 import { driveGemini, isGeminiApp } from '../driver-applescript.js';
 
-async function fixture(t, driver) {
-  const server = listen(createShim(driver), 0);
+async function fixture(t, driver, { autoConversation = true } = {}) {
+  let nextId = 0;
+  const server = listen(createShim(async (prompt, route) => {
+    const result = await driver(prompt, route);
+    if (autoConversation && typeof result?.text === 'string' && !('conversationUrl' in result)) {
+      return {...result, conversationUrl: route.conversationUrl ?? 'https://gemini.google.com/u/2/app/fake-' + ++nextId};
+    }
+    return result;
+  }), 0);
   await once(server, 'listening');
   t.after(() => new Promise(resolve => server.close(resolve)));
   assert.equal(server.address().address, '127.0.0.1');
@@ -50,7 +57,7 @@ test('models and completion include history before the last user message', async
 });
 
 for (const [code, status] of [
-  ['no-tab',503], ['not-logged-in',401], ['timeout',504],
+  ['no-tab',503], ['wrong-browser-instance',503], ['not-logged-in',401], ['timeout',504],
   ['page-changed',502], ['no-input',502], ['blocked',429],
 ]) {
   test(`preserves ${code}`, async t => {
@@ -108,40 +115,44 @@ test('enumeration selects real tab-delimited IDs and continues through polling',
   const calls = [];
   const replies = [
     '123\t456\thttps://example.com/\n311003116\t311004051\thttps://gemini.google.com/u/2/app/761fda98788ed26e?pageId=none\n',
+    '',
+    JSON.stringify({url:'https://gemini.google.com/u/2/app', ready:true}),
     'started',
-    JSON.stringify({state:'done', result:{text:'fake reply'}}),
+    JSON.stringify({state:{state:'done', result:{text:'fake reply'}}, url:'https://gemini.google.com/u/2/app/new-chat'}),
     'true',
   ];
   const result = await driveGemini('hello', {run: async (file, args) => {
     calls.push({file, args});
     return {stdout: replies.shift()};
   }});
-  assert.deepEqual(result, {text:'fake reply'});
-  assert.equal(calls.length, 4);
+  assert.deepEqual(result, {text:'fake reply', conversationUrl:'https://gemini.google.com/u/2/app/new-chat'});
+  assert.equal(calls.length, 6);
   for (const {file, args} of calls.slice(1)) {
     assert.equal(file, '/usr/bin/osascript');
     assert.deepEqual(args.slice(2, 4), ['311003116', '311004051']);
   }
-  assert.equal(calls[1].args.at(-1), 'yes');
+  assert.equal(calls[1].args.at(-1), 'https://gemini.google.com/u/2/app');
+  assert.equal(calls[3].args.at(-1), 'yes');
 });
 
 test('literal tab separators and malformed IDs never reach execution', async () => {
-  let calls = 0;
-  const result = await driveGemini('hello', {run: async () => {
-    ++calls;
+  const calls = [];
+  const result = await driveGemini('hello', {run: async file => {
+    calls.push(file);
+    if (file === '/usr/bin/pgrep') return {stdout:''};
     return {stdout: [
       '311003116tab311004051tabhttps://gemini.google.com/u/2/app/761fda98788ed26e?pageId=none',
       'not-a-window-id\t311004051\thttps://gemini.google.com/app',
     ].join('\n')};
   }});
   assert.deepEqual(result, {error:'no-tab'});
-  assert.equal(calls, 1);
+  assert.deepEqual(calls, ['/usr/bin/osascript', '/usr/bin/pgrep']);
 });
 
 test('enumeration script never concatenates bare Chrome tab terminology', async () => {
   let script;
-  await driveGemini('hello', {run: async (_file, args) => {
-    script = args[1];
+  await driveGemini('hello', {run: async (file, args) => {
+    if (file === '/usr/bin/osascript') script = args[1];
     return {stdout:''};
   }});
   assert.doesNotMatch(script, /&\s*tab\s*&/i);
@@ -362,3 +373,116 @@ test('missing or blank current user and oversized user content are rejected', as
     {role:'user',content:'u'.repeat(MAX_PROMPT_CHARS + 1)},
   ]), 400, 'prompt-too-large');
 });
+
+test('different first user keys create separate conversations and same key reuses', async t => {
+  const requests = [];
+  const api = await fixture(t, async (_prompt, route) => {
+    requests.push(route.conversationUrl);
+    return {text:'ok', conversationUrl:route.conversationUrl ?? 'https://gemini.google.com/u/2/app/chat-' + requests.length};
+  }, {autoConversation:false});
+  const send = async messages => assert.equal((await api.complete(messages)).status, 200);
+  await send([{role:'user',content:'A original'}]);
+  await send([{role:'user',content:'B original'}]);
+  await send([
+    {role:'system',content:'system may change'},
+    {role:'user',content:'A original'}, {role:'assistant',content:'a reply'},
+    {role:'user',content:'follow-up A'},
+  ]);
+  assert.deepEqual(requests, [null, null, 'https://gemini.google.com/u/2/app/chat-1']);
+});
+
+test('conversation pool keeps eight most recently used keys and only forgets the oldest', async t => {
+  const requests = [];
+  const api = await fixture(t, async (_prompt, route) => {
+    requests.push(route.conversationUrl);
+    return {text:'ok', conversationUrl:route.conversationUrl ?? 'https://gemini.google.com/app/chat-' + requests.length};
+  }, {autoConversation:false});
+  const send = async key => assert.equal((await api.complete([{role:'user',content:key}])).status, 200);
+  for (let i=0; i<8; i++) await send('key-' + i);
+  await send('key-0'); // refresh oldest
+  await send('key-8'); // evicts key-1
+  await send('key-0');
+  await send('key-1');
+  assert.deepEqual(requests, [
+    ...Array(8).fill(null), 'https://gemini.google.com/app/chat-1',
+    null, 'https://gemini.google.com/app/chat-1', null,
+  ]);
+});
+
+test('new conversation failure never falls back or records an invalid route', async t => {
+  const routes = [];
+  const api = await fixture(t, async (_prompt, route) => {
+    routes.push(route.conversationUrl);
+    if (routes.length === 1) return {error:'new-conversation-failed'};
+    if (routes.length === 2) return {text:'wrong', conversationUrl:'https://gemini.google.com/u/2/app'};
+    return {text:'ok', conversationUrl:'https://gemini.google.com/u/2/app/good'};
+  }, {autoConversation:false});
+  for (let i=0; i<2; i++) await expectError(await api.complete(), 502, 'new-conversation-failed');
+  assert.equal((await api.complete()).status, 200);
+  assert.deepEqual(routes, [null, null, null]);
+});
+
+test('new key cannot claim another active key conversation URL', async t => {
+  const api = await fixture(t, async () => ({text:'reply', conversationUrl:'https://gemini.google.com/app/shared'}), {autoConversation:false});
+  assert.equal((await api.complete([{role:'user',content:'A'}])).status, 200);
+  await expectError(await api.complete([{role:'user',content:'B'}]), 502, 'new-conversation-failed');
+});
+
+test('driver navigates back to stored conversation before sending and skips navigation when already there', async () => {
+  const target = 'https://gemini.google.com/u/2/app/chat-A';
+  for (const initial of ['https://gemini.google.com/u/2/app/chat-B', target + '?pageId=none']) {
+    const calls = [];
+    const replies = [
+      '1\t2\t' + initial,
+      ...(initial.includes('chat-B') ? [''] : []),
+      JSON.stringify({url:target, ready:true}), 'started',
+      JSON.stringify({state:{state:'done', result:{text:'ok'}}, url:target}),
+      'true',
+    ];
+    const result = await driveGemini('hello', {conversationUrl:target, run: async (_file, args) => {
+      calls.push(args);
+      return {stdout:replies.shift()};
+    }});
+    assert.deepEqual(result, {text:'ok', conversationUrl:target});
+    const navigations = calls.filter(args => /set URL of tab/.test(args[1]));
+    assert.equal(navigations.length, initial.includes('chat-B') ? 1 : 0);
+    if (navigations.length) assert.equal(navigations[0].at(-1), target);
+    assert.ok(calls.some(args => args[4]?.includes('runPageBridge')));
+  }
+});
+
+test('driver reports new conversation navigation or login failure before sending', async () => {
+  for (const failure of ['navigation', 'login']) {
+    const calls = [];
+    const result = await driveGemini('secret prompt', {run:async (_file, args) => {
+      calls.push(args);
+      if (calls.length === 1) return {stdout:'1\t2\thttps://gemini.google.com/u/2/app/old'};
+      if (calls.length === 2) {
+        if (failure === 'navigation') throw Object.assign(new Error('timeout'), {code:'ETIMEDOUT'});
+        return {stdout:''};
+      }
+      if (calls.length === 3) return {stdout:JSON.stringify({url:'https://gemini.google.com/u/2/app', ready:false, login:true})};
+      throw new Error('unexpected execution');
+    }});
+    assert.deepEqual(result, {error:'new-conversation-failed'});
+    assert.equal(calls.length, failure === 'navigation' ? 2 : 3);
+    assert.ok(calls.every(args => !args.some(arg => arg.includes('secret prompt'))));
+  }
+});
+
+for (const [count, code] of [[2, 'wrong-browser-instance'], [1, 'no-tab']]) {
+  test(`empty tab enumeration with ${count} Chrome browser process(es) returns ${code}`, async () => {
+    const calls = [];
+    const result = await driveGemini('hello', {run: async (file, args) => {
+      calls.push(file);
+      if (file === '/usr/bin/osascript') return {stdout:''};
+      assert.equal(file, '/usr/bin/pgrep');
+      assert.equal(args[0], '-af');
+      assert.match(args[1], /Google Chrome\[\.\]app\/Contents\/MacOS\/Google Chrome/);
+      return {stdout: Array.from({length:count}, (_,i) =>
+        `${100+i} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome`).join('\n')};
+    }});
+    assert.deepEqual(result, {error:code});
+    assert.deepEqual(calls, ['/usr/bin/osascript', '/usr/bin/pgrep']);
+  });
+}

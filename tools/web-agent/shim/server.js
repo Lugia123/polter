@@ -1,14 +1,15 @@
 import { createServer } from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { driveGemini } from './driver-applescript.js';
+import { driveGemini, conversationUrl } from './driver-applescript.js';
 
 export const MODEL = 'gemini-web';
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 export const MAX_PROMPT_CHARS = 8192;
 const MAX_SYSTEM_CHARS = 2000;
+const MAX_CONVERSATIONS = 8;
 const statuses = {
-  'no-tab': 503, 'not-logged-in': 401, blocked: 429, busy: 429,
+  'no-tab': 503, 'wrong-browser-instance': 503, 'not-logged-in': 401, blocked: 429, busy: 429,
   timeout: 504, 'empty-message': 400, 'page-changed': 502,
 };
 
@@ -87,6 +88,7 @@ export function mergeMessages(messages) {
 
 export function createShim(driver = driveGemini) {
   let pending = false;
+  const conversations = new Map();
   return createServer(async (req, res) => {
     // A browser website must not be able to trigger the logged-in page.
     if (req.headers.origin || req.headers['sec-fetch-site']) return error(res, 403, 'browser-request');
@@ -123,9 +125,22 @@ export function createShim(driver = driveGemini) {
       if (merged.error) return error(res, 400, merged.error);
       if (merged.droppedSystem) console.warn(`[gemini-shim] dropped system section (${merged.droppedSystem} UTF-16 units)`);
       if (merged.dropped) console.warn(`[gemini-shim] dropped ${merged.dropped} oldest history entries (prompt limit: ${MAX_PROMPT_CHARS})`);
-      const result = await driver(merged.prompt);
+      const first = body.messages.find(message => message?.role === 'user')?.content;
+      if (typeof first !== 'string' || !first.trim()) return error(res, 400, 'empty-message');
+      const key = createHash('sha256').update(first).digest('hex');
+      const target = conversations.get(key) ?? null;
+      const result = await driver(merged.prompt, {conversationUrl: target});
       if (typeof result?.error === 'string') return error(res, statuses[result.error] ?? 502, result.error);
       if (typeof result?.text !== 'string') return error(res, 502, 'driver-error');
+      const url = conversationUrl(result.conversationUrl);
+      // Never route a new key to an existing key's chat or accept a changed
+      // conversation for a known key.
+      if (!url || (target ? url !== target : [...conversations.values()].includes(url))) {
+        return error(res, 502, target ? 'page-changed' : 'new-conversation-failed');
+      }
+      conversations.delete(key);
+      conversations.set(key, url);
+      if (conversations.size > MAX_CONVERSATIONS) conversations.delete(conversations.keys().next().value);
       const metadata = {
         id: 'chatcmpl-' + randomUUID(),
         created: Math.floor(Date.now() / 1000), model: MODEL,

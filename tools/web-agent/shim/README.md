@@ -18,7 +18,7 @@ curl http://127.0.0.1:8731/v1/chat/completions \
 只监听 127.0.0.1；没有 API key 校验，仅供可信本地进程使用。
 拒绝来自浏览器的 Origin / Sec-Fetch-Site 请求。不要将端口代理到外网。
 请求会切换 Chrome 的窗口和标签页。请求 JSON 上限 4 MiB，超限返回 413。
-第二条并发请求直接 429（busy），
+全局只允许一个在途请求，等待队列深度为 0：第二条并发请求直接 429（busy），
 而非排队，以免过期的请求随后悄悄写进同一输入框。
 页面错误保留在 error.code；timeout 返回 504，blocked/busy 返回 429，
 其他驱动错误不自动重试。页面桥默认等待 120 秒；驱动总时限 150 秒。
@@ -74,8 +74,32 @@ curl http://127.0.0.1:8731/v1/chat/completions \
 3. 剩余空间用于历史，从最早的条目整条丢弃，保留能放下的最新连续历史。
    发生丢弃时 stderr 记录丢弃条数。两种日志均不记录正文。
 
-页面仍只看到同一个对话，多 worker 的上下文会互相污染；429 只解决并发，
-不提供会话隔离。不支持工具调用，也不支持真正逐 token 的流式生成。
+## 会话隔离
+
+会话键是请求 messages 的第一条 user 字符串（必须非空）的 SHA-256 哈希（同一
+CLI 会话必须保留第一条 user 正文不变）。首次请求打开当前 Gemini 账号的
+`/app` 或 `/u/<n>/app`，等待可交互输入框，发送成功后记录新对话 URL。
+后续相同键先核实页面 URL，必要时导航回记录的对话再发送。若新对话
+导航超时、未登录或无法取得新对话 URL，则返回 502
+`new-conversation-failed`，不会回退到共用对话。
+
+内存中最多保留 8 个会话键，采用 LRU 淘汰；淘汰仅忘记映射，不删除
+Gemini 网页历史。Gemini 侧会留下多个对话，属预期。重启服务会忘记
+所有映射；不同 CLI 会话若首条 user 文本完全相同会共用 key，因此不要
+用相同首句区分需要独立的会话。并发仍全局串行，等待队列深度为 0，
+第二条直接 429。
+
+不支持工具调用，也不支持真正逐 token 的流式生成。
+
+## 多 Chrome 实例诊断
+
+若 AppleScript 枚举不到 Gemini 标签，而本机同时存在多个 Chrome 主进程，
+会返回 503 `wrong-browser-instance`（而非 `no-tab`）。例如日常 Chrome 与
+Chrome DevTools MCP 的独立 `--user-data-dir` 实例并存时，
+`tell application "Google Chrome"` 可能绑定到只有空白标签的实例。
+可用 `pgrep -af "chrome-profile"` 确认是否仍有独立自动化实例在运行；
+手动关闭多余实例、保留有 Gemini 标签的 Chrome 后重试。shim 只做进程
+计数，不会自动关闭或终止任何实例。
 
 ## 验证
 
