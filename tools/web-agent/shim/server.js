@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { driveGemini } from './driver-applescript.js';
 
 export const MODEL = 'gemini-web';
+const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 const statuses = {
   'no-tab': 503, 'not-logged-in': 401, blocked: 429, busy: 429,
   timeout: 504, 'empty-message': 400, 'page-changed': 502,
@@ -14,10 +15,35 @@ function send(res, status, payload) {
   res.end(JSON.stringify(payload));
 }
 function error(res, status, code) {
-  send(res, status, { error: {
+  const payload = { error: {
     message: code, type: status === 429 ? 'rate_limit_error' :
       status >= 500 ? 'server_error' : 'invalid_request_error', param: null, code,
-  } });
+  } };
+  if (res.headersSent) {
+    if (!res.writableEnded) res.end(event(payload));
+  } else {
+    send(res, status, payload);
+  }
+}
+
+function event(payload) {
+  return `data: ${JSON.stringify(payload)}\n\n`;
+}
+
+function streamCompletion(res, metadata, text) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    'Connection': 'keep-alive',
+  });
+  const chunk = (delta, finish_reason = null) => event({
+    ...metadata, object: 'chat.completion.chunk',
+    choices: [{ index: 0, delta, finish_reason }],
+  });
+  res.write(chunk({role: 'assistant'}));
+  res.write(chunk({content: text}));
+  res.write(chunk({}, 'stop'));
+  res.end('data: [DONE]\n\n');
 }
 
 export function createShim(driver = driveGemini) {
@@ -41,9 +67,13 @@ export function createShim(driver = driveGemini) {
       try {
         let size = 0;
         const chunks = [];
-        for await (const chunk of req) {
+        for await (const chunk of req.iterator({destroyOnReturn: false})) {
           size += chunk.length;
-          if (size > 65536) return error(res, 413, 'request-too-large');
+          if (size > MAX_REQUEST_BYTES) {
+            // Stop buffering but drain the request so the client receives 413.
+            req.resume();
+            return error(res, 413, 'request-too-large');
+          }
           chunks.push(chunk);
         }
         body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -53,13 +83,18 @@ export function createShim(driver = driveGemini) {
       const prompt = Array.isArray(body?.messages) &&
         body.messages.findLast(message => message?.role === 'user')?.content;
       if (typeof prompt !== 'string' || !prompt.trim()) return error(res, 400, 'empty-message');
-      if (body.stream === true) return error(res, 400, 'stream-not-supported');
       const result = await driver(prompt);
       if (typeof result?.error === 'string') return error(res, statuses[result.error] ?? 502, result.error);
       if (typeof result?.text !== 'string') return error(res, 502, 'driver-error');
-      send(res, 200, {
-        id: 'chatcmpl-' + randomUUID(), object: 'chat.completion',
+      const metadata = {
+        id: 'chatcmpl-' + randomUUID(),
         created: Math.floor(Date.now() / 1000), model: MODEL,
+      };
+      // The page returns a whole answer. Defer SSE headers until success so
+      // driver errors retain their original HTTP status and JSON error shape.
+      if (body.stream === true) return streamCompletion(res, metadata, result.text);
+      send(res, 200, {
+        ...metadata, object: 'chat.completion',
         choices: [{ index: 0, message: { role: 'assistant', content: result.text }, finish_reason: 'stop' }],
       });
     } catch {

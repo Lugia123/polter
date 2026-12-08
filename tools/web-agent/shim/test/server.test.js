@@ -12,10 +12,10 @@ async function fixture(t, driver) {
   const base = `http://127.0.0.1:${server.address().port}/v1`;
   return {
     models: () => fetch(base + '/models'),
-    complete: (messages = [{role:'user', content:'hello'}], headers = {}) =>
+    complete: (messages = [{role:'user', content:'hello'}], headers = {}, stream = false) =>
       fetch(base + '/chat/completions', {
         method:'POST', headers: {'Content-Type':'application/json', ...headers},
-        body: JSON.stringify({messages}),
+        body: JSON.stringify({messages, stream}),
       }),
   };
 }
@@ -147,4 +147,114 @@ test('enumeration script never concatenates bare Chrome tab terminology', async 
   assert.doesNotMatch(script, /&\s*tab\s*&/i);
   assert.match(script, /set fieldSeparator to ASCII character 9/);
   assert.match(script, /& fieldSeparator & \(id of t\) & fieldSeparator &/);
+});
+
+test('streaming completion emits role, whole content, stop, and DONE', async t => {
+  const api = await fixture(t, async prompt => {
+    assert.equal(prompt, 'last');
+    return {text:'整段\n回答'};
+  });
+  const response = await api.complete([
+    {role:'system', content:'ignore'},
+    {role:'user', content:'first'},
+    {role:'assistant', content:'previous'},
+    {role:'user', content:'last'},
+  ], {}, true);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'text/event-stream');
+  assert.equal(response.headers.get('cache-control'), 'no-cache');
+  assert.equal(response.headers.get('connection'), 'keep-alive');
+  const frames = (await response.text()).split('\n\n');
+  assert.equal(frames.length, 5);
+  assert.equal(frames[3], 'data: [DONE]');
+  assert.equal(frames[4], '');
+  const chunks = frames.slice(0, 3).map(frame => {
+    assert.ok(frame.startsWith('data: '));
+    return JSON.parse(frame.slice(6));
+  });
+  const {id, created} = chunks[0];
+  assert.match(id, /^chatcmpl-/);
+  assert.ok(Number.isInteger(created));
+  const base = {id, created, model:'gemini-web', object:'chat.completion.chunk'};
+  assert.deepEqual(chunks, [
+    {...base, choices:[{index:0,delta:{role:'assistant'},finish_reason:null}]},
+    {...base, choices:[{index:0,delta:{content:'整段\n回答'},finish_reason:null}]},
+    {...base, choices:[{index:0,delta:{},finish_reason:'stop'}]},
+  ]);
+  const nonStream = await api.complete([{role:'user',content:'last'}]);
+  assert.equal(nonStream.status, 200);
+  assert.equal((await nonStream.json()).choices[0].message.content, '整段\n回答');
+});
+
+test('streaming driver errors remain ordinary JSON before frames', async t => {
+  let calls = 0;
+  const api = await fixture(t, async () => {
+    if (++calls === 1) return {error:'no-input'};
+    throw new Error('private detail');
+  });
+  for (const code of ['no-input', 'driver-error']) {
+    const response = await api.complete(undefined, {}, true);
+    assert.match(response.headers.get('content-type'), /^application\/json/);
+    await expectError(response, 502, code);
+  }
+});
+
+test('streaming requests share the concurrency lock', async t => {
+  let release, entered;
+  const started = new Promise(resolve => {entered = resolve;});
+  const hold = new Promise(resolve => {release = resolve;});
+  let calls = 0;
+  const api = await fixture(t, async () => {
+    ++calls;
+    entered();
+    await hold;
+    return {text:'done'};
+  });
+  const first = api.complete(undefined, {}, true);
+  await started;
+  try {
+    const second = await api.complete(undefined, {}, true);
+    assert.match(second.headers.get('content-type'), /^application\/json/);
+    await expectError(second, 429, 'busy');
+    assert.equal(calls, 1);
+  } finally {
+    release();
+    await (await first).text();
+  }
+  const next = await api.complete(undefined, {}, true);
+  assert.equal(next.status, 200);
+  assert.match(await next.text(), /data: \[DONE\]\n\n$/);
+  assert.equal(calls, 2);
+});
+
+test('large client context is accepted but only the last user text reaches the driver', async t => {
+  const received = [];
+  const api = await fixture(t, async prompt => {
+    received.push(prompt);
+    return {text:'accepted'};
+  });
+  const messages = [
+    {role:'system', content:'s'.repeat(100 * 1024)},
+    {role:'user', content:'u'.repeat(50 * 1024)},
+    {role:'assistant', content:'a'.repeat(50 * 1024)},
+    {role:'user', content:'短句'},
+  ];
+  const response = await api.complete(messages, {}, true);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /data: \[DONE\]\n\n$/);
+  assert.deepEqual(received, ['短句']);
+});
+
+test('requests above 4 MiB get an explicit 413 without calling the driver', async t => {
+  let calls = 0;
+  const api = await fixture(t, async () => {
+    ++calls;
+    return {text:'unexpected'};
+  });
+  const response = await api.complete([
+    {role:'system', content:'x'.repeat(4 * 1024 * 1024)},
+    {role:'user', content:'short'},
+  ]);
+  await expectError(response, 413, 'request-too-large');
+  assert.equal(calls, 0);
 });
