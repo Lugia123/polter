@@ -5,6 +5,8 @@ import { driveGemini } from './driver-applescript.js';
 
 export const MODEL = 'gemini-web';
 const MAX_REQUEST_BYTES = 4 * 1024 * 1024;
+export const MAX_PROMPT_CHARS = 8192;
+const MAX_SYSTEM_CHARS = 2000;
 const statuses = {
   'no-tab': 503, 'not-logged-in': 401, blocked: 429, busy: 429,
   timeout: 504, 'empty-message': 400, 'page-changed': 502,
@@ -46,6 +48,43 @@ function streamCompletion(res, metadata, text) {
   res.end('data: [DONE]\n\n');
 }
 
+// Prioritize the current question, include a short system section if it fits,
+// and retain the newest contiguous suffix of history within the prompt budget.
+export function mergeMessages(messages) {
+  if (!Array.isArray(messages)) return {error: 'empty-message'};
+  const currentIndex = messages.findLastIndex(message => message?.role === 'user');
+  const current = messages[currentIndex]?.content;
+  if (typeof current !== 'string' || !current.trim()) return {error: 'empty-message'};
+
+  const systems = [];
+  const history = [];
+  for (const [index, message] of messages.entries()) {
+    if (typeof message?.content !== 'string' || !message.content.trim()) continue;
+    if (message.role === 'system') systems.push(message.content);
+    else if (index < currentIndex && (message.role === 'user' || message.role === 'assistant')) {
+      history.push(`[${message.role === 'user' ? '用户' : '助手'}] ${message.content}`);
+    }
+  }
+  if (current.length > MAX_PROMPT_CHARS) return {error: 'prompt-too-large'};
+  const labeledQuestion = '[当前问题]\n' + current;
+  // A question that fills the budget by itself must not be rejected or cut
+  // just to make room for the label.
+  const question = labeledQuestion.length <= MAX_PROMPT_CHARS ? labeledQuestion : current;
+  const systemSection = systems.length ? '[系统]\n' + systems.join('\n') + '\n' : '';
+  const droppedSystem = systemSection.length > MAX_SYSTEM_CHARS ||
+    systemSection.length + question.length > MAX_PROMPT_CHARS ? systemSection.length : 0;
+  const system = droppedSystem ? '' : systemSection;
+  const required = system.length + question.length;
+
+  let start = history.length;
+  let length = required + '[历史]\n'.length;
+  while (start > 0 && length + history[start - 1].length + 1 <= MAX_PROMPT_CHARS) {
+    length += history[--start].length + 1;
+  }
+  const retained = start < history.length ? '[历史]\n' + history.slice(start).join('\n') + '\n' : '';
+  return {prompt: system + retained + question, dropped: start, droppedSystem};
+}
+
 export function createShim(driver = driveGemini) {
   let pending = false;
   return createServer(async (req, res) => {
@@ -80,10 +119,11 @@ export function createShim(driver = driveGemini) {
       } catch {
         return error(res, 400, 'invalid-json');
       }
-      const prompt = Array.isArray(body?.messages) &&
-        body.messages.findLast(message => message?.role === 'user')?.content;
-      if (typeof prompt !== 'string' || !prompt.trim()) return error(res, 400, 'empty-message');
-      const result = await driver(prompt);
+      const merged = mergeMessages(body?.messages);
+      if (merged.error) return error(res, 400, merged.error);
+      if (merged.droppedSystem) console.warn(`[gemini-shim] dropped system section (${merged.droppedSystem} UTF-16 units)`);
+      if (merged.dropped) console.warn(`[gemini-shim] dropped ${merged.dropped} oldest history entries (prompt limit: ${MAX_PROMPT_CHARS})`);
+      const result = await driver(merged.prompt);
       if (typeof result?.error === 'string') return error(res, statuses[result.error] ?? 502, result.error);
       if (typeof result?.text !== 'string') return error(res, 502, 'driver-error');
       const metadata = {

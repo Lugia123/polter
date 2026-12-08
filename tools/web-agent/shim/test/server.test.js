@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
-import { createShim, listen } from '../server.js';
+import { createShim, listen, MAX_PROMPT_CHARS } from '../server.js';
 import { driveGemini, isGeminiApp } from '../driver-applescript.js';
 
 async function fixture(t, driver) {
@@ -28,9 +28,9 @@ async function expectError(response, status, code) {
   assert.equal(body.error.param, null);
 }
 
-test('models and completion use the last user message', async t => {
+test('models and completion include history before the last user message', async t => {
   const api = await fixture(t, async prompt => {
-    assert.equal(prompt, '最后一句');
+    assert.equal(prompt, '[历史]\n[用户] first\n[当前问题]\n最后一句');
     return {text:'回答'};
   });
   const models = await api.models();
@@ -150,8 +150,9 @@ test('enumeration script never concatenates bare Chrome tab terminology', async 
 });
 
 test('streaming completion emits role, whole content, stop, and DONE', async t => {
+  const prompts = [];
   const api = await fixture(t, async prompt => {
-    assert.equal(prompt, 'last');
+    prompts.push(prompt);
     return {text:'整段\n回答'};
   });
   const response = await api.complete([
@@ -184,6 +185,10 @@ test('streaming completion emits role, whole content, stop, and DONE', async t =
   const nonStream = await api.complete([{role:'user',content:'last'}]);
   assert.equal(nonStream.status, 200);
   assert.equal((await nonStream.json()).choices[0].message.content, '整段\n回答');
+  assert.deepEqual(prompts, [
+    '[系统]\nignore\n[历史]\n[用户] first\n[助手] previous\n[当前问题]\nlast',
+    '[当前问题]\nlast',
+  ]);
 });
 
 test('streaming driver errors remain ordinary JSON before frames', async t => {
@@ -227,22 +232,22 @@ test('streaming requests share the concurrency lock', async t => {
   assert.equal(calls, 2);
 });
 
-test('large client context is accepted but only the last user text reaches the driver', async t => {
+test('large client context is accepted and oversized history is dropped', async t => {
   const received = [];
   const api = await fixture(t, async prompt => {
     received.push(prompt);
     return {text:'accepted'};
   });
   const messages = [
-    {role:'system', content:'s'.repeat(100 * 1024)},
-    {role:'user', content:'u'.repeat(50 * 1024)},
-    {role:'assistant', content:'a'.repeat(50 * 1024)},
+    {role:'system', content:'keep system'},
+    {role:'user', content:'u'.repeat(100 * 1024)},
+    {role:'assistant', content:'a'.repeat(100 * 1024)},
     {role:'user', content:'短句'},
   ];
   const response = await api.complete(messages, {}, true);
   assert.equal(response.status, 200);
   assert.match(await response.text(), /data: \[DONE\]\n\n$/);
-  assert.deepEqual(received, ['短句']);
+  assert.deepEqual(received, ['[系统]\nkeep system\n[当前问题]\n短句']);
 });
 
 test('requests above 4 MiB get an explicit 413 without calling the driver', async t => {
@@ -257,4 +262,103 @@ test('requests above 4 MiB get an explicit 413 without calling the driver', asyn
   ]);
   await expectError(response, 413, 'request-too-large');
   assert.equal(calls, 0);
+});
+
+test('prompt template omits empty sections and combines multiple system messages', async t => {
+  const prompts = [];
+  const api = await fixture(t, async prompt => {
+    prompts.push(prompt);
+    return {text:'ok'};
+  });
+  for (const messages of [
+    [{role:'user',content:'alone'}],
+    [{role:'system',content:'rule one'}, {role:'system',content:'rule two'}, {role:'user',content:'ask'}],
+    [{role:'system',content:'  '}, {role:'user',content:'blank history ignored'}],
+  ]) {
+    assert.equal((await api.complete(messages)).status, 200);
+  }
+  assert.deepEqual(prompts, [
+    '[当前问题]\nalone',
+    '[系统]\nrule one\nrule two\n[当前问题]\nask',
+    '[当前问题]\nblank history ignored',
+  ]);
+});
+
+test('prompt template preserves two prior turns in chronological order', async t => {
+  const api = await fixture(t, async prompt => {
+    assert.equal(prompt, '[系统]\nrule\n[历史]\n[用户] u1\n[助手] a1\n[用户] u2\n[助手] a2\n[当前问题]\nu3');
+    return {text:'ok'};
+  });
+  assert.equal((await api.complete([
+    {role:'system',content:'rule'},
+    {role:'user',content:'u1'}, {role:'assistant',content:'a1'},
+    {role:'user',content:'u2'}, {role:'assistant',content:'a2'},
+    {role:'user',content:'u3'},
+  ])).status, 200);
+});
+
+test('prompt limit removes oldest history, retaining system and current question', async t => {
+  const logs = [];
+  t.mock.method(console, 'warn', line => logs.push(line));
+  const kept = 'z'.repeat(MAX_PROMPT_CHARS - 100);
+  const api = await fixture(t, async prompt => {
+    assert.ok(prompt.length <= MAX_PROMPT_CHARS);
+    assert.equal(prompt, '[系统]\nrule\n[历史]\n[用户] newer\n[助手] ' + kept + '\n[当前问题]\nquestion');
+    return {text:'ok'};
+  });
+  const response = await api.complete([
+    {role:'system',content:'rule'},
+    {role:'user',content:'oldest'},
+    {role:'assistant',content:'old assistant ' + 'x'.repeat(200)},
+    {role:'user',content:'newer'}, {role:'assistant',content:kept},
+    {role:'user',content:'question'},
+  ]);
+  assert.equal(response.status, 200);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /dropped 2 oldest history entries/);
+  assert.doesNotMatch(logs[0], /old assistant|question/);
+});
+
+test('large system section is dropped whole while history and question remain', async t => {
+  const logs = [];
+  t.mock.method(console, 'warn', line => logs.push(line));
+  const prompts = [];
+  const api = await fixture(t, async prompt => {
+    prompts.push(prompt);
+    return {text:'ok'};
+  });
+  const atLimit = 's'.repeat(2000 - '[系统]\n\n'.length);
+  const history = [
+    {role:'user',content:'earlier'}, {role:'assistant',content:'answer'},
+    {role:'user',content:'question'},
+  ];
+  assert.equal((await api.complete([{role:'system',content:atLimit}, ...history])).status, 200);
+  assert.equal((await api.complete([{role:'system',content:atLimit + 'x'}, ...history])).status, 200);
+  assert.equal((await api.complete([{role:'system',content:'s'.repeat(MAX_PROMPT_CHARS)}, ...history])).status, 200);
+  const suffix = '[历史]\n[用户] earlier\n[助手] answer\n[当前问题]\nquestion';
+  assert.deepEqual(prompts, ['[系统]\n' + atLimit + '\n' + suffix, suffix, suffix]);
+  assert.equal(logs.length, 2);
+  assert.match(logs[0], /dropped system section \(2001 UTF-16 units\)/);
+  assert.match(logs[1], /dropped system section \(8198 UTF-16 units\)/);
+});
+
+test('question near the budget wins over system and label without truncation', async t => {
+  const prompts = [];
+  const api = await fixture(t, async prompt => {
+    prompts.push(prompt);
+    return {text:'ok'};
+  });
+  const current = 'q'.repeat(MAX_PROMPT_CHARS);
+  assert.equal((await api.complete([{role:'system',content:'short rule'}, {role:'user',content:current}])).status, 200);
+  assert.deepEqual(prompts, [current]);
+});
+
+test('missing or blank current user and oversized user content are rejected', async t => {
+  const api = await fixture(t, async () => assert.fail('driver called'));
+  for (const messages of [[], [{role:'user',content:'   '}], [{role:'system',content:'rule'}]]) {
+    await expectError(await api.complete(messages), 400, 'empty-message');
+  }
+  await expectError(await api.complete([
+    {role:'user',content:'u'.repeat(MAX_PROMPT_CHARS + 1)},
+  ]), 400, 'prompt-too-large');
 });
