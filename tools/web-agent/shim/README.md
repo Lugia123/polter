@@ -46,9 +46,44 @@ curl http://127.0.0.1:8731/v1/chat/completions \
 因此 SSE 在回答完成后一次性发送正文，不模拟逐 token 输出；驱动失败时
 仍返回原来的 HTTP 状态及 JSON 错误。
 
+## Codex 0.174.0（单次启动）
+
+使用同一个 shim 进程和同一浏览器驱动。Codex 采用
+`POST /v1/responses` 的 HTTP SSE，不是 chat/completions。
+在一个新的空目录中启动；只用合成的纯文本任务，不要输入仓库、凭据或
+其它私人数据。以下覆盖只作用于这次 CLI 进程，无需修改
+`~/.codex/config.toml` 或 Polter 全局启动配置：
+
+```sh
+codex -c 'model_provider="gemini-web-local"' \
+  -c 'model="gemini-web"' \
+  -c 'model_providers.gemini-web-local.name="Gemini Web"' \
+  -c 'model_providers.gemini-web-local.base_url="http://127.0.0.1:8731/v1"' \
+  -c 'model_providers.gemini-web-local.wire_api="responses"'
+```
+
+在 Polter 中，从空目录的独立终端运行同一条启动命令，随后发送合成任务，
+例如「仅回复 SYNTHETIC-OK」。真实派单测试要分别核对终端回答与任务面板
+回执；shim 只负责模型文本，不代表工具已执行或任务已回执。
+
+仅接受 `stream:true` 和 input 数组末条普通 user 的单个
+`input_text`；不拼接历史、system、developer、instructions、工具定义或
+工具结果。拒绝环境/AGENTS 等已知生成上下文标记、混合内容、非文本、
+工具输出续轮或空输入，不回退发送旧问题。无法从纯文本协议证明用户正文
+来源，仍须只使用合成任务。保留 8192 UTF-16 单元上限，不截断。
+每次回答仅返回文本 assistant message 的 `response.output_item.done`
+和带唯一 response id 的 `response.completed`，不会返回任何工具调用，
+即便回答本身含有类似工具调用的字符串。页面错误仍先以 HTTP JSON 返回。
+
+Responses 以真实 CLI 的 UUID `thread-id` 为主，缺失时用 `session-id`；
+缺失/非法身份返回 400 `missing-session-identity`。不使用随请求变化的
+`x-client-request-id`、提示词或 prompt_cache_key 作会话键。相同问题来自
+不同 CLI 会话仍分配不同标签；与 chat/completions 键空间分离，共享下面
+所述的 8 项 LRU、全局锁和所有权校验。重新启动 shim 后映射清空。
+
 ## 已知限制
 
-将 messages 合并为一段文本送入当前 Gemini 网页会话，固定模板如下：
+对于 chat/completions，将 messages 合并为一段文本送入当前 Gemini 网页会话，固定模板如下：
 
 ```text
 [系统]
@@ -76,7 +111,7 @@ curl http://127.0.0.1:8731/v1/chat/completions \
 
 ## 会话隔离
 
-会话键是请求 messages 的第一条 user 字符串（必须非空）的 SHA-256 哈希
+对于 chat/completions，会话键是请求 messages 的第一条 user 字符串（必须非空）的 SHA-256 哈希
 （同一 CLI 会话必须保留第一条 user 正文不变）。每个新键在当前 Gemini
 账号创建独占 Chrome 标签页（`/app` 或 `/u/<n>/app`），不在原有标签上
 新建或发送。等待该新 ID 的页面到达根路径、输入框可交互，并检查既有用户/
@@ -90,7 +125,7 @@ ID、URL 和所有权标记确认的标签，不删除 Gemini 网页历史。创
 全部已有标签 ID，绝不将原有标签纳入关闭集合；身份无法验证则不关闭。
 新建失败、身份验证失败或重启后失去所有权的标签可能留在 Chrome 中，
 可由用户手动关闭。Gemini 侧留下多个对话和独占标签是预期行为。
-重启服务会忘记所有映射；不同 CLI 会话若首条 user 文本完全相同会共用 key，
+重启服务会忘记所有映射；chat/completions 的不同 CLI 会话若首条 user 文本完全相同会共用 key，
 因此不要用相同首句区分需要独立的会话。并发仍全局串行，等待队列深度为 0，
 第二条直接 429。
 

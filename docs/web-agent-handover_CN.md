@@ -1,5 +1,11 @@
 # Web Agent 插件交接
 
+## 2026-12-09 Codex Worker 端到端验收
+
+Polter 在 macOS 上给 Codex 0.174.0 Worker 派发了带流水号的算术题。Codex 通过本机 `/v1/responses` 请求普通 Chrome 的 Gemini 页面。页面返回的 `M3664-K8 443` 与 Codex 最终回答一致，Worker 的本地完成钩子把相同原文自动写入 #3664 的任务频道（记录 27763）。
+
+首次试验中 Codex 已经回答，但任务频道没有回执。最终实现用同一轮的 `UserPromptSubmit` 和 `Stop` 钩子核对派单，逐页查找当前 Worker 可见的任务。已实测单个任务负责人、纯文本回答；回执发送到频道，关单由总管验收后执行。复现步骤见[单次启动和回执](../tools/web-agent/shim/CODEX-TASK-LAUNCH.md)。
+
 ## 2026-12-08 普通 Chrome 验收
 
 在源码版本 `47ec46a2b`，#3591 已通过普通 Chrome 的人工交接验收。总管用 macOS 辅助功能操作真实页面，测试席独立复核了界面记录和下载文件。

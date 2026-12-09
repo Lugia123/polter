@@ -49,6 +49,51 @@ function streamCompletion(res, metadata, text) {
   res.end('data: [DONE]\n\n');
 }
 
+// Codex 0.174 sends a thread-id/session-id on its HTTP Responses requests.
+// Do not derive a conversation identity from prompt text or per-request ids.
+function responsesRequest(body, headers) {
+  if (body?.stream !== true) return {error: 'stream-required'};
+  const identity = headers['thread-id'] ?? headers['session-id'];
+  if (typeof identity !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(identity)) {
+    return {error: 'missing-session-identity'};
+  }
+  // Only accept a final, single ordinary user text item. In particular, don't
+  // fall back to an older question on tool-output or context-only continuations.
+  if (!Array.isArray(body.input)) return {error: 'empty-message'};
+  const item = body.input.at(-1);
+  if (item?.type !== 'message' || item.role !== 'user' ||
+      !Array.isArray(item.content) || item.content.length !== 1 ||
+      item.content[0]?.type !== 'input_text') return {error: 'unsupported-input'};
+  const prompt = item.content[0].text;
+  if (typeof prompt !== 'string' || !prompt.trim()) return {error: 'empty-message'};
+  // Generated user-role context is not a question. Reject mixed items too.
+  if (/<\/?(?:environment_context|user_instructions|INSTRUCTIONS|developer_instructions|system-reminder|skill|permissions instructions)\b/i.test(prompt) ||
+      /#\s*AGENTS\.md instructions\b/i.test(prompt)) return {error: 'unsupported-input'};
+  if (prompt.length > MAX_PROMPT_CHARS) return {error: 'prompt-too-large'};
+  return {prompt, key: 'responses:' + identity.toLowerCase()};
+}
+
+function streamResponse(res, text) {
+  const response = {
+    id: 'resp_' + randomUUID(), object: 'response', created_at: Math.floor(Date.now() / 1000),
+    model: MODEL, status: 'completed', output: [],
+  };
+  const item = {
+    type: 'message', id: 'msg_' + randomUUID(), role: 'assistant', status: 'completed',
+    content: [{type: 'output_text', text, annotations: []}],
+  };
+  response.output.push(item);
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive',
+  });
+  // Codex consumes the completed message and response id. Text is data only,
+  // including when a webpage happens to print something resembling a tool call.
+  const frame = (type, data) => 'event: ' + type + '\n' + event({type, ...data});
+  res.write(frame('response.output_item.done', {output_index: 0, item, sequence_number: 0}));
+  res.end(frame('response.completed', {response, sequence_number: 1}));
+}
+
 // Prioritize the current question, include a short system section if it fits,
 // and retain the newest contiguous suffix of history within the prompt budget.
 export function mergeMessages(messages) {
@@ -95,7 +140,8 @@ export function createShim(driver = createGeminiDriver(), {closeTab = driver.clo
     if (req.method === 'GET' && req.url === '/v1/models') {
       return send(res, 200, { data: [{ id: MODEL, object: 'model' }] });
     }
-    if (req.method !== 'POST' || req.url !== '/v1/chat/completions') {
+    const responses = req.url === '/v1/responses';
+    if (req.method !== 'POST' || (!responses && req.url !== '/v1/chat/completions')) {
       return error(res, 404, 'not-found');
     }
     if (pending) return error(res, 429, 'busy');
@@ -121,13 +167,20 @@ export function createShim(driver = createGeminiDriver(), {closeTab = driver.clo
       } catch {
         return error(res, 400, 'invalid-json');
       }
-      const merged = mergeMessages(body?.messages);
-      if (merged.error) return error(res, 400, merged.error);
-      if (merged.droppedSystem) console.warn(`[gemini-shim] dropped system section (${merged.droppedSystem} UTF-16 units)`);
-      if (merged.dropped) console.warn(`[gemini-shim] dropped ${merged.dropped} oldest history entries (prompt limit: ${MAX_PROMPT_CHARS})`);
-      const first = body.messages.find(message => message?.role === 'user')?.content;
-      if (typeof first !== 'string' || !first.trim()) return error(res, 400, 'empty-message');
-      const key = createHash('sha256').update(first).digest('hex');
+      let merged, key;
+      if (responses) {
+        merged = responsesRequest(body, req.headers);
+        if (merged.error) return error(res, 400, merged.error);
+        key = merged.key;
+      } else {
+        merged = mergeMessages(body?.messages);
+        if (merged.error) return error(res, 400, merged.error);
+        if (merged.droppedSystem) console.warn(`[gemini-shim] dropped system section (${merged.droppedSystem} UTF-16 units)`);
+        if (merged.dropped) console.warn(`[gemini-shim] dropped ${merged.dropped} oldest history entries (prompt limit: ${MAX_PROMPT_CHARS})`);
+        const first = body.messages.find(message => message?.role === 'user')?.content;
+        if (typeof first !== 'string' || !first.trim()) return error(res, 400, 'empty-message');
+        key = createHash('sha256').update(first).digest('hex');
+      }
       const target = conversations.get(key) ?? null;
       const result = await driver(merged.prompt, {tab: target});
       if (typeof result?.error === 'string') return error(res, statuses[result.error] ?? 502, result.error);
@@ -147,6 +200,7 @@ export function createShim(driver = createGeminiDriver(), {closeTab = driver.clo
         // The driver independently verifies that this is still its own tab.
         if (!await closeTab?.(evicted)) console.warn('[gemini-shim] evicted tab could not be verified/closed');
       }
+      if (responses) return streamResponse(res, result.text);
       const metadata = {
         id: 'chatcmpl-' + randomUUID(),
         created: Math.floor(Date.now() / 1000), model: MODEL,

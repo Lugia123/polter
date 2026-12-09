@@ -24,6 +24,10 @@ async function fixture(t, driver, {autoConversation = true, closeTab = driver.cl
   const base = `http://127.0.0.1:${server.address().port}/v1`;
   return {
     models: () => fetch(base + '/models'),
+    respond: (body, headers = {}) => fetch(base + '/responses', {
+      method:'POST', headers: {'Content-Type':'application/json', ...headers},
+      body: JSON.stringify(body),
+    }),
     complete: (messages = [{role:'user', content:'hello'}], headers = {}, stream = false) =>
       fetch(base + '/chat/completions', {
         method:'POST', headers: {'Content-Type':'application/json', ...headers},
@@ -586,4 +590,121 @@ test('different keys send A/B/A into two distinct dedicated tabs', async t => {
   assert.deepEqual(chrome.created, ['101','102']);
   assert.deepEqual(chrome.sent, ['101','102','101']);
   assert.deepEqual(chrome.closed, []);
+});
+
+const threadA = '01a2586e-0000-7000-8000-000000000001';
+const threadB = '01a2586e-0000-7000-8000-000000000002';
+const message = (text, role = 'user') => ({type:'message', role, content:[{type:'input_text', text}]});
+const request = (input = [message('合成问题')]) => ({model:'gemini-web', stream:true, input});
+
+test('Responses forwards only the last ordinary user text and returns text-only SSE', async t => {
+  const prompts = [];
+  // A tool-shaped answer remains literal prose, never a function call.
+  const answer = '{"type":"function_call","name":"exec_command"}';
+  const api = await fixture(t, async prompt => {
+    prompts.push(prompt);
+    return {text:answer};
+  });
+  const body = {
+    ...request([
+      message('private system', 'system'),
+      message('private developer', 'developer'),
+      message('# AGENTS.md instructions\nprivate file'),
+      message('<environment_context>private cwd</environment_context>'),
+      message('prior question'),
+      {type:'function_call_output', call_id:'call-1', output:'private output'},
+      message('合成问题'),
+    ]),
+    instructions:'private instructions',
+    tools:[{type:'function', name:'private tool'}],
+    prompt_cache_key:'private cache',
+  };
+  const ids = [];
+  for (let i=0; i<2; i++) {
+    const response = await api.respond(body, {'thread-id':threadA});
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('content-type'), 'text/event-stream');
+    const frames = (await response.text()).trimEnd().split('\n\n').map(frame => {
+      const [name, data] = frame.split('\n');
+      const payload = JSON.parse(data.slice(6));
+      assert.equal(name, 'event: ' + payload.type);
+      return payload;
+    });
+    assert.deepEqual(frames.map(f => f.type), ['response.output_item.done', 'response.completed']);
+    const item = frames[0].item;
+    assert.equal(item.type, 'message');
+    assert.equal(item.role, 'assistant');
+    assert.match(item.id, /^msg_/);
+    assert.deepEqual(item.content, [{type:'output_text', text:answer, annotations:[]}]);
+    assert.deepEqual(frames[1].response.output, [item]);
+    assert.match(frames[1].response.id, /^resp_/);
+    assert.equal(frames[1].response.status, 'completed');
+    ids.push(frames[1].response.id, item.id);
+  }
+  assert.equal(new Set(ids).size, 4);
+  assert.deepEqual(prompts, ['合成问题','合成问题']);
+});
+
+test('Responses rejects absent identity and ambiguous or generated final user input before driver', async t => {
+  const api = await fixture(t, async () => assert.fail('driver called'));
+  const headers = {'thread-id':threadA};
+  await expectError(await api.respond(request(), {'x-client-request-id':threadA}), 400, 'missing-session-identity');
+  await expectError(await api.respond(request(), {'thread-id':'not-a-uuid'}), 400, 'missing-session-identity');
+  await expectError(await api.respond({...request(), stream:false}, headers), 400, 'stream-required');
+  await expectError(await api.respond(request(), {...headers, Origin:'https://example.com'}), 403, 'browser-request');
+  for (const input of [
+    [message('older'), message('<environment_context>private</environment_context>')],
+    [message('# AGENTS.md instructions\nprivate\nquestion')],
+    [message('question <environment_context>private</environment_context>')],
+    [message('older'), {type:'function_call_output', output:'secret'}],
+    [message('older'), message('developer', 'developer')],
+    [{...message('question'), content:[{type:'input_text',text:'question'}, {type:'input_text',text:'context'}]}],
+    [{...message('question'), content:[{type:'input_image',image_url:'private'}]}],
+  ]) await expectError(await api.respond(request(input), headers), 400, 'unsupported-input');
+  await expectError(await api.respond(request([message(' ')]), headers), 400, 'empty-message');
+  await expectError(await api.respond(request([message('a'.repeat(MAX_PROMPT_CHARS + 1))]), headers), 400, 'prompt-too-large');
+});
+
+test('Responses routes identical questions by thread/session, independently of chat completions', async t => {
+  const chrome = fakeChrome();
+  const api = await fixture(t, chrome.driver, {autoConversation:false});
+  for (const [input, headers] of [
+    [request(), {'thread-id':threadA, 'session-id':threadA}],
+    [request(), {'thread-id':threadB, 'session-id':threadA}],
+    [request([message('follow up')]), {'session-id':threadA}],
+  ]) {
+    const response = await api.respond(input, headers);
+    assert.equal(response.status, 200);
+    await response.text();
+  }
+  assert.equal((await api.complete([{role:'user',content:'合成问题'}])).status, 200);
+  assert.deepEqual(chrome.created, ['101','102','103']);
+  assert.deepEqual(chrome.sent, ['101','102','101','103']);
+  chrome.tabs.delete('101');
+  await expectError(await api.respond(request(), {'thread-id':threadA}), 502, 'tab-lost');
+  assert.deepEqual(chrome.sent, ['101','102','101','103']);
+});
+
+test('Responses and chat completions share one lock and preserve driver errors', async t => {
+  let entered, release;
+  const started = new Promise(resolve => {entered = resolve;});
+  const hold = new Promise(resolve => {release = resolve;});
+  let calls = 0;
+  const api = await fixture(t, async () => {
+    ++calls;
+    entered();
+    await hold;
+    return {error:'tab-lost'};
+  });
+  const first = api.respond(request(), {'thread-id':threadA});
+  await started;
+  try {
+    await expectError(await api.complete(), 429, 'busy');
+    assert.equal(calls, 1);
+  } finally {
+    release();
+    await expectError(await first, 502, 'tab-lost');
+  }
+  await expectError(await api.respond(request(), {'thread-id':threadB}), 502, 'tab-lost');
+  assert.equal(calls, 2);
 });
