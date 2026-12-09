@@ -18,6 +18,6 @@ diagnoseHostRequest({
     if (window.location.hash !== expectedFragment) return;
     window.history.replaceState(null, '', value);
     expectedFragment = value;
-    status.textContent = value.includes(':probing:') ? '正在检测本地 Native Host…' : '检测结束，结果已提供给 Polter。';
+    status.textContent = value.includes(':probing:') ? '正在检测本地 Native Host…' : '检测结束，本诊断页已记录结果；是否收到请在 Polter 中确认。';
   },
 });

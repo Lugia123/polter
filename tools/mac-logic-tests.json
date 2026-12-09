@@ -227,6 +227,7 @@
       "macos/Sources/Features/Settings/GeneralRules.swift",
       "macos/Sources/Features/Settings/SettingsLayout.swift",
       "macos/Sources/Features/Settings/SettingsRules.swift",
+      {"path": "macos/Sources/Features/Settings/WebAgentDiagnostics.swift", "until": "/// Native status UI, intentionally not a capability of PluginPageBridge.", "why": "test the fixed request/result protocol and generation lifecycle without drawing or running Chrome"},
       "macos/Sources/Features/Squads/SquadModels.swift"
     ],
     "out": [
@@ -413,6 +414,7 @@
       "macos/Tests/PluginInterfaceLanguageTests.swift",
       "macos/Tests/PluginNoteSayTests.swift",
       "macos/Tests/PluginRestartPendingTests.swift",
+      "macos/Tests/WebAgentDiagnosticsTests.swift",
       "macos/Tests/CommandPaletteHostMenuTests.swift",
       "macos/Tests/Projects/ProjectPaneSizesTests.swift",
       "macos/Tests/Personas/RoleCliOfferTests.swift",

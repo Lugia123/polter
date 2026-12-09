@@ -109,3 +109,24 @@ test('actual extension diagnostic entry replaces its own fragment and ignores a 
   assert.deepEqual(replacements,[result('probing')]);
   assert.equal(location.hash,'#unrelated');
 });
+
+test('extension completion reports a locally recorded result, not host receipt', async t => {
+  const root = new URL('../../../plugins/web-agent/chrome-extension/', import.meta.url);
+  const previous = {window:globalThis.window, document:globalThis.document, chrome:globalThis.chrome};
+  t.after(() => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete globalThis[key]; else globalThis[key] = value;
+    }
+  });
+  const location = {hash:request};
+  const status = {textContent:''};
+  globalThis.window = {location, history:{replaceState(_state, _title, fragment) { location.hash = fragment; }}};
+  globalThis.document = {getElementById: () => status};
+  globalThis.chrome = {runtime:{id:EXTENSION_ID, getManifest:()=>({version}), sendNativeMessage(_host, query, callback) {
+    callback(query.type === 'version' ? {protocol:1, version:'0.1.0'} : {protocol:1, status:'not-connected'});
+  }}};
+  await import(new URL('ui/host-diagnostic.js?entry=completed', root));
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(location.hash, result('ready'));
+  assert.equal(status.textContent, '检测结束，本诊断页已记录结果；是否收到请在 Polter 中确认。');
+});

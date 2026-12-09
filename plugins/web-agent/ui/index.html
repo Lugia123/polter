@@ -1,42 +1,43 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Web Agent · 配置</title>
+<title>Web Agent · Configuration</title>
 <style>
-:root{color-scheme:light dark;font:14px system-ui,sans-serif;color:CanvasText;background:Canvas}
+:root{color-scheme:light dark;font-family:var(--polter-ui-font,system-ui),sans-serif;font-size:max(1rem,var(--polter-body-size,1rem),var(--polter-min-size,1rem));color:CanvasText;background:Canvas}
 *{box-sizing:border-box}body{max-width:760px;margin:0 auto;padding:20px;line-height:1.55}
-h1{font-size:23px;margin:0}h2{font-size:16px;margin:0 0 10px}p{margin:6px 0}
+h1{font-size:1.5rem;margin:0}h2{font-size:1.15rem;margin:0 0 10px}p{margin:6px 0}
 section{border:1px solid GrayText;border-radius:9px;padding:14px;margin:14px 0}
-small,.hint{color:GrayText}dl{display:grid;grid-template-columns:minmax(110px,auto) 1fr;gap:8px 16px;margin:0}dd{margin:0;overflow-wrap:anywhere}
-.badge{border:1px solid GrayText;border-radius:5px;padding:1px 6px;font-size:12px}
+small,.hint{font-size:1rem;color:GrayText}dl{display:grid;grid-template-columns:minmax(110px,auto) 1fr;gap:8px 16px;margin:0}dd{margin:0;overflow-wrap:anywhere}
+.badge{border:1px solid GrayText;border-radius:5px;padding:1px 6px;font-size:1rem}
 ol{padding-left:22px}li{margin:5px 0}code{overflow-wrap:anywhere}summary{cursor:pointer;font-weight:600}
 </style>
 </head>
 <body>
-<header><small>Polter / 插件配置 · 0.4.2</small><h1>Web Agent</h1><p>浏览器网页服务及本地连接诊断。</p></header>
+<header><small data-zh-hans="Polter / 插件配置 · 0.4.2">Polter / Plugin configuration · 0.4.2</small><h1>Web Agent</h1><p data-zh-hans="浏览器网页服务及本地连接诊断。">Browser web services and local connection diagnostics.</p></header>
 <section aria-labelledby="connection-title">
-<h2 id="connection-title">连接状态</h2>
-<dl><dt>插件启用</dt><dd>使用 Polter 设置 → 插件 → Web Agent 上方的唯一启用开关。启用不等于 Chrome 扩展已安装或已连接。</dd>
-</dl>
-<p class="hint">macOS：在 Polter 设置 → 插件 → Web Agent 原生配置页点击「检测连接」，结果和时间显示在那里。Windows：暂不支持宿主直接检测，可使用普通 Chrome 扩展设置的固定探针；不把未确认显示成未连接。</p>
+<h2 id="connection-title" data-zh-hans="连接状态">Connection status</h2>
+<dl><dt data-zh-hans="插件启用">Plugin enablement</dt><dd data-zh-hans="使用 Polter 设置 → 插件 → Web Agent 上方的唯一启用开关。启用不等于 Chrome 扩展已安装或已连接。">Use the single enable switch above Web Agent in Polter Settings → Plugins. Enabling the plugin does not mean the Chrome extension is installed or connected.</dd></dl>
+<p class="hint" data-zh-hans="macOS：在 Polter 设置 → 插件 → Web Agent 原生配置页点击「检测连接」，结果和时间显示在那里。Windows：暂不支持宿主直接检测，可使用普通 Chrome 扩展设置的固定探针；不把未确认显示成未连接。">macOS: choose Check connection in the native Web Agent configuration page in Polter Settings → Plugins. Windows: direct host diagnostics are not supported yet; use the fixed probe in regular Chrome's extension settings. Unconfirmed is not the same as not connected.</p>
 </section>
 <section aria-labelledby="service-title">
-<h2 id="service-title">服务支持</h2>
-<dl><dt>Gemini Web<br><small>gemini.google.com</small></dt><dd><span class="badge">已支持</span> 扩展内主动操作官方 Gemini 页面；不代表当前已经连接。</dd>
-<dt>ChatGPT Web<br><small>chatgpt.com</small></dt><dd><span class="badge">计划支持</span> 尚未提供连接。</dd></dl>
+<h2 id="service-title" data-zh-hans="服务支持">Service support</h2>
+<dl><dt>Gemini Web<br><small>gemini.google.com</small></dt><dd><span class="badge" data-zh-hans="已支持">Supported</span> <span data-zh-hans="扩展内主动操作官方 Gemini 页面；不代表当前已经连接。">Request actions on the official Gemini page through the extension; this does not establish a connection.</span></dd>
+<dt>ChatGPT Web<br><small>chatgpt.com</small></dt><dd><span class="badge" data-zh-hans="计划支持">Planned</span> <span data-zh-hans="尚未提供连接。">No connection available yet.</span></dd>
+</dl>
 </section>
 <section aria-labelledby="install-title">
-<details><summary id="install-title">安装与检测 / 排障</summary>
+<details><summary id="install-title" data-zh-hans="安装与检测 / 排障">Installation, diagnostics and troubleshooting</summary>
 <ol>
-<li>在可信 Polter 插件资源目录核对 <code>PACKAGED.json</code>。在普通 Chrome 打开 <code>chrome://extensions</code>，开启开发者模式，选择「加载已解压的扩展程序」，选择新版 App 随包的 <code>ghostty/polter/plugins/web-agent/chrome-extension/</code>。</li>
-<li>确认扩展 ID 为 <code>kfncngcfohmfhebnnpfickijiefheieb</code>。若已安装，从新版随包资源替换同一路径的 <code>chrome-extension/</code>（旧用户副本只替换扩展目录，不覆盖 settings.json），然后在扩展管理页点「重新加载」；不要重复安装，不必重置 Polter 的启用开关。</li>
-<li>在扩展菜单中打开 Web Agent 的「设置」，点击「探测本地 Native Host（仅手动）」。收到固定 version/status 应答才显示探针可用；未应答、版本不兼容和未知状态分别显示。探针可用不等于 Gemini 模型或 Polter CLI 已连接。</li>
+<li data-zh-hans="在可信 Polter 插件资源目录核对 PACKAGED.json。在普通 Chrome 打开 chrome://extensions，开启开发者模式，选择「加载已解压的扩展程序」，选择新版 App 随包的 ghostty/polter/plugins/web-agent/chrome-extension/。">Verify PACKAGED.json in the trusted Polter plugin resource directory. Open chrome://extensions in regular Chrome, enable Developer mode, choose Load unpacked, then select the new app's bundled ghostty/polter/plugins/web-agent/chrome-extension/ directory.</li>
+<li data-zh-hans="确认扩展 ID 为 kfncngcfohmfhebnnpfickijiefheieb。若已安装，从新版随包资源替换同一路径的 chrome-extension/（旧用户副本只替换扩展目录，不覆盖 settings.json），然后在扩展管理页点「重新加载」；不要重复安装，不必重置 Polter 的启用开关。">Check the extension ID kfncngcfohmfhebnnpfickijiefheieb. For an existing installation, replace only chrome-extension/ in the old location with the new bundled resources (do not overwrite settings.json), then Reload in Chrome. Do not install it twice or reset the Polter enable switch.</li>
+<li data-zh-hans="在扩展菜单中打开 Web Agent 的「设置」，点击「探测本地 Native Host（仅手动）」。收到固定 version/status 应答才显示探针可用；未应答、版本不兼容和未知状态分别显示。探针可用不等于 Gemini 模型或 Polter CLI 已连接。">Open the Web Agent extension settings and select the manual local Native Host probe. Only a fixed version/status response establishes probe availability; no response, incompatibility and unknown status are shown separately. A probe response does not establish a Gemini model or Polter CLI connection.</li>
 </ol>
-<h3>排障与平台说明</h3>
-<p>未确认表示没有进行检测；未连接表示主动探测没有收到本地 host 应答。检查扩展是否启用以及 Native Host 是否注册，再次主动检测即可。</p>
-<p>扩展资源随插件分发，但当前 App 不随包提供安装器或 host 二进制（正式随包安装 P4 独立交付，尚未完成）。macOS 普通 Chrome 的开发者源工具（P3）：在可信 Polter 源码 checkout 内，使用 Python 3 和对应 Zig 工具链，先用 <code>python3 -B tools/web-agent/probe_install.py install</code> 查看目标，确认后再追加 <code>--confirm</code>。Windows 尚无此安装器。</p>
-<p>停用 Polter 插件不会卸载 Chrome 扩展或外部探针。macOS 开发者可用同一工具 <code>uninstall --confirm</code> 卸载探针；扩展在 Chrome 中手工移除。</p>
+<h3 data-zh-hans="排障与平台说明">Troubleshooting and platform notes</h3>
+<p data-zh-hans="未确认表示没有有效的检测证据：可能尚未检测，也可能因检测失败、权限不足、扩展未响应或平台不支持而无法确认。未连接表示主动探测请求失败，未收到本地 host 应答；接口不可用、超时或无效应答另行显示。检查扩展是否启用以及 Native Host 是否注册，再主动检测。">Unconfirmed means no valid diagnostic evidence: not yet checked, a failed check, missing permission, no extension response, or an unsupported platform. Not connected means an attempted probe failed to reach the local host. Missing interfaces, timeouts and invalid responses are shown separately. Check extension enablement and Native Host registration before retrying.</p>
+<p data-zh-hans="扩展资源随插件分发，但当前 App 不随包提供安装器或 host 二进制（正式随包安装 P4 独立交付，尚未完成）。macOS 普通 Chrome 的开发者源工具（P3）：在可信 Polter 源码 checkout 内，使用 Python 3 和对应 Zig 工具链，先用 python3 -B tools/web-agent/probe_install.py install 查看目标，确认后再追加 --confirm。Windows 尚无此安装器。">The extension resources ship with the plugin, but the app does not yet bundle a Native Host installer or executable (P4 is a separate delivery). Developer source tool (P3) for regular Chrome on macOS: in a trusted source checkout with Python 3 and the matching Zig toolchain, review python3 -B tools/web-agent/probe_install.py install, then append --confirm only after confirming the target. Windows has no such installer yet.</p>
+<p data-zh-hans="停用 Polter 插件不会卸载 Chrome 扩展或外部探针。macOS 开发者可用同一工具 uninstall --confirm 卸载探针；扩展在 Chrome 中手工移除。">Disabling the Polter plugin does not uninstall the Chrome extension or external probe. On macOS developers can uninstall the probe with the same tool using uninstall --confirm; remove the extension manually in Chrome.</p>
 </details>
 </section>
+<script src="index.js"></script>
 </body></html>

@@ -528,9 +528,24 @@ fn describe(key: &str) -> Result<serde_json::Value, &'static str> {
             d
         })
         .collect();
+    // Presentation is data on the existing settings reply, not another
+    // call or a way to read a sidecar file. Use the same language ladder as
+    // the plugin catalog and the same menu-font floor as native settings.
+    // CSS uses 96-DPI pixels; WebView2 applies the window's DPI itself.
+    let menu = crate::uifont::menu_px(96);
+    let size = |design| polter_settings_shell::text_px(design, 96, menu);
+    let face = unsafe { crate::uifont::ui_face().to_string() }.unwrap_or_default();
     Ok(serde_json::json!({
         "key": p.key, "name": p.name, "events": p.events,
         "enabled": p.enabled, "params": p.values, "parameters": parameters,
+        "presentation": {
+            "locales": plugins::locale_candidates(&plugins::interface_languages()),
+            "font": { "ui": face },
+            "size": {
+                "body": size(polter_settings_shell::type_size::BODY),
+                "min": size(polter_settings_shell::type_size::SMALL),
+            },
+        },
     }))
 }
 

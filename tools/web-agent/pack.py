@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "plugins/web-agent"
 MANIFEST = "PACKAGED.json"
 FILES = (
-    "plugin.json", "settings.json", "i18n/zh-Hans.json", "ui/index.html",
+    "plugin.json", "settings.json", "i18n/zh-Hans.json", "ui/index.html", "ui/index.js",
     "native-host/host-manifest.template.json", "native-host/src/main.zig",
     "chrome-extension/manifest.json", "chrome-extension/package.json",
     "chrome-extension/popup.html", "chrome-extension/settings.html", "chrome-extension/workspace.html",
