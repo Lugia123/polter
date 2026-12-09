@@ -649,7 +649,10 @@ fn laid() -> (shell::SectionGrid, rules::Detail, i32) {
     };
     let (line_h, _) = metrics(HFONT(FONT_MONO.load(Ordering::Acquire)));
     let switch_text_w = text_width(&tr("Let this plugin run"), font());
-    let d = rules::detail(g.editor, dpi, rules::DetailInput { banner, head_h, log_line_h: line_h, switch_text_w });
+    let mut d = rules::detail(g.editor, dpi, rules::DetailInput { banner, head_h, log_line_h: line_h, switch_text_w });
+    if p.as_ref().is_some_and(|(p, _)| web_agent_page(p)) {
+        d.body.top = d.tabs.top;
+    }
     (g, d, dpi)
 }
 
@@ -868,7 +871,10 @@ fn rebuild() {
         s.baseline = (enabled, values);
         s.status.clear();
         s.tested = None;
-        if !s.plugins.get(s.selected.unwrap_or(usize::MAX)).is_some_and(|p| crate::plugins::page_of(p).is_some()) {
+        let selected = s.plugins.get(s.selected.unwrap_or(usize::MAX));
+        if selected.is_some_and(web_agent_page) {
+            s.tab = Tab::Page;
+        } else if !selected.is_some_and(|p| crate::plugins::page_of(p).is_some()) {
             s.tab = Tab::Settings;
         }
     });
@@ -965,6 +971,7 @@ fn relayout() {
     LAID_HEAD.store(d.head.height(), Ordering::Release);
     let s = |v: i32| shell::scale(v, dpi);
     let has = current().is_some();
+    let web_agent = current().is_some_and(|(key, _)| key == "web-agent");
     let tab = ST.with(|c| c.borrow().tab);
     let place = |h: HWND, r: Rect, show: bool| unsafe {
         let _ = SetWindowPos(
@@ -979,7 +986,7 @@ fn relayout() {
     };
     if let Some(f) = fixed() {
         place(f.switch, d.switch, has);
-        place(f.test, g.actions[0], true);
+        place(f.test, g.actions[0], !web_agent);
         place(f.revert, g.actions[1], true);
         place(f.save, g.actions[2], true);
         place(f.refresh_log, d.log_buttons[0], has);
@@ -1255,12 +1262,20 @@ fn show_folder() {
 
 /// The tab on screen, and setting it: functions of their own so the borrow
 /// ends before the caller lays anything out (`borrow-across-dispatch.py`).
+fn web_agent_page(plugin: &Plugin) -> bool {
+    plugin.key == "web-agent" && plugins::page_of(plugin).is_some()
+}
+
 fn tab_now() -> Tab {
     ST.with(|c| c.borrow().tab)
 }
 
 fn set_tab(t: Tab) {
-    ST.with(|c| c.borrow_mut().tab = t);
+    ST.with(|c| {
+        let mut s = c.borrow_mut();
+        let single = s.selected.and_then(|i| s.plugins.get(i)).is_some_and(web_agent_page);
+        s.tab = if single { Tab::Page } else { t };
+    });
 }
 
 /// The page asked to be closed: the Settings tab comes back.
@@ -1284,10 +1299,12 @@ pub fn page_saved() {
 
 fn tab_at(x: i32, y: i32) -> Option<Tab> {
     let (_, d, dpi) = laid();
-    let has_page = ST.with(|c| {
+    let (has_page, single) = ST.with(|c| {
         let s = c.borrow();
-        s.selected.and_then(|i| s.plugins.get(i)).is_some_and(|p| plugins::page_of(p).is_some())
+        let p = s.selected.and_then(|i| s.plugins.get(i));
+        (p.is_some_and(|p| plugins::page_of(p).is_some()), p.is_some_and(web_agent_page))
     });
+    if single { return None; }
     rules::tabs(has_page).into_iter().enumerate().find_map(|(i, t)| rules::tab_rect(&d, dpi, i).contains(x, y).then_some(t))
 }
 
@@ -1414,7 +1431,7 @@ fn paint(win: HWND) {
 
     // The tabs: the selected one bold, with a line under it.
     let has_page = plugins::page_of(&p).is_some();
-    for (i, t) in rules::tabs(has_page).into_iter().enumerate() {
+    for (i, t) in rules::tabs(has_page).into_iter().filter(|_| !web_agent_page(&p)).enumerate() {
         let r = to_rect(rules::tab_rect(&d, dpi, i));
         let on = t == tab;
         let word = match t {
@@ -1426,7 +1443,9 @@ fn paint(win: HWND) {
             fill(hdc, &RECT { left: r.left, top: r.bottom - s(2), right: r.right, bottom: r.bottom }, theme::focus());
         }
     }
-    fill(hdc, &RECT { left: d.tabs.left, top: d.tabs.bottom, right: d.tabs.right, bottom: d.tabs.bottom + 1 }, theme::border());
+    if !web_agent_page(&p) {
+        fill(hdc, &RECT { left: d.tabs.left, top: d.tabs.bottom, right: d.tabs.right, bottom: d.tabs.bottom + 1 }, theme::border());
+    }
 
     if tab == Tab::Settings && p.params.is_empty() {
         draw_text(hdc, &tr("This plugin has nothing to configure."), &to_rect(d.body), f, theme::dim(), DT_LEFT | DT_WORDBREAK);

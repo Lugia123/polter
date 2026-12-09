@@ -13,8 +13,20 @@ final class PluginsPane: ObservableObject, SettingsPane {
     /// The shown plugin's settings as saved, with the schema's defaults put
     /// in for anything unset -- so what is on screen and what would be
     /// saved are the same thing.
-    @Published private(set) var saved = PluginSettings()
-    @Published var draft = PluginSettings()
+    @Published private(set) var saved = PluginSettings() {
+        didSet {
+            if selection == "web-agent", !saved.enabled {
+                WebAgentDiagnosticsModel.shared.invalidate()
+            }
+        }
+    }
+    @Published var draft = PluginSettings() {
+        didSet {
+            if selection == "web-agent", !draft.enabled {
+                WebAgentDiagnosticsModel.shared.invalidate()
+            }
+        }
+    }
     /// Why the last save failed; nil when it did not.
     @Published private(set) var status: String?
     /// The last test's answer, beside the Test button.
@@ -220,8 +232,15 @@ struct PluginsView: View {
                     if pane.restartPending { restartBanner }
                     header(plugin)
                     switchRow(plugin)
-                    tabs(plugin)
-                    log(plugin)
+                    if plugin.key == "web-agent" {
+                        WebAgentDiagnosticsView(
+                            enabled: pane.saved.enabled && pane.draft.enabled,
+                            directory: plugin.directory,
+                            bundledDirectory: PluginCatalog.bundledDirectory?.appendingPathComponent("web-agent", isDirectory: true))
+                    } else {
+                        tabs(plugin)
+                        log(plugin)
+                    }
                 }
                 .padding(Grid.pad)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -394,7 +413,9 @@ struct PluginsView: View {
                     .textSelection(.enabled)
             }
             if pane.plugin != nil {
-                Button(String(localized: "Test", comment: "设置窗口：插件，测试按钮（与 plugin_test 同一逻辑）")) { pane.test() }
+                if pane.plugin?.key != "web-agent" {
+                    Button(String(localized: "Test", comment: "设置窗口：插件，测试按钮（与 plugin_test 同一逻辑）")) { pane.test() }
+                }
                 Button(String(localized: "Revert", comment: "角色库：放弃修改回到已保存的版本")) { pane.revert() }
                     .disabled(!pane.isDirty)
                 Button(String(localized: "Save", comment: "角色库：保存按钮")) { _ = pane.save() }

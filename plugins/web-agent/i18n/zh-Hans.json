@@ -1,4 +1,4 @@
 {
-  "name": "Web Agent（人工交接）",
-  "description": "本地人工交接与固定只读探针，默认停用；无常驻进程、自动网站访问、浏览器安装或 CLI 连接。手工加载说明见页面页签。"
+  "name": "Web Agent",
+  "description": "浏览器网页服务与按需只读连接检测。默认停用；Gemini 网页已支持主动操作，ChatGPT 网页计划支持。"
 }

@@ -100,7 +100,7 @@ test('manifest 是 MV3，只申请固定探针与临时标记权限，不申请�
     'version',
   ]);
   assert.equal(manifest.manifest_version, 3);
-  assert.equal(manifest.version, '0.4.1');
+  assert.equal(manifest.version, '0.4.2');
   assert.deepEqual(manifest.options_ui, {page: 'settings.html', open_in_tab: true});
   assert.deepEqual(manifest.permissions, ['nativeMessaging', 'activeTab', 'scripting']);
   assert.equal(typeof manifest.key, 'string');
@@ -389,7 +389,7 @@ test('formal entries contain no mock or fixture; workspace starts empty', () => 
   const workspace = read('workspace.html');
   assert.match(workspace, /href="settings.html"/);
   assert.doesNotMatch(runtimeText(), /app\.html|test-page|SYNTHETIC_FIXTURES|polter\.synthetic\.bindings/);
-  assert.deepEqual(relative(runtimeFiles.filter(file => file.endsWith('.html'))).sort(), ['popup.html', 'settings.html', 'workspace.html']);
+  assert.deepEqual(relative(runtimeFiles.filter(file => file.endsWith('.html'))).sort(), ['diagnostic.html', 'popup.html', 'settings.html', 'workspace.html']);
   assert.doesNotMatch(workspace, /id="probe-button"/);
   const source = read('ui/manual.js');
   assert.match(source, /let records = \[\]/);

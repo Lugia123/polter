@@ -26,6 +26,18 @@ export const PROTOCOL_VERSION = 1;
 /// allowed_origins 必须与它逐字一致。测试会从 key 静态重算并比对。
 export const EXTENSION_ID = 'kfncngcfohmfhebnnpfickijiefheieb';
 
+/// Only reports the identity of the extension executing this page, not the
+/// presence of an extension in other browser profiles or its publisher.
+export function currentExtensionMatches(chromeApi = globalThis.chrome) {
+  return chromeApi?.runtime?.id === EXTENSION_ID;
+}
+
+/// Only the extension's own manifest, never caller-supplied data.
+export function currentExtensionVersion(chromeApi = globalThis.chrome) {
+  return chromeApi?.runtime?.getManifest?.()?.version;
+}
+
+
 /// 本预览仅认已知的固定 component version；同协议但新版本也须另行验证。
 export const COMPONENT_VERSION = '0.1.0';
 export const VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
@@ -185,7 +197,7 @@ function classifyTransportError(error) {
  */
 export async function runProbe(transport) {
   if (!transport || transport.available !== true) {
-    return failure(PROBE_STATE.NOT_CONNECTED, 'transport_unavailable');
+    return failure(PROBE_STATE.UNAVAILABLE, 'transport_unavailable');
   }
 
   let versionResponse;

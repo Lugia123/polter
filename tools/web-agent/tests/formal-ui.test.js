@@ -24,7 +24,7 @@ const pages = ['popup.html', 'settings.html'];
 function diagnosticFixture(t, page) {
   const el = setup(t, page, () => null);
   const calls = [];
-  const runtime = { sendNativeMessage(host, request, callback) {
+  const runtime = { id:'kfncngcfohmfhebnnpfickijiefheieb', sendNativeMessage(host, request, callback) {
     calls.push({host, request, callback});
   } };
   globalThis.chrome = { runtime };
@@ -39,18 +39,22 @@ function start(el) {
   assert.equal(el['probe-status'].textContent, '探测中');
   assert.equal(el['probe-status'].dataset.state, 'probing');
   assert.equal(el['probe-button'].disabled, true);
+  assert.equal(el['probe-time'].textContent, '检测时间：检测中');
 }
 function expectResult(el, label, state) {
   assert.equal(el['probe-status'].textContent, label);
   assert.equal(el['probe-status'].dataset.state, state);
   assert.equal(el['probe-button'].disabled, false);
+  assert.match(el['probe-time'].textContent, /^检测时间：(?!检测中|尚未检测).+/);
 }
 for (const page of pages) {
   test(page + ' diagnostics are idle until click, fixed response is not model connection', async t => {
     const { el, calls } = diagnosticFixture(t, page);
     await loadDiagnostics();
     assert.equal(calls.length, 0);
+    assert.equal(el['extension-status'].textContent, '');
     start(el);
+    assert.equal(el['extension-status'].textContent, 'Chrome 扩展：当前运行的扩展 ID 匹配');
     assert.deepEqual(calls.map(c => c.request), [{type:'version'}]);
     calls[0].callback({protocol:1, version:'0.1.0'});
     await settle();

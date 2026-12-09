@@ -14,6 +14,8 @@ FILES = (
     "native-host/host-manifest.template.json", "native-host/src/main.zig",
     "chrome-extension/manifest.json", "chrome-extension/package.json",
     "chrome-extension/popup.html", "chrome-extension/settings.html", "chrome-extension/workspace.html",
+    "chrome-extension/diagnostic.html", "chrome-extension/src/host-diagnostic.js",
+    "chrome-extension/ui/host-diagnostic.js",
     "chrome-extension/src/page-marker.js", "chrome-extension/src/manual.js", "chrome-extension/src/probe.js",
     "chrome-extension/src/text-record.js", "chrome-extension/src/ui-store.js",
     "chrome-extension/src/page-bridge.js",
@@ -53,7 +55,7 @@ def metadata(directory):
     return {
         "format": 1,
         "plugin": "web-agent",
-        "version": "0.4.1",
+        "version": "0.4.2",
         "extension_id": EXTENSION_ID,
         "host": "source-only; not installed or built",
         "sha256": {name: digest(directory / name) for name in FILES},

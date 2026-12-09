@@ -116,13 +116,13 @@ test('ready：version 与 status 都合法时返回探针就绪，并只发固�
   assert.deepEqual(log, [REQUEST_VERSION, REQUEST_STATUS]);
 });
 
-test('缺 host：transport 不可用时不发任何请求，返回未连接', async () => {
+test('transport 不可用时不发任何请求，返回不可用', async () => {
   const { transport, log } = mockTransport([VERSION_OK, STATUS_OK], { available: false });
 
   const result = await runProbe(transport);
 
-  assert.equal(result.state, PROBE_STATE.NOT_CONNECTED);
-  assert.equal(result.label, '本机探针未连接');
+  assert.equal(result.state, PROBE_STATE.UNAVAILABLE);
+  assert.equal(result.label, '不可用');
   assert.equal(result.reason, 'transport_unavailable');
   assert.equal(log.length, 0);
 });
