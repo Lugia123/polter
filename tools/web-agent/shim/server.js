@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
+import { expandReview } from './git-review.js';
 import { createGeminiDriver, validTab, sameTab } from './driver-applescript.js';
 
 export const MODEL = 'gemini-web';
@@ -131,7 +132,7 @@ export function mergeMessages(messages) {
   return {prompt: system + retained + question, dropped: start, droppedSystem};
 }
 
-export function createShim(driver = createGeminiDriver(), {closeTab = driver.closeTab} = {}) {
+export function createShim(driver = createGeminiDriver(), {closeTab = driver.closeTab, reviewOptions = {}} = {}) {
   let pending = false;
   const conversations = new Map();
   return createServer(async (req, res) => {
@@ -167,19 +168,26 @@ export function createShim(driver = createGeminiDriver(), {closeTab = driver.clo
       } catch {
         return error(res, 400, 'invalid-json');
       }
-      let merged, key;
+      let merged, key, current;
       if (responses) {
         merged = responsesRequest(body, req.headers);
         if (merged.error) return error(res, 400, merged.error);
         key = merged.key;
+        current = merged.prompt;
       } else {
         merged = mergeMessages(body?.messages);
         if (merged.error) return error(res, 400, merged.error);
         if (merged.droppedSystem) console.warn(`[gemini-shim] dropped system section (${merged.droppedSystem} UTF-16 units)`);
         if (merged.dropped) console.warn(`[gemini-shim] dropped ${merged.dropped} oldest history entries (prompt limit: ${MAX_PROMPT_CHARS})`);
+        current = body.messages.findLast(message => message?.role === 'user')?.content;
         const first = body.messages.find(message => message?.role === 'user')?.content;
         if (typeof first !== 'string' || !first.trim()) return error(res, 400, 'empty-message');
         key = createHash('sha256').update(first).digest('hex');
+      }
+      if (/^WEB-REVIEW\b/.test(current)) {
+        const review = expandReview(current, {...reviewOptions, maxChars: MAX_PROMPT_CHARS});
+        if (review.error) return error(res, 400, review.error);
+        merged.prompt = review.prompt;
       }
       const target = conversations.get(key) ?? null;
       const result = await driver(merged.prompt, {tab: target});
@@ -226,6 +234,7 @@ export function listen(server, port = 8731) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const port = Number(process.env.PORT ?? 8731);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid PORT');
-  listen(createShim(), port).on('listening', () => console.log(`Gemini shim: http://127.0.0.1:${port}/v1`));
+  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid PORT');
+  const server = listen(createShim(), port);
+  server.on('listening', () => console.log(`Gemini shim: http://127.0.0.1:${server.address().port}/v1`));
 }

@@ -149,3 +149,51 @@ node --test tools/web-agent/shim/test/*.test.js
 
 离线测试用假驱动，不启动 Chrome、不发消息。真实 Chrome 自动化权限、
 标签激活、Promise 轮询和回答文本回收必须由真机测试确认。
+
+### Deterministic public Git excerpts (WEB-REVIEW)
+
+Start the shim in the worker repository (including a subdirectory), with
+`PORT=0 node /path/to/shim/server.js` to allocate a loopback port. Its single
+startup line is `Gemini shim: http://127.0.0.1:<actual-port>/v1`. The default
+fixed port (8731) and explicit fixed ports are unchanged.
+
+A current user message can opt in with an exact first line and one or more
+explicit `READ` lines, followed by a blank line and the question:
+
+```text
+WEB-REVIEW 3190b78a21f79b9c47672bdd96e0cac7a3b093b0
+READ 1-4 tools/web-agent/shim/server.js
+READ 1-8 README.md
+
+Compare these excerpts.
+```
+
+The commit must be an actual 40-character lowercase commit ID reachable from
+local `refs/remotes/origin/main`. This is a locally trusted shareable baseline,
+not proof that an arbitrary repository or its remote is public. Configure the
+persistent launcher only for the user-approved Polter repository. No remote fetch, checkout, working-tree
+fallback, or model-controlled shell is used. Paths are exact repository-relative
+paths, with no absolute paths, dot components, backslashes or pathspec syntax.
+Only regular UTF-8 text blobs (no NUL), up to 256 KiB each, are accepted. There
+are at most 12 reads of at most 160 lines each; ranges are inclusive, 1-based,
+and must exist in full. Missing, non-regular, non-text, oversized, and out-of-range
+files are labeled rather than guessed. The entire expanded prompt must fit the
+existing 8192 UTF-16-unit limit; otherwise it is rejected rather than truncated.
+Ordinary text requests are unchanged. A review request uses only its current
+question and specified excerpts, not prior chat history from the request.
+
+Server stderr includes `[gemini-shim] read ` followed by one JSON record per
+attempted range: commit, path, start, end, status, and excerpt byte count (including
+line labels). It never logs file contents or questions. This is deterministic
+file retrieval, not a tool accessible to Gemini. The persistent launcher's
+`shim.log` captures stderr and is the audit location.
+
+For the formal launcher, set `POLTER_WEB_REVIEW_REPO` to the absolute path
+of the user-approved Polter main repository. Before any review file lookup,
+this compares the real paths of both repositories' absolute Git common
+directories (`git rev-parse --path-format=absolute --git-common-dir`), allowing
+linked worktrees of that same repository but rejecting other repositories with
+`review-repo-mismatch`. An invalid or inaccessible configured repository also
+fails closed. When unset, the local worker repository baseline behavior above
+is retained for standalone use and tests. Plain-text questions do not perform
+this check.

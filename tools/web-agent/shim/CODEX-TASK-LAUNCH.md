@@ -1,12 +1,55 @@
-# Codex 单次任务启动及纯文本回执（macOS）
+# Codex Worker 长期启动项及纯文本回执（macOS）
 
 此入口只用于可信本机 Polter worker，Python 3.11+、Codex CLI 支持
 Responses 自定义 provider、`--no-daemon` 和受信 `UserPromptSubmit` / `Stop` hooks（Codex 0.163+；真机 CLI 0.174.0）。
-需要支持 task channel、`task_list`、`task_detail.dispatches` 的 Polter。
-shim 已在指定 loopback URL 运行；本入口不启动 Chrome/shim，也不改变
-Polter 的角色、任务或全局 Codex 配置。
+需要支持 task channel、`task_list`、`task_history`、`task_detail.dispatches` 的 Polter。
+不启动 Chrome，也不改变 Polter 的角色、任务或全局 Codex 配置。
 
-## 推荐：临时自定义 launcher
+## 推荐：长期自定义 launcher（无需固定任务）
+
+在 Polter 配置一个 launcher：
+
+- base: `codex`
+- command: 本文件的稳定绝对路径（可执行）；或 Python 3.11+ 的绝对路径，
+  args 填本文件的绝对路径（Polter adapter 参数随后附加）。
+- env 可按实际安装指定 `POLTER_WEB_CODEX=/绝对路径/codex`、
+  `POLTER_WEB_NODE=/绝对路径/node`，默认分别使用 PATH 中的 codex/node。
+  `POLTER_WEB_SERVER=/绝对路径/server.js` 可选，默认使用 launcher 同目录
+  的 server.js。该源码必须支持 PORT=0 并打印实际端口。
+- **不要**设置 POLTER_WEB_GROUP、POLTER_WEB_TASK、POLTER_WEB_PROMPT、
+  POLTER_WEB_BASE_URL。
+
+将 launcher 配给角色，正常 `role_launch`；同一个配置用于不同任务、
+同一个 CLI 内可接多次派单。启动时自动为这个 CLI 启动一个独占 Node shim，
+通过 PORT=0 让 OS 选端口；收到单行
+`Gemini shim: http://127.0.0.1:<实际端口>/v1` 后才启动 Codex。
+shim 继承 worker 当前 git cwd，绝不切到脚本所在的仓库。
+退出时收回 shim 和本次临时目录；不需要常驻外部 shim。
+
+待 worker 已连接后，总管使用 `task_dispatch` 发题。启动前可见记录不接受；
+每次 UserPromptSubmit 从 worker 的当前群列表、开放任务、席位和
+`task_history` 的新派单记录（seq 游标）确定候选，用
+`task_detail(history_before_seq=seq+1,history_limit=1)` 读取该条派单全文。
+只有唯一候选的全文、席位、成功发送标志和 session（首次尚无 session
+时允许为空）匹配才绑定。缺失/截断、失败派单、歧义均不回贴。
+每次观察的派单游标都前进，不匹配的人工输入也不能让旧派单在之后
+被重放；同一文本重新正式派单有新 seq，可以再次回执。Stop 再核对
+同一回合、当前真实 session、群及席位，并拒绝期间被替换的派单。
+只支持当前 Polter 可见的开放任务（通常 owner/squad lead）；不可见时拒绝。
+人工输入恰与**尚未被观察到的新成功派单**完全相同时，CLI hook 无法
+区分来源，所以不要并发手工输入与派单。
+
+启动器在 stderr 打印 `Polter Web audit directory: <绝对临时目录>`。
+CLI 存活时检查该目录的 `diagnostic.log`（hook 阶段）与 `shim.log`
+（本次 Node stderr，含 `[gemini-shim] read` 审计行）；后者可能包含
+读取的文件路径/提交/范围，谨慎转发。退出（包括 SIGTERM/SIGHUP）
+后自动回收；验收需要先在 worker 仍运行时查看这些文件。
+不改变 Chrome 状态管理策略。
+
+## 兼容：临时单次自定义 launcher
+
+如果显式设置以下三个固定变量，则使用原单次模式；该模式需外部
+shim 已在指定 loopback URL 运行，由调用方负责回收。
 
 总管在一个专用验收任务中创建 worker，先配置一个临时 launcher：
 
@@ -50,7 +93,7 @@ polter +launch dev-worker codex --launcher=web-receipt
 由 wrapper 附加；Polter 自带 SessionStart/Stop 等 hooks 及其 trust
 保持原 group #0，新增 UserPromptSubmit/Stop 的 group #1 及各自精确 trust hash。
 不覆盖 notify 或写 Codex 用户配置，不使用绕过 hook trust 的参数。
-CLI 与 Python 都必须在该 worker 的 PATH 中；需专属 CLI 进程而非共享 daemon。
+CLI/Python 可通过上节绝对路径配置；需专属 CLI 进程而非共享 daemon。
 
 ## 守卫与故障
 
@@ -59,7 +102,7 @@ CLI 与 Python 都必须在该 worker 的 PATH 中；需专属 CLI 进程而非�
   群、仍开放任务和当前席位。task_list 从默认第一页开始，后续仅使用
   真实返回的末行 task ID 为 before（不是传 task+1；该 cursor 必须实际存在）。
   不是新开一个模型工具客户端。
-- 只接本次 CLI 的 UserPromptSubmit 和初始 Stop；前者须与预置 prompt、
+- 只接本次 CLI 的 UserPromptSubmit 和初始 Stop；单次模式前者须与预置 prompt、
   gemini-web model 匹配，后者须有同一 session_id/turn_id、model，
   stop_hook_active=false，且携带 last_assistant_message。最新可见派单记录的
   seat/text/sent 及非空 session 前缀一致。Codex 首次派单时 session
@@ -83,8 +126,9 @@ CLI 与 Python 都必须在该 worker 的 PATH 中；需专属 CLI 进程而非�
 PYTHONDONTWRITEBYTECODE=1 python3 tools/web-agent/shim/test/test_codex_task_launch.py -v
 ```
 
-测试仅用 fake RPC、fake completion、临时文件。不会调用真实 Codex、
-Chrome、Polter 或已有通知命令。
+测试仅用 fake RPC、fake completion、临时文件、假 shim 和假 CLI 子进程。
+假 shim 绑定实际随机 loopback 端口测试并发隔离、cwd 和生命周期；不会调用真实
+Codex、Chrome、Polter 或已有通知命令。
 
 旧版 notify 入口在 #3664 未收到回执（绑定目录无尝试标记，未能确定是
 未调用还是提前过滤），因此使用已被 Polter 实测收到的 Stop 配合

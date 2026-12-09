@@ -1,7 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { spawn, execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import { expandReview } from '../git-review.js';
 import { createShim, listen, MAX_PROMPT_CHARS } from '../server.js';
 import { createGeminiDriver, isGeminiApp } from '../driver-applescript.js';
 
@@ -707,4 +713,95 @@ test('Responses and chat completions share one lock and preserve driver errors',
   }
   await expectError(await api.respond(request(), {'thread-id':threadB}), 502, 'tab-lost');
   assert.equal(calls, 2);
+});
+
+test('WEB-REVIEW reads exact public commit lines rather than worker file', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'shim-review-'));
+  t.after(() => rmSync(cwd, {recursive:true, force:true}));
+  const git = (...args) => execFileSync('git', ['-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false', ...args], {cwd, stdio:['ignore','pipe','pipe']}).toString().trim();
+  git('init');
+  mkdirSync(join(cwd,'nested'));
+  writeFileSync(join(cwd,'nested/source.txt'), 'first\n第二行\nthird\nfourth\n');
+  writeFileSync(join(cwd,'binary.txt'), Buffer.from([0xff,0xfe]));
+  writeFileSync(join(cwd,'large.txt'), 'x'.repeat(256 * 1024 + 1));
+  symlinkSync('nested/source.txt', join(cwd,'link.txt'));
+  git('add','.'); git('commit','-m','public fixture');
+  const publicCommit = git('rev-parse','HEAD');
+  git('update-ref','refs/remotes/origin/main',publicCommit);
+  writeFileSync(join(cwd,'nested/source.txt'), 'private next commit\n');
+  git('commit','-am','not public fixture');
+  const privateCommit = git('rev-parse','HEAD');
+  writeFileSync(join(cwd,'nested/source.txt'), 'worktree only\n');
+  writeFileSync(join(cwd,'missing.txt'), 'worktree only\n');
+  const reviewPrompt = reads => `WEB-REVIEW ${publicCommit}\n${reads}\n\nReview these excerpts.`;
+  const previousRepo = process.env.POLTER_WEB_REVIEW_REPO;
+  process.env.POLTER_WEB_REVIEW_REPO = cwd;
+  t.after(() => {
+    if (previousRepo === undefined) delete process.env.POLTER_WEB_REVIEW_REPO;
+    else process.env.POLTER_WEB_REVIEW_REPO = previousRepo;
+  });
+  const read = reviewPrompt('READ 2-3 nested/source.txt');
+  const direct = expandReview(read, {cwd:join(cwd,'nested'), audit:()=>{}});
+  // Keep this assertion outside the HTTP driver's error sanitization: the
+  // off-by-one floor prints the actual and expected numbered source lines.
+  assert.equal(direct.prompt?.split('nested/source.txt (2-3): ok\n')[1], '2: 第二行\n3: third');
+  const worktreeRoot = mkdtempSync(join(tmpdir(), 'shim-review-wt-'));
+  t.after(() => rmSync(worktreeRoot, {recursive:true, force:true}));
+  const linked = join(worktreeRoot,'linked');
+  git('worktree','add','--detach',linked,publicCommit);
+  assert.equal(expandReview(read, {cwd:linked, audit:()=>{}}).prompt, direct.prompt);
+  const unrelated = join(worktreeRoot,'unrelated');
+  // A separately cloned repo has the exact same commit and a shareable
+  // baseline; without the common-dir guard it really would disclose the blob.
+  git('clone','--no-local',cwd,unrelated);
+  execFileSync('git',['update-ref','refs/remotes/origin/main',publicCommit], {cwd:unrelated, stdio:'ignore'});
+  assert.deepEqual(expandReview(read, {cwd:unrelated,audit:()=>assert.fail('unexpected file read')}), {error:'review-repo-mismatch'});
+  delete process.env.POLTER_WEB_REVIEW_REPO;
+  assert.equal(expandReview(read,{cwd:unrelated,audit:()=>{}}).prompt,direct.prompt);
+  process.env.POLTER_WEB_REVIEW_REPO = cwd;
+  const records = [];
+  const server = listen(createShim(async prompt => {
+    assert.match(prompt, /2: 第二行\n3: third/);
+    assert.doesNotMatch(prompt, /first|fourth|private next commit|worktree only/);
+    assert.match(prompt, /missing\.txt \(1-1\): missing/);
+    assert.match(prompt, /link\.txt \(1-1\): not-regular-blob/);
+    assert.match(prompt, /binary\.txt \(1-1\): not-utf8-text/);
+    assert.match(prompt, /large\.txt \(1-1\): blob-too-large/);
+    return {text:'done', tab:fakeTab(1)};
+  }, {reviewOptions:{cwd:join(cwd,'nested'),audit: record => records.push(record)}}), 0);
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}/v1`;
+  const post = prompt => fetch(base + '/responses', {method:'POST', headers:{'Content-Type':'application/json', 'thread-id':'11111111-1111-4111-8111-111111111111'}, body:JSON.stringify({stream:true, input:[{type:'message',role:'user',content:[{type:'input_text',text:prompt}]}]})});
+  const response = await post(reviewPrompt('READ 2-3 nested/source.txt\nREAD 1-1 missing.txt\nREAD 1-1 link.txt\nREAD 1-1 binary.txt\nREAD 1-1 large.txt'));
+  assert.equal(response.status, 200);
+  await response.text();
+  assert.deepEqual(records.map(r => r.status), ['ok','missing','not-regular-blob','not-utf8-text','blob-too-large']);
+  assert.ok(records.every(r => r.commit === publicCommit && Object.keys(r).sort().join(',') === 'bytes,commit,end,path,start,status'));
+  for (const path of ['../README.md','/etc/passwd','tools/../README.md',':(glob)*']) await expectError(await post(reviewPrompt(`READ 1-1 ${path}`)),400,'invalid-read');
+  await expectError(await post(reviewPrompt('READ 1-161 README.md')),400,'invalid-read');
+  await expectError(await post(reviewPrompt('READ 1-1 README.md').replace(publicCommit,privateCommit)),400,'not-public-commit');
+});
+
+
+test('WEB-REVIEW CLI PORT=0 announces reachable actual port without Chrome', async t => {
+  const child = spawn(process.execPath, [fileURLToPath(new URL('../server.js', import.meta.url))], {
+    env:{...process.env, PORT:'0'}, stdio:['ignore','pipe','pipe'],
+  });
+  t.after(async () => { if (child.exitCode === null && child.signalCode === null) { child.kill(); await once(child, 'exit'); } });
+  const line = await new Promise((resolve, reject) => {
+    let buf = '';
+    const timer = setTimeout(() => reject(new Error('startup timed out')), 5000);
+    child.once('error', err => {clearTimeout(timer); reject(err);});
+    child.once('exit', code => {clearTimeout(timer); reject(new Error(`startup exited ${code}`));});
+    child.stdout.on('data', chunk => {
+      buf += chunk;
+      if (buf.includes('\n')) {clearTimeout(timer); resolve(buf);}
+    });
+  });
+  const match = /^Gemini shim: (http:\/\/127\.0\.0\.1:[1-9]\d*\/v1)\n$/.exec(line);
+  assert.ok(match, line);
+  const response = await fetch(match[1] + '/models');
+  assert.equal(response.status, 200);
+  await response.text();
 });
