@@ -96,6 +96,8 @@ renderer_thread: rendererpkg.Thread,
 
 /// The actual thread
 renderer_thr: std.Thread,
+renderer_start: std.Io.Event = .unset,
+renderer_start_aborted: bool = false,
 
 /// Mouse state.
 mouse: Mouse,
@@ -652,141 +654,156 @@ pub fn init(
         break :config c;
     } else config_original;
 
-    // Get our configuration
-    var derived_config = try DerivedConfig.init(alloc, config);
-    errdefer derived_config.deinit();
+    const size, const font_grid = prepared: {
+        // Get our configuration
+        var derived_config = try DerivedConfig.init(alloc, config);
+        errdefer derived_config.deinit();
 
-    // Determine our DPI configurations so we can properly configure
-    // font points to pixels and handle other high-DPI scaling factors.
-    const content_scale = try rt_surface.getContentScale();
-    const x_dpi = content_scale.x * font.face.default_dpi;
-    const y_dpi = content_scale.y * font.face.default_dpi;
-    log.debug("xscale={} yscale={} xdpi={} ydpi={}", .{
-        content_scale.x,
-        content_scale.y,
-        x_dpi,
-        y_dpi,
-    });
-
-    // The font size we desire along with the DPI determined for the surface
-    const font_size: font.face.DesiredSize = .{
-        .points = config.@"font-size",
-        .xdpi = @intFromFloat(x_dpi),
-        .ydpi = @intFromFloat(y_dpi),
-    };
-
-    // Setup our font group. This will reuse an existing font group if
-    // it was already loaded.
-    const font_grid_key, const font_grid = try app.font_grid_set.ref(
-        &derived_config.font,
-        font_size,
-    );
-
-    // Build our size struct which has all the sizes we need.
-    const size: rendererpkg.Size = size: {
-        var size: rendererpkg.Size = .{
-            .screen = screen: {
-                const surface_size = try rt_surface.getSize();
-                break :screen .{
-                    .width = surface_size.width,
-                    .height = surface_size.height,
-                };
-            },
-
-            .cell = font_grid.cellSize(),
-            .padding = .{},
-        };
-
-        const explicit: rendererpkg.Padding = derived_config.scaledPadding(
+        // Determine our DPI configurations so we can properly configure
+        // font points to pixels and handle other high-DPI scaling factors.
+        const content_scale = try rt_surface.getContentScale();
+        const x_dpi = content_scale.x * font.face.default_dpi;
+        const y_dpi = content_scale.y * font.face.default_dpi;
+        log.debug("xscale={} yscale={} xdpi={} ydpi={}", .{
+            content_scale.x,
+            content_scale.y,
             x_dpi,
             y_dpi,
+        });
+
+        // The font size we desire along with the DPI determined for the surface
+        const font_size: font.face.DesiredSize = .{
+            .points = config.@"font-size",
+            .xdpi = @intFromFloat(x_dpi),
+            .ydpi = @intFromFloat(y_dpi),
+        };
+
+        // Setup our font group. This will reuse an existing font group if
+        // it was already loaded.
+        const font_grid_key, const font_grid = try app.font_grid_set.ref(
+            &derived_config.font,
+            font_size,
         );
-        if (derived_config.window_padding_balance != .false) {
-            size.balancePadding(explicit, derived_config.window_padding_balance);
-        } else {
-            size.padding = explicit;
-        }
 
-        break :size size;
+        errdefer app.font_grid_set.deref(font_grid_key);
+
+        // Build our size struct which has all the sizes we need.
+        const size: rendererpkg.Size = size: {
+            var size: rendererpkg.Size = .{
+                .screen = screen: {
+                    const surface_size = try rt_surface.getSize();
+                    break :screen .{
+                        .width = surface_size.width,
+                        .height = surface_size.height,
+                    };
+                },
+
+                .cell = font_grid.cellSize(),
+                .padding = .{},
+            };
+
+            const explicit: rendererpkg.Padding = derived_config.scaledPadding(
+                x_dpi,
+                y_dpi,
+            );
+            if (derived_config.window_padding_balance != .false) {
+                size.balancePadding(explicit, derived_config.window_padding_balance);
+            } else {
+                size.padding = explicit;
+            }
+
+            break :size size;
+        };
+
+        self.* = .{
+            .id = id: {
+                while (true) {
+                    const candidate = candidate: {
+                        const rng_impl: std.Random.IoSource = .{ .io = global.io() };
+                        const rng = rng_impl.interface();
+                        break :candidate rng.int(u64);
+                    };
+                    // Zero is DBus's null. The other one is the id Poltergeist
+                    // uses for "not a terminal at all", which a plugin is; a
+                    // surface that minted it would be reachable as a caller
+                    // that is meant to name nobody. Both are one draw in 2^64,
+                    // and both cost one comparison to make impossible rather
+                    // than merely unlikely.
+                    if (candidate == 0) continue;
+                    if (candidate == poltergeistpkg.Bus.not_a_terminal) continue;
+                    break :id candidate;
+                }
+            },
+            .alloc = alloc,
+            .app = app,
+            .rt_app = rt_app,
+            .rt_surface = rt_surface,
+            .font_grid_key = font_grid_key,
+            .font_size = font_size,
+            .font_size_adjusted = false,
+            .font_metrics = font_grid.metrics,
+            .renderer = undefined,
+            .renderer_thread = undefined,
+            .renderer_state = .{
+                .mutex = undefined,
+                .terminal = &self.io.terminal,
+            },
+            .renderer_thr = undefined,
+            .mouse = .{},
+            .keyboard = .{},
+            .io = undefined,
+            .io_thread = undefined,
+            .io_thr = undefined,
+            .size = size,
+            .config = derived_config,
+
+            // Our conditional state is initialized to the app state. This
+            // lets us get the most likely correct color theme and so on.
+            .config_conditional_state = app.config_conditional_state,
+        };
+        break :prepared .{ size, font_grid };
     };
+    errdefer self.config.deinit();
+    errdefer app.font_grid_set.deref(self.font_grid_key);
 
-    // Create our terminal grid with the initial size
     const app_mailbox: App.Mailbox = .{ .rt_app = rt_app, .mailbox = &app.mailbox };
-    var renderer_impl = try Renderer.init(alloc, .{
-        .config = try .init(alloc, config),
-        .font_grid = font_grid,
-        .size = size,
-        .surface_mailbox = .{ .surface = self, .app = app_mailbox },
-        .rt_surface = rt_surface,
-        .thread = &self.renderer_thread,
-    });
-    errdefer renderer_impl.deinit();
+    self.renderer = renderer: {
+        var renderer_config: Renderer.DerivedConfig = try .init(alloc, config);
+        errdefer renderer_config.deinit();
+        break :renderer try Renderer.init(alloc, .{
+            .config = renderer_config,
+            .font_grid = font_grid,
+            .size = size,
+            .surface_mailbox = .{ .surface = self, .app = app_mailbox },
+            .rt_surface = rt_surface,
+            .thread = &self.renderer_thread,
+        });
+    };
+    errdefer self.renderer.deinit();
 
-    // The mutex used to protect our renderer state.
     const mutex = try alloc.create(std.Io.Mutex);
     mutex.* = .init;
+    self.renderer_state.mutex = mutex;
     errdefer alloc.destroy(mutex);
 
-    // Create the renderer thread
-    var render_thread = try rendererpkg.Thread.init(
+    self.renderer_thread = try rendererpkg.Thread.init(
         alloc,
         config,
         rt_surface,
         &self.renderer,
         &self.renderer_state,
     );
-    errdefer render_thread.deinit();
+    errdefer self.renderer_thread.deinit();
 
-    // Create the IO thread
-    var io_thread = try termio.Thread.init(alloc);
-    errdefer io_thread.deinit();
+    self.io_thread = try termio.Thread.init(alloc);
+    errdefer self.io_thread.deinit();
 
-    self.* = .{
-        .id = id: {
-            while (true) {
-                const candidate = candidate: {
-                    const rng_impl: std.Random.IoSource = .{ .io = global.io() };
-                    const rng = rng_impl.interface();
-                    break :candidate rng.int(u64);
-                };
-                // Zero is DBus's null. The other one is the id Poltergeist
-                // uses for "not a terminal at all", which a plugin is; a
-                // surface that minted it would be reachable as a caller
-                // that is meant to name nobody. Both are one draw in 2^64,
-                // and both cost one comparison to make impossible rather
-                // than merely unlikely.
-                if (candidate == 0) continue;
-                if (candidate == poltergeistpkg.Bus.not_a_terminal) continue;
-                break :id candidate;
-            }
-        },
-        .alloc = alloc,
-        .app = app,
-        .rt_app = rt_app,
-        .rt_surface = rt_surface,
-        .font_grid_key = font_grid_key,
-        .font_size = font_size,
-        .font_size_adjusted = false,
-        .font_metrics = font_grid.metrics,
-        .renderer = renderer_impl,
-        .renderer_thread = render_thread,
-        .renderer_state = .{
-            .mutex = mutex,
-            .terminal = &self.io.terminal,
-        },
-        .renderer_thr = undefined,
-        .mouse = .{},
-        .keyboard = .{},
-        .io = undefined,
-        .io_thread = io_thread,
-        .io_thr = undefined,
-        .size = size,
-        .config = derived_config,
-
-        // Our conditional state is initialized to the app state. This
-        // lets us get the most likely correct color theme and so on.
-        .config_conditional_state = app.config_conditional_state,
-    };
+    errdefer if (app.poltergeist_server) |*srv| srv.revokeTokens(self.id);
+    errdefer {
+        alloc.free(self.history_token);
+        alloc.free(self.history_dir);
+        alloc.free(self.history_filename);
+    }
 
     // The command we're going to execute
     const command: ?configpkg.Command = command: {
@@ -807,7 +824,8 @@ pub fn init(
             log.warn("error getting env map for surface err={}", .{err});
             break :env global.environMap() catch std.process.Environ.Map.init(alloc);
         };
-        errdefer env.deinit();
+        var env_transferred = false;
+        errdefer if (!env_transferred) env.deinit();
 
         // don't leak GHOSTTY_LOG to any subprocesses
         _ = env.orderedRemove("GHOSTTY_LOG");
@@ -935,9 +953,6 @@ pub fn init(
                 try CommandHistory.newFilename(alloc, global.io());
             errdefer alloc.free(history_filename);
 
-            self.history_token = token;
-            self.history_dir = history_dir;
-            self.history_filename = history_filename;
             try env.put("GHOSTTY_HISTORY_TOKEN", token);
 
             // This proves the token reached the child's own environment,
@@ -965,6 +980,10 @@ pub fn init(
                 .history_filename,
                 .{ .filename = history_filename_z },
             );
+
+            self.history_token = token;
+            self.history_dir = history_dir;
+            self.history_filename = history_filename;
         }
 
         // Initialize our IO backend
@@ -984,16 +1003,19 @@ pub fn init(
             .rt_pre_exec_info = .init(config),
             .rt_post_fork_info = .init(config),
         });
+        env_transferred = true;
         errdefer io_exec.deinit();
 
         // Initialize our IO mailbox
         var io_mailbox = try termio.Mailbox.initSPSC(alloc);
         errdefer io_mailbox.deinit(alloc);
 
+        var io_config = try termio.Termio.DerivedConfig.init(alloc, config);
+        errdefer io_config.deinit();
         try termio.Termio.init(&self.io, alloc, .{
             .size = size,
             .full_config = config,
-            .config = try termio.Termio.DerivedConfig.init(alloc, config),
+            .config = io_config,
             .backend = .{ .exec = io_exec },
             .mailbox = io_mailbox,
             .renderer_state = &self.renderer_state,
@@ -1002,7 +1024,7 @@ pub fn init(
             // nobody. `self.renderer_thread` is already assigned above, and
             // is the same field the renderer was handed a pointer to.
             .renderer_wakeup = &self.renderer_thread.wakeup,
-            .renderer_mailbox = render_thread.mailbox,
+            .renderer_mailbox = self.renderer_thread.mailbox,
             .surface_mailbox = .{ .surface = self, .app = app_mailbox },
             .history_token = self.history_token,
             .history_dir = self.history_dir,
@@ -1042,19 +1064,29 @@ pub fn init(
     // Start our renderer thread
     self.renderer_thr = try std.Thread.spawn(
         .{},
-        rendererpkg.Thread.threadMain,
-        .{&self.renderer_thread},
+        rendererThreadMain,
+        .{self},
     );
     self.renderer_thr.setName(global.io(), "renderer") catch {};
 
     // Start our IO thread
-    self.io_thr = try std.Thread.spawn(
+    self.io_thr = std.Thread.spawn(
         .{},
         termio.Thread.threadMain,
         .{ &self.io_thread, &self.io },
-    );
+    ) catch |err| {
+        // The renderer has not entered its loop, so it cannot be waiting
+        // on a mailbox, the UI thread, or a graphics API during rollback.
+        self.renderer_start_aborted = true;
+        self.renderer_start.set(global.io());
+        self.renderer_thr.join();
+        return err;
+    };
+    self.renderer_start.set(global.io());
     self.io_thr.setName(global.io(), "io") catch {};
 
+    // Both workers can now send to the UI mailbox. Treat subsequent UI
+    // actions as best-effort so the UI never has to join them from init.
     // Determine our initial window size if configured. We need to do this
     // quite late in the process because our height/width are in grid dimensions,
     // so we need to know our cell sizes first.
@@ -1069,11 +1101,7 @@ pub fn init(
     };
 
     if (config.title) |title| {
-        _ = try rt_app.performAction(
-            .{ .surface = self },
-            .set_title,
-            .{ .title = title },
-        );
+        self.setInitialTitle(title);
     } else if ((comptime builtin.os.tag == .linux) and
         config.@"_xdg-terminal-exec")
     xdg: {
@@ -1089,20 +1117,12 @@ pub fn init(
             break :xdg;
         };
         defer alloc.free(title);
-        _ = try rt_app.performAction(
-            .{ .surface = self },
-            .set_title,
-            .{ .title = title },
-        );
+        self.setInitialTitle(title);
     } else if (command) |cmd| switch (cmd) {
         // If a user specifies a command it is appropriate to set the title as argv[0]
         // we know in the case of a direct command it has been supplied by the user
         .direct => |cmd_str| if (cmd_str.len != 0) {
-            _ = try rt_app.performAction(
-                .{ .surface = self },
-                .set_title,
-                .{ .title = cmd_str[0] },
-            );
+            self.setInitialTitle(cmd_str[0]);
         },
 
         // We won't set the title in the case the shell expands the command
@@ -1139,6 +1159,19 @@ pub fn init(
 
     // We are no longer the first surface
     app.first = false;
+}
+
+fn setInitialTitle(self: *Surface, title: [:0]const u8) void {
+    _ = self.rt_app.performAction(.{ .surface = self }, .set_title, .{ .title = title }) catch |err| {
+        log.warn("unable to set initial title: {}", .{err});
+        return;
+    };
+}
+
+fn rendererThreadMain(self: *Surface) void {
+    self.renderer_start.waitUncancelable(global.io());
+    if (self.renderer_start_aborted) return;
+    rendererpkg.Thread.threadMain(&self.renderer_thread);
 }
 
 pub fn deinit(self: *Surface) void {
@@ -1180,6 +1213,10 @@ pub fn deinit(self: *Surface) void {
 
     // We need to deinit AFTER everything is stopped, since there are
     // shared values between the two threads.
+    //
+    // Close the macOS display link while the renderer thread's
+    // `draw_now` handle is still valid.
+    self.renderer.closeDisplayLink();
     self.renderer_thread.deinit();
     self.renderer.deinit();
     self.io_thread.deinit();
