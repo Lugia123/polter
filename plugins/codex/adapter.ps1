@@ -1228,6 +1228,9 @@ function Get-Launch($Req) {
     $g = Get-Gathered $Req
     $items = $g[0]; $notes = $g[1]; $config = $g[2]
     $notes.Add($script:PluginsNote)
+    if ((Get-J $role 'codex_mcp_auto_approve') -eq $true) {
+        $notes.Add('Codex MCP auto-approval skipped: the Windows adapter has no complete TOML reader.')
+    }
 
     $projectIds = New-Object 'System.Collections.Generic.HashSet[string]'
     foreach ($item in $items) { if ([string]$item['source'] -ceq 'project') { [void]$projectIds.Add([string]$item['id']) } }

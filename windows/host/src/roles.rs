@@ -220,12 +220,14 @@ impl Open {
 /// What Polter does with the terminal a role is started in -- the core's
 /// `persona.Polter`. Applied once, when the role starts an agent CLI.
 ///
-/// `supervisor`, `may_authorise` and `shielded` grant the terminal
+/// `supervisor`, `may_authorise`, `shielded` and `codex_mcp_auto_approve` grant the terminal
 /// something, so only the user sets them: the core refuses a supervisor's
 /// `role_put` that changes them, and this window is the user's.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PolterSettings {
     pub supervisor: bool,
+    // Preserved on save even when the platform adapter cannot apply it.
+    pub codex_mcp_auto_approve: bool,
     pub may_authorise: bool,
     pub shielded: bool,
     pub watch: bool,
@@ -245,6 +247,7 @@ impl PolterSettings {
         let flag = |k: &str| obj.get(k).and_then(Value::as_bool).unwrap_or(false);
         Self {
             supervisor: flag("supervisor"),
+            codex_mcp_auto_approve: flag("codex_mcp_auto_approve"),
             may_authorise: flag("may_authorise"),
             shielded: flag("shielded"),
             watch: flag("watch"),
@@ -260,6 +263,9 @@ impl PolterSettings {
         out.insert("shielded".into(), Value::from(self.shielded));
         out.insert("watch".into(), Value::from(self.watch));
         out.insert("open".into(), Value::from(self.open.as_str()));
+        if self.codex_mcp_auto_approve {
+            out.insert("codex_mcp_auto_approve".into(), Value::Bool(true));
+        }
         if let Some(ms) = self.quiet_ms {
             out.insert("quiet_ms".into(), Value::from(ms));
         }
@@ -1232,6 +1238,22 @@ mod tests {
         assert_eq!(p["open"], json!("tab"));
         assert_eq!(p["supervisor"], json!(false));
         assert_eq!(Role::from_json(&out).unwrap(), r);
+    }
+
+    #[test]
+    fn saving_a_role_preserves_codex_mcp_auto_approval() {
+        let mut input = supervisor_json();
+        let mut role = Role::from_json(&input).unwrap();
+        assert!(!role.polter.codex_mcp_auto_approve);
+        assert!(role.to_json()["polter"].get("codex_mcp_auto_approve").is_none());
+
+        input["polter"]["codex_mcp_auto_approve"] = json!(true);
+        role = Role::from_json(&input).unwrap();
+        role.polter.open = Open::Tab;
+        let saved = role.to_json();
+        assert_eq!(saved["polter"]["codex_mcp_auto_approve"], json!(true));
+        assert_eq!(saved["polter"]["open"], json!("tab"));
+        assert_eq!(Role::from_json(&saved).unwrap().polter, role.polter);
     }
 
     #[test]

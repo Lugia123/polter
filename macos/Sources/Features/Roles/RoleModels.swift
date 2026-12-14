@@ -94,6 +94,7 @@ struct RolePolter: Equatable {
     enum Open: String, CaseIterable { case auto, tab }
 
     var supervisor = false
+    var codexMcpAutoApprove = false
     var mayAuthorise = false
     var shielded = false
     var watch = false
@@ -108,6 +109,7 @@ struct RolePolter: Equatable {
     init(json: Any?) {
         guard let obj = json as? [String: Any] else { return }
         supervisor = (obj["supervisor"] as? Bool) ?? false
+        codexMcpAutoApprove = (obj["codex_mcp_auto_approve"] as? Bool) ?? false
         mayAuthorise = (obj["may_authorise"] as? Bool) ?? false
         shielded = (obj["shielded"] as? Bool) ?? false
         watch = (obj["watch"] as? Bool) ?? false
@@ -123,6 +125,7 @@ struct RolePolter: Equatable {
             "watch": watch,
             "open": open.rawValue,
         ]
+        if codexMcpAutoApprove { out["codex_mcp_auto_approve"] = true }
         if let quietMs { out["quiet_ms"] = quietMs }
         return out
     }

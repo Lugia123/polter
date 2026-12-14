@@ -479,6 +479,9 @@ pub fn writeLaunchRequest(
         std.json.fmt(p.name, .{}),
     });
     try writeOptional(w, p.instructions);
+    if (p.polter.supervisor and p.polter.codex_mcp_auto_approve and std.mem.eql(u8, choice.cli, "codex")) {
+        try w.writeAll(",\"codex_mcp_auto_approve\":true");
+    }
     try w.writeAll("},\"cli\":");
 
     // The role's choices for this CLI, in the selection shape the file
@@ -1245,6 +1248,9 @@ pub const LaunchFor = struct {
     /// (squads S4). Null for a start that is not a seat's.
     seat: ?[]const u8 = null,
 
+    /// The worker path never inherits a supervisor-only approval option.
+    worker: bool = false,
+
     pub const none: LaunchFor = .{ .group = null, .session = null };
 };
 
@@ -1274,6 +1280,7 @@ pub fn writeLaunchWords(
     // as the library has it, which is the failure this word is for.
     // `squad.encodeSeat` writes only characters `isSeatToken` accepts.
     if (extra.seat) |word| try w.print(" --seat={s}", .{word});
+    if (extra.worker) try w.writeAll(" --worker");
 }
 
 /// Whether `s` is a seat word: URL-safe base64, `[A-Za-z0-9_-]`, which is
@@ -1449,6 +1456,35 @@ test "agent_cli: the launch request carries the role and one CLI's choices" {
     try testing.expectEqualStrings("mcp:argus", cli.get("mcp").?.object.get("except").?.array.items[0].string);
     try testing.expectEqualStrings("sonnet", cli.get("model").?.string);
     try testing.expectEqualStrings("--verbose", cli.get("args").?.array.items[0].string);
+}
+
+test "3697: MCP approval opt-in is sent only to Codex in a supervisor role" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const cells = [_]struct { supervisor: bool, opted_in: bool, cli: []const u8, want: bool }{
+        .{ .supervisor = true, .opted_in = false, .cli = "codex", .want = false },
+        .{ .supervisor = true, .opted_in = true, .cli = "codex", .want = true },
+        .{ .supervisor = false, .opted_in = true, .cli = "codex", .want = false },
+        .{ .supervisor = true, .opted_in = true, .cli = "claude-code", .want = false },
+    };
+    for (cells) |cell| {
+        const role: persona.Persona = .{
+            .key = "sample",
+            .name = "Sample",
+            .polter = .{ .supervisor = cell.supervisor, .codex_mcp_auto_approve = cell.opted_in },
+        };
+        var out: std.Io.Writer.Allocating = .init(aa);
+        try writeLaunchRequest(&out.writer, role, .{ .cli = cell.cli }, null, null, null, null, &.{});
+        const json = try std.json.parseFromSliceLeaky(std.json.Value, aa, out.written(), .{});
+        const opt_in = json.object.get("role").?.object.get("codex_mcp_auto_approve");
+        if (cell.want) {
+            try testing.expect(opt_in.?.bool);
+        } else {
+            try testing.expect(opt_in == null);
+        }
+    }
 }
 
 test "2235: the launch request carries the plugin's own switches, and an empty one is still written" {

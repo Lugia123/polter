@@ -10485,7 +10485,7 @@ pub fn launchPersona(
     // No name: this is the person's click and the control room's start,
     // neither of which has one to give (issue #77 names the tool's own
     // launches; a click can still be renamed by hand).
-    return self.launchPersonaSeat(alloc, by, key, cli, cwd, place, into, beside, group, null, "");
+    return self.launchPersonaSeat(alloc, by, key, cli, cwd, place, into, beside, group, null, "", .person);
 }
 
 /// What a seat of a squad starts as, to be carried to wherever the start
@@ -10525,10 +10525,12 @@ fn seatNote(alloc: Allocator, seat: poltergeistpkg.rpc.MemberSeat, choice: Launc
     return w.written();
 }
 
+const PersonaLaunchOrigin = enum { person, rpc };
+
 /// `launchPersona`, and a squad's seat when `seat` is set: the role is
 /// started as the squad's override leaves it, and the terminal takes the
 /// seat. See `resolveLaunchSeat`, `effectiveOf`.
-pub fn launchPersonaSeat(
+fn launchPersonaSeat(
     self: *App,
     alloc: Allocator,
     by: poltergeistpkg.Bus.Id,
@@ -10543,6 +10545,7 @@ pub fn launchPersonaSeat(
     /// What to pin its title to when it appears after this returns (issue
     /// #77); empty for none.
     title: []const u8,
+    origin: PersonaLaunchOrigin,
 ) anyerror!poltergeistpkg.rpc.Opened {
     const choice = try self.resolveLaunchSeat(alloc, key, cli, by, self.ownClis(), if (seat) |s| s.over else null);
     const effective: ?poltergeistpkg.persona.Effective = if (seat) |s| try effectiveOf(alloc, choice, s) else null;
@@ -10570,7 +10573,12 @@ pub fn launchPersonaSeat(
     // for a seat it finds the terminal already in the group and does
     // nothing.
     const joining: LaunchGroup = if (group) |named| try self.launchGroupOf(alloc, by, named) else .{ .none = .not_asked };
-    const line = try launchLineFor(alloc, choice, .{ .group = joining.name(), .session = null, .seat = seat_word });
+    const line = try launchLineFor(alloc, choice, .{
+        .group = joining.name(),
+        .session = null,
+        .seat = seat_word,
+        .worker = origin == .rpc,
+    });
     const join_note = joining.note();
 
     if (into) |target| {
@@ -11155,7 +11163,7 @@ fn poltergeistPersonaLaunch(
     title: []const u8,
 ) anyerror!poltergeistpkg.rpc.Opened {
     const self: *App = @ptrCast(@alignCast(ctx));
-    return self.launchPersonaSeat(alloc, by, key, cli, cwd, place, into, beside, group, seat, title);
+    return self.launchPersonaSeat(alloc, by, key, cli, cwd, place, into, beside, group, seat, title, .rpc);
 }
 
 /// The group a supervisor's `role_launch` puts its worker in (task 1971):
@@ -22439,6 +22447,30 @@ test "task 1730: tick drains the requests' queue after the mailbox" {
     try testing.expect(drained);
     const after = requests.? > mailbox;
     try testing.expect(after);
+}
+
+test "3697: role menu launch and role_launch carry different origins" {
+    // These entry points need a real host to open or type into their panes.
+    // Check where each gets its launch line, including the menu's new tab.
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const menu = try codeOf(aa, "\npub fn choosePersona(");
+    try std.testing.expect(std.mem.indexOf(u8, menu, "try launchLine(aa, choice), .person") != null);
+    try std.testing.expect(std.mem.indexOf(u8, menu, "self.launchPersona(aa, id, key, cli,") != null);
+    const here = try codeOf(aa, "\nfn launchLine(");
+    try std.testing.expect(std.mem.indexOf(u8, here, "launchLineFor(alloc, choice, .none)") != null);
+    const embedded = @embedFile("apprt/embedded.zig");
+    const library_start = std.mem.indexOf(u8, embedded, "export fn ghostty_surface_persona_launch(") orelse return error.NoLibraryLaunch;
+    const library_end = std.mem.indexOf(u8, embedded[library_start..], "\n    }") orelse return error.NoLibraryLaunchEnd;
+    const library = embedded[library_start..][0..library_end];
+    try std.testing.expect(std.mem.indexOf(u8, library, "core.launchPersona(") != null);
+    const tab = try codeOf(aa, "\npub fn launchPersona(");
+    try std.testing.expect(std.mem.indexOf(u8, tab, "group, null, \"\", .person)") != null);
+    const rpc = try codeOf(aa, "\nfn poltergeistPersonaLaunch(");
+    try std.testing.expect(std.mem.indexOf(u8, rpc, "group, seat, title, .rpc)") != null);
+    const shared = try codeOf(aa, "\nfn launchPersonaSeat(");
+    try std.testing.expect(std.mem.indexOf(u8, shared, ".worker = origin == .rpc") != null);
 }
 
 test "worktree: poltergeistRequest 只经 worktree.round 分派" {

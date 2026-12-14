@@ -328,10 +328,15 @@ fn start(alloc: Allocator, progress: *Progress) !u8 {
     };
 
     const cwd = std.process.currentPathAlloc(io, aa) catch null;
+    var launch_role = p;
+    // The launcher rewrites the command and appends its args/env after the adapter.
+    const opaque_mcp_launch = !parsed.worker and p.polter.codex_mcp_auto_approve and p.polter.supervisor and
+        std.mem.eql(u8, choice.cli, "codex") and launcher != null;
+    if (parsed.worker or parsed.seat != null or opaque_mcp_launch) launch_role.polter.codex_mcp_auto_approve = false;
     var request: std.Io.Writer.Allocating = .init(aa);
     try agent_cli.writeLaunchRequest(
         &request.writer,
-        p,
+        launch_role,
         try withPassthrough(aa, choice, parsed.passthrough),
         cwd,
         env.get("HOME") orelse env.get("USERPROFILE"),
@@ -369,6 +374,7 @@ fn start(alloc: Allocator, progress: *Progress) !u8 {
     if (launcher) |l| try err_out.print(" · {s}", .{l.name});
     if (launch.summary) |s| try err_out.print(" — {s}", .{s});
     try err_out.writeAll("\n");
+    if (opaque_mcp_launch) try err_out.writeAll("  Codex MCP auto-approval skipped: a custom launcher may change the command, arguments or environment.\n");
     for (launch.notes) |n| try err_out.print("  {s}\n", .{n});
     try err_out.flush();
 
@@ -734,6 +740,7 @@ const Parsed = struct {
     /// A squad's seat, as `squad.encodeSeat` wrote it; null for a start
     /// that is not one.
     seat: ?[]const u8 = null,
+    worker: bool = false,
     /// What came after `--`, for the CLI, in order. Empty without one.
     passthrough: []const []const u8,
 };
@@ -781,6 +788,7 @@ fn parseRest(args: []const []const u8) ParseError!Parsed {
     var session: ?[]const u8 = null;
     var launcher: ?[]const u8 = null;
     var seat: ?[]const u8 = null;
+    var worker = false;
     for (args[0..split]) |a| {
         if (cut(a, "--group=")) |v| {
             if (!Chat.isValidName(v)) return error.BadGroup;
@@ -791,6 +799,8 @@ fn parseRest(args: []const []const u8) ParseError!Parsed {
         } else if (cut(a, "--launcher=")) |v| {
             if (!Launchers.isValidKey(v)) return error.BadLauncher;
             launcher = v;
+        } else if (std.mem.eql(u8, a, "--worker")) {
+            worker = true;
         } else if (cut(a, "--seat=")) |v| {
             if (!agent_cli.isSeatToken(v)) return error.BadSeat;
             seat = v;
@@ -810,6 +820,7 @@ fn parseRest(args: []const []const u8) ParseError!Parsed {
         .session = session,
         .launcher = launcher,
         .seat = seat,
+        .worker = worker,
         .passthrough = passthrough,
     };
 }
@@ -935,6 +946,29 @@ test "+launch: the words the app types are the words this reads back" {
     try std.testing.expectEqualStrings("web-app", p.group.?);
     try std.testing.expectEqualStrings("eed9173b-c1fc-4493-aa00-187bacdc94cf", p.session.?);
     try std.testing.expectEqual(0, p.passthrough.len);
+}
+
+test "3697: worker marker survives launch words for plain and squad RPC" {
+    for ([_]?[]const u8{ null, "seat_token" }) |seat| {
+        for ([_]bool{ false, true }) |worker| {
+            var buf: [256]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            try agent_cli.writeLaunchWords(&w, "polter-supervisor", "codex", .{
+                .group = null,
+                .session = null,
+                .seat = seat,
+                .worker = worker,
+            });
+            var words: [4][]const u8 = undefined;
+            var n: usize = 0;
+            var it = std.mem.tokenizeScalar(u8, w.buffered(), ' ');
+            _ = it.next(); // +launch
+            while (it.next()) |word| : (n += 1) words[n] = word;
+            const parsed = try parseRest(words[0..n]);
+            try std.testing.expectEqual(worker, parsed.worker);
+            try std.testing.expectEqual(seat != null, parsed.seat != null);
+        }
+    }
 }
 
 test "+launch: a group or a session that is not one is refused, not typed on" {

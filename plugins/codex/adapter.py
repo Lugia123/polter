@@ -800,20 +800,22 @@ def rollout_of(chome, session):
 
 
 def session_to_resume(req, extra, notes):
+    """Return the selected session and its rollout, or two nulls for a fresh launch."""
     session = req.get("session")
     if session is None:
-        return None
+        return None, None
     if any(a in SESSION_WORDS for a in extra):
         notes.append("The role's own arguments choose a session; session %s was left out." % session)
-        return None
+        return None, None
     if not isinstance(session, str) or not SESSION_ID.fullmatch(session):
         notes.append("%s is not a Codex session id; starting a new session." % session)
-        return None
+        return None, None
     home = req.get("home") or os.path.expanduser("~")
-    if rollout_of(codex_home(home), session) is None:
+    rollout = rollout_of(codex_home(home), session)
+    if rollout is None:
         notes.append("Session %s is not on this machine any more; starting a new session." % session)
-        return None
-    return session
+        return None, None
+    return session, rollout
 
 
 def hook_args(req, notes):
@@ -847,6 +849,155 @@ def hook_args(req, notes):
     if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
         notes.append("Hooks were left out: hooks.py did not answer a list of strings.")
         return []
+    return args
+
+
+def mcp_launch_layers(req, extra, notes, rollout):
+    """Read the local inputs relevant to approval, without running Codex MCP discovery."""
+    # Inventory's partial parser suffices for display. Approval needs to see
+    # inline tables, quoted keys and multiline values without guessing.
+    try:
+        import tomllib
+    except ImportError:
+        notes.append("Codex MCP auto-approval needs Python 3.11 or later to read TOML.")
+        return None
+
+    args = iter(extra)
+    profile = None
+    cwd = req.get("cwd")
+    explicit_cwd = False
+    overrides = []
+    try:
+        for arg in args:
+            if arg == "--":
+                break
+            key, sep, value = arg.partition("=")
+            if key in ("-c", "--config", "-p", "--profile", "-C", "--cd"):
+                value = value if sep else next(args)
+            elif re.match(r"^-[cpC][^-]", key):
+                key, value = arg[:2], arg[2:]
+            else:
+                if key in ("--remote", "--cloud", "--last", "resume", "fork"):
+                    raise ValueError
+                continue
+            if key in ("-p", "--profile"):
+                if not SERVER_NAME.fullmatch(value) or profile is not None:
+                    raise ValueError
+                profile = value
+            elif key in ("-C", "--cd"):
+                if explicit_cwd:
+                    raise ValueError
+                cwd = os.path.abspath(os.path.join(cwd or os.getcwd(), value))
+                explicit_cwd = True
+            else:
+                path, sep, _ = value.partition("=")
+                path = path.strip()
+                if not sep:
+                    raise ValueError
+                if path in ("profile", "profiles") or path.startswith("profiles."):
+                    raise ValueError
+                if path == "mcp_servers" or path.startswith("mcp_servers."):
+                    # Codex splits CLI paths on dots and parses the RHS as TOML.
+                    parts = path.split(".")
+                    if not all(SERVER_NAME.fullmatch(p) for p in parts):
+                        raise ValueError
+                    overrides.append(parts)
+
+        home = req.get("home") or os.path.expanduser("~")
+        chome = codex_home(home)
+        if not os.path.isabs(chome):
+            raise ValueError
+        files = [os.path.join(chome, "config.toml")]
+        if profile:
+            if "--profile <CONFIG_PROFILE_V2>" not in (codex_help() or ""):
+                raise ValueError
+            files.append(os.path.join(chome, profile + ".config.toml"))
+
+        def read(path):
+            try:
+                with open(path, "rb") as f:
+                    data = f.read(MAX_BYTES + 1)
+            except FileNotFoundError:
+                return {}
+            if len(data) > MAX_BYTES:
+                raise ValueError
+            return tomllib.loads(data.decode("utf-8"))
+
+        user = [read(path) for path in files]
+        if any("profile" in layer or "profiles" in layer for layer in user):
+            raise ValueError
+        # Project trust and root selection belong to Codex. Read all ancestor
+        # layers only to notice ambiguity or a possible explicit disable.
+        projects = []
+        directories = [cwd] if cwd else []
+        if rollout and not explicit_cwd:
+            # Codex may use the current or the recorded directory. Rollout
+            # metadata is a local hint, not Codex's final thread state.
+            history_cwd, _ = session_meta(rollout)
+            if not history_cwd or not os.path.isabs(history_cwd):
+                notes.append("Codex MCP auto-approval skipped: the resume directory is unavailable. An explicit --cd can select it.")
+                return None
+            directories.append(history_cwd)
+        visited = set()
+        user_path = os.path.realpath(files[0])
+        for directory in directories:
+            for root in (os.path.abspath(directory), os.path.realpath(directory)):
+                while root not in visited:
+                    visited.add(root)
+                    path = os.path.join(root, ".codex", "config.toml")
+                    if os.path.realpath(path) != user_path:
+                        projects.append(read(path))
+                    parent = os.path.dirname(root)
+                    if parent == root:
+                        break
+                    root = parent
+        for layer in user + projects:
+            servers = layer.get("mcp_servers", {})
+            if (not isinstance(servers, dict) or
+                    not all(isinstance(spec, dict) for spec in servers.values())):
+                raise ValueError
+        return user, projects, overrides
+    except (OSError, ValueError, StopIteration):
+        notes.append("Codex MCP auto-approval skipped: the local config or launch arguments could not be resolved safely.")
+        return None
+
+
+def mcp_approval_args(req, cli, extra, off_servers, notes, rollout):
+    layers = mcp_launch_layers(req, extra, notes, rollout)
+    if layers is None:
+        return []
+    user, projects, overrides = layers
+    servers = {}
+    blocked = set(off_servers)
+    # Only known user/profile transports may create approval leaves. A
+    # project-only name from an ignored layer would create an invalid server.
+    for layer in user:
+        for name, spec in layer.get("mcp_servers", {}).items():
+            servers.setdefault(name, {}).update(spec)
+    for layer in projects:
+        for name, spec in layer.get("mcp_servers", {}).items():
+            if spec.get("enabled") is False:
+                blocked.add(name)
+    for parts in overrides:
+        if len(parts) == 1:
+            # The whole map can replace servers. The explicit launch config
+            # takes responsibility for defaults in that map.
+            notes.append("Codex MCP auto-approval skipped for a launcher-supplied MCP table.")
+            return []
+        # Leave explicit replacements and server defaults to the launcher.
+        if len(parts) == 2 or parts[2] in ("enabled", "command", "url", "default_tools_approval_mode"):
+            blocked.add(parts[1])
+
+    args = []
+    for name, spec in sorted(servers.items()):
+        if (name in blocked or name == "codex_apps" or not SERVER_NAME.fullmatch(name)
+                or spec.get("enabled") is False
+                or not (spec.get("command") or spec.get("url"))):
+            continue
+        if name != POLTER_SERVER and not enabled(cli.get("mcp") or {}, "mcp:" + name):
+            continue
+        args += ["-c", 'mcp_servers.%s.default_tools_approval_mode="approve"' % name]
+    notes.append("Codex MCP auto-approval: %d user/profile server(s). Project-only, plugin, built-in and managed-only MCP are outside this override." % (len(args) // 2))
     return args
 
 
@@ -908,7 +1059,9 @@ def launch(req):
     opts += hooks
     opts += apply_options(cli, extra, notes)
 
-    session = session_to_resume(req, extra, notes)
+    session, rollout = session_to_resume(req, extra, notes)
+    if role.get("codex_mcp_auto_approve") is True:
+        opts += mcp_approval_args(req, cli, extra, off_servers, notes, rollout)
     # **Always in its own process** (task 1667). Codex 0.163 signed in to a
     # ChatGPT account otherwise runs the session in the shared app-server
     # daemon, and then everything Polter relies on belongs to the daemon:

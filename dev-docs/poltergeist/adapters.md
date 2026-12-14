@@ -404,6 +404,68 @@ timeout 取 3，因为 codex 把 `Interrupt` 的超时钳在 3 秒以内，而�
 `fresh_clis` 给每个 CLI 标上确认方式（`fresh_assign.Confirm`）：claude-code 是 `session_start`，最多等 10 秒；codex 是 `next_turn`，打完 `/clear`
 只等 2 秒（`settle_ms`）让它把命令吃下去，然后打任务那一行，回复写 `cleared: pending`。`session_id` 变了就是清过了，terminal_list 看得到。
 
+### 9.1 总管角色的 MCP 免确认（#3697）
+
+在角色库的 Polter 分区勾选 “Skip Codex MCP confirmation by default”。默认关闭，仅对
+由用户启动的 Codex 总管兑现。控制室的 `start_supervisor` 和用户从角色库启动都走
+`+launch`。RPC `role_launch` 走 worker 路径，`+launch` 不向 adapter 传这项授权。
+
+Python adapter（Python ≥ 3.11）每次启动读取 `$CODEX_HOME/config.toml`（默认
+`~/.codex/config.toml`）和显式选择的新版 `--profile` 文件。对能识别且本次启用的
+独立 stdio、HTTP 服务，加一个启动参数
+`-c 'mcp_servers.<name>.default_tools_approval_mode="approve"'`。Codex 0.177.4
+先取工具的 `tools.<name>.approval_mode`，再取服务器默认值。Codex 依旧执行
+管理要求、服务器和工具启用检查。此选项只生成上述参数，普通审批策略、sandbox
+及配置文件仍由原启动路径处理。
+[Codex 审批优先级源码](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/codex-mcp/src/server.rs#L539-L569) ·
+[管理限制源码](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/config/mod.rs#L2287-L2348)
+
+Codex 的配置顺序是启动参数、可信项目、选中的 profile、用户、托管默认值、系统和
+内置默认值；管理要求另外约束最终配置。项目层只用于识别可能的禁用，项目独有的
+服务留给 Codex 自己处理：如果项目不受信，给该名字单独加审批字段会凭空造出缺
+transport 的服务器。Plugin 服务和内置 `codex_apps` 有独立的配置路径。托管或系统
+独有的服务、不能放进裸 `-c` 路径的名字也不注入。额外参数中的 MCP 表替换、显式
+服务器审批默认值以及键路径无法确定的情况保留原策略。自定义 launcher 可以改命令、
+参数和环境，这条路径会提示并跳过。普通 resume 同时用启动目录和 rollout 记录的
+目录排查项目禁用。rollout 是本地线索，Codex 仍按线程信息、配置和用户选择决定
+最终目录。显式 `--cd` 由 Codex 优先采用；没有 `--cd` 且缺失 rollout 目录时保留
+原策略。Windows 的 PowerShell adapter 缺少完整 TOML 读取能力，会提示并跳过。
+[Codex resume 目录选择](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/tui/src/session_resume.rs#L31-L130)
+[Codex 配置优先级](https://learn.chatgpt.com/docs/config-file/config-basic#configuration-precedence) ·
+[配置发现与 profile 文件](https://learn.chatgpt.com/docs/config-file/config-advanced#profiles)
+
+可信项目和 CLI 专属服务可由 Codex 自己的配置加载器确定。0.177.4 的
+`config/read(cwd, includeLayers)` 返回合并值、来源以及可选的层，包含项目
+信任的处理。它只应用可表示为配置值的确切要求；构建运行时配置时另做 MCP
+allowlist 过滤，所以这份结果不能单独充当启用服务清单。接入此接口要使用与
+实际启动相同的配置目录、profile、最终 cwd 和参数顺序。该 RPC 读取前调用
+网络策略刷新；`--print-startup-config` 只返回要求，`mcp list` 会探测 HTTP
+鉴权。现有 adapter 没有调用这些接口。
+[config/read 实现](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/config_manager_service.rs#L128-L201) ·
+[读取前的策略刷新](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/app-server/src/config_manager.rs#L807-L826) ·
+[运行时 MCP allowlist](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/config/mod.rs#L2287-L2348) ·
+[MCP 清单的鉴权探测](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/cli/src/mcp_cmd.rs#L651-L708)
+
+Codex 按顺序解析命令行覆盖并组出 CLI 层。用户显式用 `enabled=true` 重开
+的服务器，要按最终 `enabled` 判断；CLI 专属服务器要在最终表里确实有
+transport 并通过管理要求。确认这些条件后，可以给该服务器追加一个审批默认
+值叶子，同时保留明确的 CLI 审批默认值和工具规则。当前实现跳过由 CLI
+显式重定义 transport、启用状态或默认审批的名字。对已确认启用的可信项目或
+Windows 独立服务，可在专用于总管的 Codex 角色额外参数手动填 `-c` 和
+`mcp_servers.<name>.default_tools_approval_mode="approve"`。Windows 编辑
+角色时会保留已保存的角色开关。跨平台自动覆盖可以共用 Codex 的最终配置读取，
+前提是能在适配器的预检约束下取得该读数。
+[CLI 覆盖解析](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/utils/cli/src/config_override.rs#L55-L95) ·
+[CLI 配置层](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/loader/mod.rs#L283-L297)
+
+0.177.4 为插件声明了专用的 `plugins.<plugin-id>.mcp_servers.<server>.default_tools_approval_mode`，
+并允许 `tools.<tool>.approval_mode` 覆盖它。已知且启用的插件服务可以用前述
+专用字段给默认值，插件 transport 仍来自 manifest。全插件自动覆盖需要 plugin
+ID、实际加载的服务器、管理过滤结果及原有工具规则。插件清单中的 manifest
+名称并不等于最终启用状态。
+[插件 MCP 配置类型](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/config/src/types.rs#L1103-L1194) ·
+[插件 MCP 管理要求](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/core/src/config/mod.rs#L1885-L1902)
+
 ## 十、opencode（task 1777 接入，task 1806 改到 opencode 2.0.32）
 
 事实取自 anomalyco/opencode 的 `v2.0.32` 源码（`packages/` 下），并在临时 `HOME` 里对本机

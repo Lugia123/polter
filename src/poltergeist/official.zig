@@ -104,6 +104,7 @@ pub fn parseSource(aa: Allocator, src: Source) ParseError!Persona {
 /// A field of an official role a person may change.
 pub const Target = union(enum) {
     instructions,
+    codex_mcp_auto_approve,
     watch,
     open,
     quiet_ms,
@@ -190,6 +191,7 @@ pub const Field = struct {
 /// What a path names, or null when it names nothing this build knows.
 pub fn targetOf(path: []const u8) ?Target {
     if (std.mem.eql(u8, path, "instructions")) return .instructions;
+    if (std.mem.eql(u8, path, "polter.codex_mcp_auto_approve")) return .codex_mcp_auto_approve;
     if (std.mem.eql(u8, path, "polter.watch")) return .watch;
     if (std.mem.eql(u8, path, "polter.open")) return .open;
     if (std.mem.eql(u8, path, "polter.quiet_ms")) return .quiet_ms;
@@ -214,6 +216,7 @@ pub fn targetOf(path: []const u8) ?Target {
 fn pathOf(aa: Allocator, t: Target) Allocator.Error![]const u8 {
     return switch (t) {
         .instructions => "instructions",
+        .codex_mcp_auto_approve => "polter.codex_mcp_auto_approve",
         .watch => "polter.watch",
         .open => "polter.open",
         .quiet_ms => "polter.quiet_ms",
@@ -231,6 +234,7 @@ fn pathOf(aa: Allocator, t: Target) Allocator.Error![]const u8 {
 pub fn get(p: Persona, t: Target) Value {
     return switch (t) {
         .instructions => .{ .text = p.instructions },
+        .codex_mcp_auto_approve => .{ .flag = p.polter.codex_mcp_auto_approve },
         .watch => .{ .flag = p.polter.watch },
         .open => .{ .open = p.polter.open },
         .quiet_ms => .{ .ms = p.polter.quiet_ms },
@@ -282,6 +286,7 @@ fn apply(aa: Allocator, p: Persona, fields: []const Field) Allocator.Error!Perso
 
     for (fields) |f| switch (targetOf(f.path) orelse continue) {
         .instructions => out.instructions = f.value.text,
+        .codex_mcp_auto_approve => out.polter.codex_mcp_auto_approve = f.value.flag,
         .watch => out.polter.watch = f.value.flag,
         .open => out.polter.open = f.value.open,
         .quiet_ms => out.polter.quiet_ms = f.value.ms,
@@ -344,7 +349,7 @@ pub const Locked = enum { name, description, standing, legacy };
 pub fn lockedChange(official_role: Persona, edited: Persona) ?Locked {
     if (!std.mem.eql(u8, official_role.name, edited.name)) return .name;
     if (!(Value{ .text = official_role.description }).eql(.{ .text = edited.description })) return .description;
-    if (!Polter.userOnlyEql(official_role.polter, edited.polter)) return .standing;
+    if (!Polter.standingEql(official_role.polter, edited.polter)) return .standing;
 
     const a = official_role;
     const b = edited;
@@ -373,7 +378,7 @@ pub fn diff(
     var out: std.ArrayList(Field) = .empty;
 
     var targets: std.ArrayList(Target) = .empty;
-    try targets.appendSlice(aa, &.{ .instructions, .watch, .open, .quiet_ms, .cli_skills, .cli_mcp });
+    try targets.appendSlice(aa, &.{ .instructions, .codex_mcp_auto_approve, .watch, .open, .quiet_ms, .cli_skills, .cli_mcp });
     for (official_role.clis) |c| try targets.append(aa, .{ .cli = .{ .key = c.cli, .part = .present } });
     for (edited.clis) |c| {
         if (official_role.cli(c.cli) == null)
@@ -1080,10 +1085,14 @@ test "official: a locked field changed is named, an open one is not locked" {
     var e = base;
     e.instructions = "mine";
     e.polter.watch = true;
+    e.polter.codex_mcp_auto_approve = true;
     e.polter.open = .tab;
     e.polter.quiet_ms = 5000;
     e.clis = &.{};
     try testing.expectEqual(@as(?Locked, null), lockedChange(base, e));
+    const fields = try diff(aa, base, e, &.{});
+    try testing.expect((try apply(aa, base, fields)).polter.codex_mcp_auto_approve);
+    try testing.expect(!Polter.userOnlyEql(e.polter, base.polter));
 
     e = base;
     e.name = "Mine";

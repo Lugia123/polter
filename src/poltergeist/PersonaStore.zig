@@ -469,7 +469,7 @@ pub const WriteError = error{
 /// `json` is one persona object, in the shape the file uses for one.
 ///
 /// `who` is who is writing. The user -- the library window -- may set
-/// anything. A supervisor may not change the three settings that grant a
+/// anything. A supervisor may not change settings that grant a
 /// terminal something (`persona.Polter`): its write has to leave them as
 /// they are, which for a new role is off. Refused whole rather than quietly
 /// kept, so that what the supervisor reads back is what it sent.

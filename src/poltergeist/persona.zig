@@ -270,8 +270,8 @@ pub const Official = struct {
 /// role would otherwise start minding other terminals with nobody having
 /// asked it to -- the one change here that is not visible where it happens.
 ///
-/// ⚠️ **Three of these grant something, and only the user may set them**:
-/// `supervisor`, `may_authorise`, `shielded`. A supervisor can write roles
+/// These fields grant something, and only the user may set them:
+/// `supervisor`, `may_authorise`, `shielded`, `codex_mcp_auto_approve`. A supervisor can write roles
 /// (`role_put`) and start them (`role_launch`); if it could also tick
 /// "may answer permission prompts" it could hand itself that power by
 /// writing a role and starting it. `userOnlyEql` is what `PersonaStore.put`
@@ -279,6 +279,9 @@ pub const Official = struct {
 pub const Polter = struct {
     /// Make the terminal a supervisor, as the menu's "Supervise" does.
     supervisor: bool = false,
+
+    /// Use server-level approval defaults when starting Codex as supervisor.
+    codex_mcp_auto_approve: bool = false,
 
     /// Let a supervisor answer this terminal's permission prompts.
     ///
@@ -324,6 +327,10 @@ pub const Polter = struct {
 
     /// Whether `a` and `b` agree on everything only the user may set.
     pub fn userOnlyEql(a: Polter, b: Polter) bool {
+        return a.codex_mcp_auto_approve == b.codex_mcp_auto_approve and a.standingEql(b);
+    }
+
+    pub fn standingEql(a: Polter, b: Polter) bool {
         return a.supervisor == b.supervisor and
             a.may_authorise == b.may_authorise and
             a.shielded == b.shielded;
@@ -832,6 +839,7 @@ pub fn personaOf(
 fn polterOf(obj: std.json.ObjectMap) ParseError!Polter {
     var out: Polter = .{};
     out.supervisor = try optionalBool(obj, "supervisor");
+    out.codex_mcp_auto_approve = try optionalBool(obj, "codex_mcp_auto_approve");
     out.may_authorise = try optionalBool(obj, "may_authorise");
     out.shielded = try optionalBool(obj, "shielded");
     out.watch = try optionalBool(obj, "watch");
@@ -1056,6 +1064,7 @@ pub fn writePersona(w: *std.Io.Writer, p: Persona) std.Io.Writer.Error!void {
             ",\"polter\":{{\"supervisor\":{},\"may_authorise\":{},\"shielded\":{},\"watch\":{},\"open\":\"{t}\"",
             .{ o.supervisor, o.may_authorise, o.shielded, o.watch, o.open },
         );
+        if (o.codex_mcp_auto_approve) try w.writeAll(",\"codex_mcp_auto_approve\":true");
         if (o.quiet_ms) |ms| try w.print(",\"quiet_ms\":{d}", .{ms});
         try w.writeAll("}");
     }

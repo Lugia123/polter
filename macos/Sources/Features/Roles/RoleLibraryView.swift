@@ -992,6 +992,13 @@ struct RoleLibraryView: View {
                 }
 
                 let p = editor.draft?.polter ?? RolePolter()
+                if p.supervisor {
+                    formControl {
+                        Toggle(String(localized: "Skip Codex MCP confirmation by default"),
+                               isOn: polterBinding.codexMcpAutoApprove)
+                            .help(String(localized: "Applies to supported MCP servers at the next Codex launch. Tool-specific rules still apply."))
+                    }
+                }
                 formControl {
                     Toggle(String(localized: "Hand it to the supervisor to watch", comment: "角色库：Polter 选项，启动后交给当前总管监管"),
                            isOn: polterBinding.watch)
