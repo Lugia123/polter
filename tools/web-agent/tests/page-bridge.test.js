@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
-import { runPageBridge, bindPageBridge, bridgeSelectedTab } from '../../../plugins/web-agent/chrome-extension/src/page-bridge.js';
+import { runPageBridge } from '../shim/page-bridge.js';
 
 function fixture({ input = true, send = () => {}, origin = 'https://gemini.google.com', pathname = '/app', deferredSend = false, insertSucceeds = true } = {}) {
   const nodes = [], page = new EventTarget(), navigation = new EventTarget();
@@ -61,8 +61,8 @@ function fixture({ input = true, send = () => {}, origin = 'https://gemini.googl
     Event, setTimeout, clearTimeout,
   });
   return { editor, node, mutate, navigate, page, context, insertions: () => insertions, clicks: () => clicks, observing: () => !!observer,
-    invoke: (action = 'send', text = 'hello', timeout = 100, quiet = 10) =>
-      vm.runInContext('(' + runPageBridge.toString() + ')(' + JSON.stringify(action) + ',' + JSON.stringify(text) + ',' + timeout + ',' + quiet + ')', context),
+    invoke: (text = 'hello', timeout = 100, quiet = 10) =>
+      vm.runInContext('(' + runPageBridge.toString() + ')(' + JSON.stringify(text) + ',' + timeout + ',' + quiet + ')', context),
   };
 }
 
@@ -82,15 +82,6 @@ test('bridge sends once, dispatches input/change and reads only latest answer co
   assert.equal(f.clicks(), 1);
   assert.equal(result.text, '<b>plain answer</b>');
   assert.equal(f.observing(), false);
-});
-
-test('bridge capture is read-only and never falls back to entire page', async () => {
-  const f = fixture();
-  assert.equal((await f.invoke('capture')).error, 'no-answer');
-  f.node('MODEL-RESPONSE', ['model-response'], 'actual');
-  assert.equal((await f.invoke('capture')).text, 'actual');
-  assert.equal(f.editor.textContent, '');
-  assert.equal(f.clicks(), 0);
 });
 
 test('bridge missing input returns only bounded candidate metadata', async () => {
@@ -120,7 +111,7 @@ test('bridge visible challenge stops before any input or click', async () => {
 test('bridge timeout never returns unchanged prior answer', async () => {
   const f = fixture();
   f.node('MODEL-RESPONSE', ['model-response'], 'old');
-  assert.equal((await f.invoke('send', 'hello', 25)).error, 'timeout');
+  assert.equal((await f.invoke('hello', 25)).error, 'timeout');
   assert.equal(f.observing(), false);
 });
 
@@ -165,52 +156,17 @@ test('bridge resets stability on second streamed append', async () => {
     const n = node('MODEL-RESPONSE', ['model-response'], 'first');
     setTimeout(() => { n.textContent += ' second'; mutate(); }, 5);
   } });
-  assert.equal((await f.invoke('send', 'hello', 150, 30)).text, 'first second');
+  assert.equal((await f.invoke('hello', 150, 30)).text, 'first second');
 });
 
-test('bridge trusted click is required, capture never sends, pending rejects duplicate clicks', async () => {
-  const calls = [], button = () => ({ addEventListener(type, fn) { this.click = fn; } });
-  const sendButton = button(), captureButton = button(), result = {}, status = {}, candidates = {};
-  let release;
-  const api = { tabs: { async query() { calls.push('query'); return [{ id: 4, url: 'https://gemini.google.com/app' }]; } },
-    scripting: { async executeScript(options) { calls.push(options); await new Promise(r => { release = r; }); return [{ result: { text: '<img src=x>' } }]; } } };
-  bindPageBridge({ browser: api, sendButton, captureButton, message: { value: 'hello' }, result, status, candidates });
-  assert.equal(calls.length, 0);
-  // The negative control must not hang if the trusted-click guard is removed.
-  const fake = sendButton.click({ isTrusted: false });
-  await Promise.resolve();
-  release?.();
-  await fake;
-  assert.equal(calls.length, 0, 'untrusted click must not query or send');
-  const pending = sendButton.click({ isTrusted: true });
-  await Promise.resolve();
-  await captureButton.click({ isTrusted: true });
-  assert.equal(calls.length, 2);
-  assert.deepEqual(calls[1].args, ['send', 'hello']);
-  release();
-  await pending;
-  assert.equal(result.textContent, '<img src=x>');
-  const capture = captureButton.click({ isTrusted: true });
-  await Promise.resolve();
-  assert.deepEqual(calls[3].args, ['capture', '']);
-  release();
-  await capture;
-});
-
-test('bridge accepts plain and account-indexed app routes, rejects unrelated pages', async () => {
-  for (const pathname of ['/app', '/app/conversation', '/u/2/app', '/u/2/app/conversation']) {
-    const f = fixture({ pathname });
-    f.node('MODEL-RESPONSE', ['model-response'], 'answer');
-    assert.equal((await f.invoke('capture')).text, 'answer');
-    const api = {
-      tabs: { async query() { return [{ id: 4, url: 'https://gemini.google.com' + pathname + '?pageId=none' }]; } },
-      scripting: { async executeScript({ target }) {
-        assert.deepEqual(target, { tabId: 4 });
-        return [{ result: { text: 'answer' } }];
-      } },
-    };
-    assert.equal((await bridgeSelectedTab(api, 'capture', '')).text, 'answer');
+test('bridge rejects unrelated origins and routes before inserting text', async () => {
+  for (const [options, error] of [
+    [{ origin: 'https://example.invalid' }, 'page-changed'],
+    [{ pathname: '/u/2/other' }, 'wrong-page'],
+  ]) {
+    const f = fixture(options);
+    assert.equal((await f.invoke()).error, error);
+    assert.equal(f.insertions(), 0);
+    assert.equal(f.clicks(), 0);
   }
-  const f = fixture({ pathname: '/u/2/other' });
-  assert.equal((await f.invoke('capture')).error, 'wrong-page');
 });

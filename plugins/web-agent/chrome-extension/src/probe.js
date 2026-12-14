@@ -249,7 +249,7 @@ export function describeProbeResult(result) {
     return {
       state,
       label,
-      detail: `host protocol ${PROTOCOL_VERSION} · version ${result.version} · status ${result.hostStatus}；不验证发布者或模型身份；Gemini / Polter CLI 未接入`,
+      detail: `host protocol ${PROTOCOL_VERSION} · version ${result.version} · status ${result.hostStatus}；不验证发布者或模型身份`,
     };
   }
 

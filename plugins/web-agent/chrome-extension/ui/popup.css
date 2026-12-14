@@ -1,13 +1,5 @@
 /* popup 专用样式；共享变量与组件在 base.css。 */
 
-.popup-body .button.primary {
-  display: block;
-  padding: 9px 12px;
-  border-radius: 10px;
-  text-align: center;
-  text-decoration: none;
-}
-
 .popup-body h1 {
   font-size: 1.2rem;
 }

@@ -527,7 +527,6 @@ test('结果文案：五种状态标签固定，且不声称已接入 Polter/Gem
   assert.equal(ready.label, '本机固定探针已应答');
   assert.ok(ready.detail.includes('0.1.0'));
   assert.ok(ready.detail.includes('not-connected'));
-  assert.ok(ready.detail.includes('Gemini / Polter CLI 未接入'));
   assert.ok(ready.detail.includes('不验证发布者或模型身份'));
 
   const incompatible = describeProbeResult({

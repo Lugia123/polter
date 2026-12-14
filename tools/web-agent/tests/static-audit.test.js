@@ -61,33 +61,7 @@ function filesMatching(pattern) {
   return relative(runtimeFiles.filter((file) => pattern.test(readFileSync(file, 'utf8'))));
 }
 
-// Keep allowlisted paths in the same platform syntax as path.relative.
-function assertMarkerFileAllowlist(matches, paths = path) {
-  const marker = paths.join('src', 'page-marker.js');
-  const bridge = paths.join('src', 'page-bridge.js');
-  const probe = paths.join('src', 'probe.js');
-  const popup = paths.join('ui', 'popup.js');
-  assert.deepEqual(matches(/https?:\/\//), [bridge, marker]);
-  assert.deepEqual(matches(/\b(?:executeScript|tabs\.query)\b/), [bridge, marker]);
-  assert.deepEqual(matches(/\bglobalThis\.chrome\b/).filter(f => f !== probe), [popup]);
-}
-
-test('marker allowlist uses matching macOS/POSIX and Windows path semantics', () => {
-  for (const [paths, root, files] of [
-    [path.posix, '/fixture', ['/fixture/src/page-bridge.js', '/fixture/src/page-marker.js', '/fixture/src/probe.js', '/fixture/ui/popup.js']],
-    [path.win32, 'C:\\fixture', ['C:\\fixture\\src\\page-bridge.js', 'C:\\fixture\\src\\page-marker.js', 'C:\\fixture\\src\\probe.js', 'C:\\fixture\\ui\\popup.js']],
-  ]) {
-    const [bridge, marker, probe, popup] = files.map(file => paths.relative(root, file));
-    const matches = pattern => pattern.test('globalThis.chrome') ? [probe, popup] : [bridge, marker];
-    assertMarkerFileAllowlist(matches, paths);
-    // Extra access must still be rejected on either path implementation.
-    assert.throws(() => assertMarkerFileAllowlist(pattern => [...matches(pattern), paths.join('ui', 'extra.js')], paths), assert.AssertionError);
-  }
-});
-
-// --- A2 静态审计（8 条，按 A5 范围更新了 manifest 与 nativeMessaging 两条）---
-
-test('manifest 是 MV3，只申请固定探针与临时标记权限，不申请持久站点权限', () => {
+test('manifest 是 MV3，只申请固定探针权限', () => {
   const manifest = JSON.parse(read('manifest.json'));
   assert.deepEqual(Object.keys(manifest).sort(), [
     'action',
@@ -102,7 +76,7 @@ test('manifest 是 MV3，只申请固定探针与临时标记权限，不申请�
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.version, '0.4.2');
   assert.deepEqual(manifest.options_ui, {page: 'settings.html', open_in_tab: true});
-  assert.deepEqual(manifest.permissions, ['nativeMessaging', 'activeTab', 'scripting']);
+  assert.deepEqual(manifest.permissions, ['nativeMessaging']);
   assert.equal(typeof manifest.key, 'string');
   assert.equal(manifest.action.default_popup, 'popup.html');
   assert.equal(existsSync(path.join(ROOT, manifest.action.default_popup)), true);
@@ -151,27 +125,14 @@ test('运行时文件没有网络、浏览器历史或任意站点注入；nativ
   assert.deepEqual(filesMatching(/\bsendNativeMessage\b/), [path.join('src', 'probe.js')]);
   const probe = read(path.join('src', 'probe.js'));
   assert.equal((probe.match(/runtime\.sendNativeMessage\s*\(/g) ?? []).length, 1);
-  // Only the fixed literal origin is allowed in runtime source.
-  assertMarkerFileAllowlist(filesMatching);
-  assert.deepEqual(read(path.join('src', 'page-marker.js')).match(/https?:\/\/[^'"]+/g), ['https://gemini.google.com', 'https://gemini.google.com']);
-  assert.deepEqual(read('src/page-bridge.js').match(/https?:\/\/[^'"]+/g), [
-    'https://gemini.google.com', 'https://accounts.google.com/ServiceLogin', 'https://accounts.google.com/signin', 'https://gemini.google.com',
-  ]);
-  assert.equal((read('src/page-bridge.js').match(/browser\.scripting\.executeScript\s*\(/g) ?? []).length, 1);
-  // 没有其它 chrome.* API。
+  assert.deepEqual(filesMatching(/https?:\/\/|\b(?:executeScript|tabs\.query)\b/), []);
+  assert.deepEqual(filesMatching(/\bglobalThis\.chrome\b/), [path.join('src', 'probe.js')]);
   assert.equal(/\bchrome\s*\./.test(text), false, '不应出现其它 chrome.* API');
 });
 
-test('只有 probe 超时与用户触发的 bridge 截止/静默计时使用 setTimeout，运行时没有轮询', () => {
-  const timeoutUsers = filesMatching(/\bsetTimeout\s*\(/).sort();
-  assert.deepEqual(
-    timeoutUsers,
-    [path.join('src', 'page-bridge.js'), path.join('src', 'probe.js')],
-  );
-  // probe.js 只允许那个默认的 setTimeout 兜底；超时本身是一次性的，不是轮询。
-  assert.equal((read(path.join('src', 'probe.js')).match(/\bsetTimeout\s*\(/g) ?? []).length, 1);
-
-  assert.equal((read('src/page-bridge.js').match(/\bsetTimeout\s*\(/g) ?? []).length, 2);
+test('运行时只有固定探针使用一次性超时', () => {
+  assert.deepEqual(filesMatching(/\bsetTimeout\s*\(/), [path.join('src', 'probe.js')]);
+  assert.equal((read('src/probe.js').match(/\bsetTimeout\s*\(/g) ?? []).length, 1);
   const text = runtimeText();
   assert.equal(/\bsetInterval\b/.test(text), false);
   assert.equal(/\brequestAnimationFrame\b/.test(text), false);
@@ -202,12 +163,8 @@ test('HTML 没有内联脚本或内联事件处理器，且引用的本地资源
   }
 });
 
-test('只有 ui-store.js 直接使用 localStorage，且存储只保存白名单字段', () => {
-  const users = filesMatching(/\blocalStorage\s*\./);
-  assert.deepEqual(users, [path.join('src', 'ui-store.js')]);
-
-  assert.match(read('src/ui-store.js'), /encodeManualMetadata\(records\)/);
-  assert.doesNotMatch(read('src/ui-store.js'), /synthetic|writeState/);
+test('扩展不读写人工交接存储', () => {
+  assert.deepEqual(filesMatching(/\blocalStorage\b/), []);
 });
 
 test('本地合成测试页没有输入控件，也不调用任何写入口', () => {
@@ -360,76 +317,19 @@ test('probe.js 只发送两条固定请求，没有接收用户载荷的入口',
   assert.equal(/\bpayload\b/.test(probe), false, '探针模块不应有任意载荷概念');
 });
 
-test('控制页只通过点击按钮触发探测：没有自动探测，也仅 popup 有明确发送入口', () => {
+test('popup and settings expose just the connection probe and popup settings link', () => {
   for (const page of ['popup.html', 'settings.html']) {
     const html = read(page);
-    assert.match(html, /id="probe-button"/);
-    assert.match(html, /探测本地 Native Host（仅手动）/);
-    assert.match(html, /src="ui\/diagnostics.js"/);
-    if (page === 'popup.html') {
-      assert.equal((html.match(/<textarea\b/g) ?? []).length, 1);
-      assert.match(html, /<textarea id="bridge-message"/);
-      assert.doesNotMatch(html, /<(input|select)\b/i);
-    } else assert.doesNotMatch(html, /<(input|textarea|select)\b/i);
+    assert.deepEqual([...html.matchAll(/<button id="([^"]+)"/g)].map(m => m[1]), ['probe-button']);
+    assert.deepEqual([...html.matchAll(/<script[^>]+src="([^"]+)"/g)].map(m => m[1]), ['ui/diagnostics.js']);
+    assert.deepEqual([...html.matchAll(/<a\b[^>]*href="([^"]+)"/g)].map(m => m[1]),
+      page === 'popup.html' ? ['settings.html'] : []);
+    assert.doesNotMatch(html, /<(?:form|input|textarea|select)\b/i);
   }
-  const script = read('ui/diagnostics.js');
-  assert.ok(script.includes('bindProbeButton'), '控制页必须通过 bindProbeButton 接线');
-  assert.ok(script.includes('createChromeTransport'), '控制页必须使用 Chrome transport');
-  assert.ok(script.includes('describeProbeStart'), '点击后必须显示探测中');
-  assert.equal(/\brunProbe\s*\(/.test(script), false, 'app.js 不应直接调用 runProbe');
-  // 只有点击才会探测：接线函数只在 initProbe 里调用，且没有顶层自动调用。
-  assert.equal(script.includes('setInterval'), false);
 });
 
-test('formal entries contain no mock or fixture; workspace starts empty', () => {
-  const popup = read('popup.html');
-  assert.match(popup, /class="button primary" href="workspace.html"/);
-  assert.match(popup, /href="settings.html"/);
-  assert.doesNotMatch(popup, /popup-status-list/);
-  const workspace = read('workspace.html');
-  assert.match(workspace, /href="settings.html"/);
-  assert.doesNotMatch(runtimeText(), /app\.html|test-page|SYNTHETIC_FIXTURES|polter\.synthetic\.bindings/);
-  assert.deepEqual(relative(runtimeFiles.filter(file => file.endsWith('.html'))).sort(), ['diagnostic.html', 'popup.html', 'settings.html', 'workspace.html']);
-  assert.doesNotMatch(workspace, /id="probe-button"/);
-  const source = read('ui/manual.js');
-  assert.match(source, /let records = \[\]/);
-  assert.match(source, /暂无实际记录/);
-  assert.match(source, /\.textContent = text/);
-  assert.match(source, /box\.value = text/);
-  assert.match(source, /download\(text, kind === 'result' \? 'manual-receipt\.txt' : 'manual-handoff\.txt', 'text\/plain;charset=utf-8'\)/);
-  assert.match(source, /download\(serializeExchange\(value\), 'manual-' \+ kind \+ '\.json', 'application\/json;charset=utf-8'\)/);
-  assert.match(source, /new Blob\(\[text\], \{ type \}\)/);
-  assert.match(source, /link\.click\(\)/);
-  assert.match(source, /writeManualMetadata\(records\)/);
-  assert.match(source, /workspaceAnswer\(record,/);
-});
-
-test('P3 UI：开发者源工具不是正式随包安装，固定应答不证明身份', () => {
-  const app = read('settings.html');
-  const preview = read('../ui/index.html');
-  assert.match(app, /只表示收到了符合固定协议的应答，不验证 host 发布者或模型身份/);
-  assert.match(app, /Gemini \/ Polter CLI 未接入/);
-  assert.doesNotMatch(app, /真实本机 host/);
-  assert.match(preview, /开发者源工具（P3）/);
-  assert.match(preview, /Python 3 和对应 Zig 工具链/);
-  assert.match(preview, /当前 App 不随包提供安装器或 host 二进制/);
-  assert.match(preview, /P4 独立交付，尚未完成/);
-});
-
-test('formal settings has exactly six linked sections and both metadata snapshot entries', () => {
-  const settings = read('settings.html');
-  const nav = settings.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/);
-  assert.ok(nav, 'settings category navigation must exist');
-  const expected = [
-    ['general', '常规'], ['web-ai', 'Web AI'], ['cli', 'CLI 支持'],
-    ['sessions', '会话管理'], ['diagnostics', '连接诊断'], ['about', '关于'],
-  ];
-  assert.deepEqual([...nav[1].matchAll(/<a href="#([^"]+)">([^<]+)<\/a>/g)].map(m => m.slice(1)), expected);
-  assert.deepEqual([...settings.matchAll(/<section\b[^>]*\bid="([^"]+)"[^>]*>\s*<h2\b[^>]*>([^<]+)<\/h2>/g)].map(m => m.slice(1)), expected);
-  assert.match(settings, /数量仅为打开时快照，刷新设置页可重新读取/);
-  for (const page of ['popup.html', 'settings.html']) {
-    const html = read(page);
-    assert.equal((html.match(/id="saved-sessions"/g) ?? []).length, 1);
-    assert.equal((html.match(/src="ui\/settings\.js"/g) ?? []).length, 1);
-  }
+test('official extension has no retired workflow or fixture entries', () => {
+  assert.deepEqual(relative(runtimeFiles.filter(file => file.endsWith('.html'))).sort(),
+    ['diagnostic.html', 'popup.html', 'settings.html']);
+  assert.doesNotMatch(runtimeText(), /人工交接|会话管理|当前页标记|页面自动化|CLI 未接入|workspace\.html|app\.html|test-page|SYNTHETIC_FIXTURES/);
 });

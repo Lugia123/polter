@@ -32,6 +32,11 @@ class ResourceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected/missing paths"):
             pack.verify(self.artifact, self.trusted)
 
+    def test_retired_workspace_rejected(self):
+        (self.artifact / "chrome-extension/workspace.html").write_text("retired workflow")
+        with self.assertRaisesRegex(ValueError, "unexpected/missing paths"):
+            pack.verify(self.artifact, self.trusted)
+
     def test_missing_file_rejected(self):
         (self.artifact / "settings.json").unlink()
         with self.assertRaisesRegex(ValueError, "unexpected/missing paths"):

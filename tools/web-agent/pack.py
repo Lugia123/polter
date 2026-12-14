@@ -13,14 +13,10 @@ FILES = (
     "plugin.json", "settings.json", "i18n/zh-Hans.json", "ui/index.html", "ui/index.js",
     "native-host/host-manifest.template.json", "native-host/src/main.zig",
     "chrome-extension/manifest.json", "chrome-extension/package.json",
-    "chrome-extension/popup.html", "chrome-extension/settings.html", "chrome-extension/workspace.html",
-    "chrome-extension/diagnostic.html", "chrome-extension/src/host-diagnostic.js",
-    "chrome-extension/ui/host-diagnostic.js",
-    "chrome-extension/src/page-marker.js", "chrome-extension/src/manual.js", "chrome-extension/src/probe.js",
-    "chrome-extension/src/text-record.js", "chrome-extension/src/ui-store.js",
-    "chrome-extension/src/page-bridge.js",
-    "chrome-extension/ui/base.css", "chrome-extension/ui/popup.css", "chrome-extension/ui/popup.js",
-    "chrome-extension/ui/manual.js", "chrome-extension/ui/diagnostics.js", "chrome-extension/ui/settings.js",
+    "chrome-extension/popup.html", "chrome-extension/settings.html", "chrome-extension/diagnostic.html",
+    "chrome-extension/src/probe.js", "chrome-extension/src/host-diagnostic.js",
+    "chrome-extension/ui/diagnostics.js", "chrome-extension/ui/host-diagnostic.js",
+    "chrome-extension/ui/base.css", "chrome-extension/ui/popup.css",
 )
 EXTENSION_ID = "kfncngcfohmfhebnnpfickijiefheieb"
 

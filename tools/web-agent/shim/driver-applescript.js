@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
-import { runPageBridge } from '../../../plugins/web-agent/chrome-extension/src/page-bridge.js';
+import { runPageBridge } from './page-bridge.js';
 
 const exec = promisify(execFile);
 const FIELD_SEPARATOR_CODE = 9;
@@ -248,7 +248,7 @@ export function createGeminiDriver({run = exec, wait = sleep} = {}) {
           window.__polterShimOwner = ${JSON.stringify(marker)};
         } else if (window.__polterShimOwner !== ${JSON.stringify(marker)}) return 'tab-lost';
         ${slot} = {state:'pending'};
-        (${runPageBridge.toString()})('send', ${JSON.stringify(prompt)})
+        (${runPageBridge.toString()})(${JSON.stringify(prompt)})
           .then(result => { ${slot} = {state:'done', result}; },
                 () => { ${slot} = {state:'done', result:{error:'driver-error'}}; });
         return 'started';
