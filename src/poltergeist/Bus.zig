@@ -168,6 +168,12 @@ pub const Role = enum {
     watched,
 };
 
+pub const SupervisorSource = enum {
+    ordinary,
+    control_room,
+    project_seat,
+};
+
 /// An agent that is no longer in its terminal.
 pub const Left = struct {
     why: Why,
@@ -679,6 +685,7 @@ pub const Turn = struct {
 
 pub const Entry = struct {
     role: Role = .none,
+    supervisor_source: SupervisorSource = .ordinary,
     duty: Duty = .on,
 
     /// When the person last looked at this terminal's own row in the
@@ -1834,9 +1841,16 @@ pub fn considerCalls(self: *Bus, now_ms: u64) bool {
 ///
 /// A terminal already minding others keeps them.
 pub fn addSupervisor(self: *Bus, id: Id) Allocator.Error!void {
+    return self.addSupervisorFrom(id, .ordinary);
+}
+
+/// Record the source on the current grant. Reapplying an ordinary role to
+/// an existing supervisor keeps its standing, including any protection.
+pub fn addSupervisorFrom(self: *Bus, id: Id, source: SupervisorSource) Allocator.Error!void {
     try self.register(id);
     const e = self.entries.getPtr(id).?;
 
+    if (e.role != .supervisor or source != .ordinary) e.supervisor_source = source;
     // A supervisor is not watched, by anyone including itself. If it was,
     // that watch ends here the way any other does: what was waiting in a
     // box about it is not carried into its being in charge.
@@ -1854,6 +1868,7 @@ pub fn removeSupervisor(self: *Bus, id: Id) void {
     const e = self.entries.getPtr(id) orelse return;
     if (e.role != .supervisor) return;
     e.role = .none;
+    e.supervisor_source = .ordinary;
     e.last_delivery_ms = null;
     e.worker_mentions = false;
 
@@ -1894,6 +1909,7 @@ pub fn mindCount(self: *const Bus, id: Id) usize {
 pub const StandDownError = error{
     NotASupervisor,
     NotPermitted,
+    ManagedSupervisor,
     StillMinding,
 };
 
@@ -1901,7 +1917,9 @@ pub const StandDownError = error{
 ///
 /// Separate from `removeSupervisor`, which is the user's route through the
 /// keybind and asks nobody's permission. This one is the agent's, and it
-/// is refused in two cases that route is not:
+/// checks the grant's source, the user's configuration, and active watches.
+/// A grant from a control-room launch or automatic project seating can
+/// only be withdrawn by the user.
 ///
 /// **While it still minds terminals.** `removeSupervisor` releases them,
 /// which is right when a person does it -- they can see the window. Doing
@@ -1918,6 +1936,7 @@ pub const StandDownError = error{
 pub fn standDown(self: *Bus, id: Id) StandDownError!void {
     const e = self.entries.getPtr(id) orelse return error.NotASupervisor;
     if (e.role != .supervisor) return error.NotASupervisor;
+    if (e.supervisor_source != .ordinary) return error.ManagedSupervisor;
     if (!self.config.stand_down_allowed) return error.NotPermitted;
     if (self.mindCount(id) > 0) return error.StillMinding;
 

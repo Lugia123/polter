@@ -1709,6 +1709,9 @@ command: ?Command = null,
 /// is anything to wake up for; the cost of true is a supervisor that
 /// decides too early that the night is over, and stops watching while you
 /// sleep.
+///
+/// Control-room launches and automatic project-seat grants always require
+/// the user to withdraw the role.
 @"poltergeist-supervisor-stand-down": bool = true,
 
 /// Whether a supervisor may answer a permission prompt in another terminal

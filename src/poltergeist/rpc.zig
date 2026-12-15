@@ -4596,6 +4596,46 @@ test "a supervisor the user has pinned cannot stand itself down" {
     try testing.expect(fake.stood_down == null);
 }
 
+test "3713: stand_down follows the current supervisor grant in a reused pane" {
+    var b: Bus = .init(testing.allocator, .{});
+    defer b.deinit();
+    var store = standingStore();
+    defer store.deinit();
+
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    for ([_]Bus.SupervisorSource{ .control_room, .project_seat }) |source| {
+        switch (source) {
+            .control_room => {
+                // A control-room launch can reuse a pane with standing.
+                try b.addSupervisor(boss);
+                try store.holdStanding(boss, Chat.user_id, .{ .supervisor = true }, 0);
+                try testing.expect(store.claimStanding(&b, boss, 0) != null);
+            },
+            .project_seat => try b.addSupervisorFrom(boss, source),
+            .ordinary => unreachable,
+        }
+        var fake: FakeHost = .{};
+        const refused = try dispatch(alloc, &b, fake.host(), term(boss), .stand_down);
+        try testing.expectEqual(std.meta.Tag(wire.Response).failed, std.meta.activeTag(refused));
+        try testing.expectEqualStrings("StandingInstruction", refused.failed.code);
+        try testing.expect(std.mem.indexOf(u8, refused.failed.message, "Only the user") != null);
+        try testing.expect(b.isSupervisor(boss));
+        try testing.expect(fake.stood_down == null);
+
+        // The user's toggle can revoke standing and grant it again in place.
+        b.removeSupervisor(boss);
+        try testing.expect(!b.isSupervisor(boss));
+        try b.addSupervisor(boss);
+        const allowed = try dispatch(alloc, &b, fake.host(), term(boss), .stand_down);
+        try testing.expectEqual(wire.Response.ok, allowed);
+        try testing.expect(!b.isSupervisor(boss));
+        try testing.expectEqual(@as(?Bus.Id, boss), fake.stood_down);
+    }
+}
+
 test "a watched terminal cannot stand down from a standing it never had" {
     var b = try testBus(testing.allocator);
     defer b.deinit();
@@ -12157,6 +12197,12 @@ fn dispatchOne(
                 error.NotASupervisor => return hostFailure(
                     "NotASupervisor",
                     "you are not a supervisor, so there is nothing to stand down from.",
+                ),
+
+                error.ManagedSupervisor => return hostFailure(
+                    "StandingInstruction",
+                    "this supervisor was assigned by the control room or automatic project seating. " ++
+                        "Only the user can withdraw that standing. Say in the group that you have finished and why.",
                 ),
 
                 // Deliberately not `NotPermitted`, for the same reason

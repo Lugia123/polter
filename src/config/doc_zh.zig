@@ -2731,6 +2731,9 @@ pub const entries = [_]Entry{
         \\is anything to wake up for; the cost of true is a supervisor that
         \\decides too early that the night is over, and stops watching while you
         \\sleep.
+        \\
+        \\Control-room launches and automatic project-seat grants always require
+        \\the user to withdraw the role.
         ,
         .full_zh =
         \\总管是否可以自己下岗。
@@ -2742,6 +2745,8 @@ pub const entries = [_]Entry{
         \\之后它可以用 `become_supervisor` 再次自荐。下岗要防的，是一个总管悄悄地整夜收着一个空信箱；而回来恰恰和悄悄相反：那是一个有意的动作，会在群里留下记录。（一个正被别人看着的终端永远不能这样做，不管它是不是曾经下过岗：它已经有总管了，而进到它里面的文字不能有能力改变谁可以触及谁。）
         \\
         \\如果你希望当总管是一条只有你能收回的长期指令，就像把一个终端定在它的工作上那样，就把它设为 false。设为 false 的代价是，已经没有事可以叫醒它了，唤醒还在继续；设为 true 的代价是，一个总管可能过早认定这一夜结束了，在你睡觉时停止看管。
+        \\
+        \\总控台启动或项目总管席自动授予的总管身份，始终由用户撤销。
         ,
     },
     .{
