@@ -9348,7 +9348,7 @@ fn seatAgentArrived(self: *App, id: poltergeistpkg.Bus.Id) void {
         },
         .take => |t| {
             self.seat_judged.judged(self.alloc, id, agent, left, round) catch {};
-            if (!bus.isSupervisor(id)) bus.addSupervisor(id) catch |err| {
+            if (!bus.isSupervisor(id)) bus.addSupervisorFrom(id, .project_seat) catch |err| {
                 log.warn("poltergeist: could not make the agent in {s}'s supervisor's pane a supervisor err={}", .{ t.project, err });
                 return;
             };

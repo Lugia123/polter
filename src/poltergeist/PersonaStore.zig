@@ -29,6 +29,7 @@ const persona = @import("persona.zig");
 const official = @import("official.zig");
 const skill_store = @import("skill_store.zig");
 const Bus = @import("Bus.zig");
+const Chat = @import("Chat.zig");
 const global = @import("../global.zig");
 const internal_os = @import("../os/main.zig");
 
@@ -906,7 +907,10 @@ pub fn claimStanding(self: *PersonaStore, bus: *Bus, id: Bus.Id, now_ms: u64) ?A
     const want = s.want;
 
     if (want.supervisor) {
-        bus.addSupervisor(id) catch |err| {
+        // Control-room launches use the UI's synthetic id. From a tab or
+        // pane the launcher is a terminal id, even for a user's click.
+        const source: Bus.SupervisorSource = if (s.by == Chat.user_id) .control_room else .ordinary;
+        bus.addSupervisorFrom(id, source) catch |err| {
             log.warn("poltergeist: role could not make terminal a supervisor err={}", .{err});
         };
         log.info("poltergeist: the agent started in a supervisor role connected, so this terminal is a supervisor", .{});
