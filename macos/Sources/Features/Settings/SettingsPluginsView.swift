@@ -235,8 +235,8 @@ struct PluginsView: View {
                     if plugin.key == "web-agent" {
                         WebAgentDiagnosticsView(
                             enabled: pane.saved.enabled && pane.draft.enabled,
-                            directory: plugin.directory,
-                            bundledDirectory: PluginCatalog.bundledDirectory?.appendingPathComponent("web-agent", isDirectory: true))
+                            bundledExtension: PluginCatalog.bundledDirectory?
+                                .appendingPathComponent("web-agent/chrome-extension", isDirectory: true))
                     } else {
                         tabs(plugin)
                         log(plugin)
