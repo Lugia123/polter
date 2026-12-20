@@ -45,6 +45,7 @@ const internal_os = @import("../os/main.zig");
 const Allocator = std.mem.Allocator;
 
 const Plugin = @import("Plugin.zig");
+const Launchers = @import("Launchers.zig");
 const persona = @import("persona.zig");
 const login_path = @import("login_path.zig");
 const reap = @import("reap.zig");
@@ -434,6 +435,16 @@ fn run(
 /// Required rather than defaulted, on purpose: a call site that forgot it
 /// would be a session started without the switches the person set, and
 /// silence is the one failure this shape cannot show.
+/// Visible, non-secret metadata from a custom launcher handed to the adapter
+/// so config resolution sees the same `CODEX_HOME` and trailing arguments the
+/// launched CLI will receive. `args` are never echoed back into `argv` because
+/// `Launchers.rewrite` appends them after the adapter returns.
+pub const LaunchLauncher = struct {
+    command: []const u8,
+    env: []const Launchers.Env = &.{},
+    args: []const []const u8 = &.{},
+};
+
 pub fn writeLaunchRequest(
     w: *std.Io.Writer,
     p: persona.Persona,
@@ -443,6 +454,20 @@ pub fn writeLaunchRequest(
     polter: ?[]const u8,
     session: ?[]const u8,
     params: []const Plugin.Param,
+) std.Io.Writer.Error!void {
+    return writeLaunchRequestWithLauncher(w, p, choice, cwd, home, polter, session, params, null);
+}
+
+pub fn writeLaunchRequestWithLauncher(
+    w: *std.Io.Writer,
+    p: persona.Persona,
+    choice: persona.CliChoice,
+    cwd: ?[]const u8,
+    home: ?[]const u8,
+    polter: ?[]const u8,
+    session: ?[]const u8,
+    params: []const Plugin.Param,
+    launcher: ?LaunchLauncher,
 ) std.Io.Writer.Error!void {
     try w.print("{{\"version\":{d},\"cwd\":", .{contract_version});
     try writeOptional(w, cwd);
@@ -500,7 +525,21 @@ pub fn writeLaunchRequest(
     // role picked them. Always written, `{}` for none.
     try w.writeAll(",\"options\":");
     try persona.writeOptions(w, choice.options);
-    try w.writeAll("}}");
+    try w.writeAll("}");
+    if (launcher) |l| {
+        try w.print(",\"launcher\":{{\"command\":{f},\"env\":{{", .{std.json.fmt(l.command, .{})});
+        for (l.env, 0..) |kv, i| {
+            if (i > 0) try w.writeAll(",");
+            try w.print("{f}:{f}", .{
+                std.json.fmt(kv.name, .{}),
+                std.json.fmt(kv.value, .{}),
+            });
+        }
+        try w.writeAll("},\"args\":");
+        try writeList(w, l.args);
+        try w.writeAll("}");
+    }
+    try w.writeAll("}");
 }
 
 fn writeOptional(w: *std.Io.Writer, v: ?[]const u8) std.Io.Writer.Error!void {
@@ -618,6 +657,11 @@ pub const Launch = struct {
 
     /// When the CLI's first hook comes (task 1668). Read only with `hooks`.
     hooks_heard: HooksHeard,
+
+    /// Whether supervisor auto-approval actually took effect for this launch
+    /// (not cleared by worker/seat/opaque launcher, and not restricted by an
+    /// explicit approval/sandbox choice or extra/launcher args).
+    auto_approve: bool = false,
 };
 
 /// When a CLI whose hooks were configured says its first word, as a
@@ -700,6 +744,7 @@ pub fn parseLaunch(arena: Allocator, answer: []const u8) LaunchError!Launch {
         .notes = try notes.toOwnedSlice(arena),
         .hooks = if (obj.get("hooks")) |h| h == .bool and h.bool else false,
         .hooks_heard = HooksHeard.of(obj.get("hooks_heard")),
+        .auto_approve = if (obj.get("auto_approve")) |a| a == .bool and a.bool else false,
     };
 }
 
@@ -1456,6 +1501,39 @@ test "agent_cli: the launch request carries the role and one CLI's choices" {
     try testing.expectEqualStrings("mcp:argus", cli.get("mcp").?.object.get("except").?.array.items[0].string);
     try testing.expectEqualStrings("sonnet", cli.get("model").?.string);
     try testing.expectEqualStrings("--verbose", cli.get("args").?.array.items[0].string);
+}
+
+test "3798: writeLaunchRequestWithLauncher carries visible metadata without leaking omitted fields" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const role: persona.Persona = .{
+        .key = "polter-supervisor",
+        .name = "Polter Supervisor",
+        .polter = .{ .supervisor = true, .codex_mcp_auto_approve = true },
+    };
+    const l: LaunchLauncher = .{
+        .command = "/opt/homebrew/bin/codex",
+        .env = &.{.{ .name = "CODEX_HOME", .value = "/tmp/custom-codex" }},
+        .args = &.{ "-c", "mcp_servers.polter.command=\"/x/polter\"" },
+    };
+    var out: std.Io.Writer.Allocating = .init(aa);
+    try writeLaunchRequestWithLauncher(&out.writer, role, .{ .cli = "codex" }, "/tmp/w", null, null, null, &.{}, l);
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, aa, out.written(), .{});
+    const lo = json.object.get("launcher").?.object;
+    try testing.expectEqualStrings("/opt/homebrew/bin/codex", lo.get("command").?.string);
+    try testing.expectEqualStrings("/tmp/custom-codex", lo.get("env").?.object.get("CODEX_HOME").?.string);
+    try testing.expectEqual(@as(usize, 2), lo.get("args").?.array.items.len);
+    try testing.expectEqualStrings("-c", lo.get("args").?.array.items[0].string);
+
+    // parseLaunch parses effective auto_approve only when explicitly true.
+    const on = try parseLaunch(aa, "{\"argv\":[\"codex\"],\"auto_approve\":true}");
+    try testing.expect(on.auto_approve);
+    const off = try parseLaunch(aa, "{\"argv\":[\"codex\"]}");
+    try testing.expect(!off.auto_approve);
+    const explicit_off = try parseLaunch(aa, "{\"argv\":[\"codex\"],\"auto_approve\":false}");
+    try testing.expect(!explicit_off.auto_approve);
 }
 
 test "3697: MCP approval opt-in is sent only to Codex in a supervisor role" {

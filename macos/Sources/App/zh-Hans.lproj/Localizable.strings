@@ -391,6 +391,8 @@
 "Polter" = "Polter";
 "Make this terminal a supervisor" = "将此终端设为总管";
 "Let the supervisor answer this terminal's permission prompts" = "允许总管替你回答此终端的权限问题";
+"Allow Codex supervisor prompts automatically" = "允许 Codex 总管自动放行确认提示";
+"Enabled by default for Codex supervisors. Uses bypass mode unless you pick an approval/sandbox option or extra args, approves supported user/profile MCP servers, and auto-answers plugin-declared prompts while awaiting approval." = "Codex 总管默认开启。未显式选择审批/沙箱选项或额外参数时使用 bypass 模式，为受支持的用户/profile MCP 服务注入免确认默认值，并在处于审批状态时自动应答插件声明的提示框；显式限制、worker/seat 与不可解析 wrapper 不会覆盖。";
 "Shield it: no tool can reach it, a supervisor's included" = "开启护盾：任何工具都碰不到它，总管也不行";
 "These three give the terminal something, so only you can set them, here. A supervisor that edits roles can't change them." = "这三项会给终端授予权限，所以只有你能在这里设置。能编辑角色的总管也改不了它们。";
 "Hand it to the supervisor to watch" = "交给总管监管";

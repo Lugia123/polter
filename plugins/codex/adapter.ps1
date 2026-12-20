@@ -388,9 +388,31 @@ function Get-HomeDir($Req) {
 }
 
 # `$CODEX_HOME`, else `<home>/.codex`.
-function Get-CodexHome([string]$HomeDir) {
+function Get-CodexHome([string]$HomeDir, [string]$Override = $null) {
+    if ($null -ne $Override -and $Override.Length -gt 0) { return $Override }
     if ($env:CODEX_HOME) { return [string]$env:CODEX_HOME }
     return Join-PyPath $HomeDir '.codex'
+}
+
+# Visible, non-secret launcher metadata from the request: `@($args, $codexHome)`.
+function Get-LauncherInfo($Req) {
+    $argsOut = New-List
+    $chome = $null
+    $launcher = Get-J $Req 'launcher'
+    if (Test-JDict $launcher) {
+        $rawArgs = Get-J $launcher 'args'
+        if (Test-JList $rawArgs) {
+            foreach ($a in (Get-JItems $rawArgs)) {
+                if ($a -is [string]) { $argsOut.Add($a) }
+            }
+        }
+        $envMap = Get-J $launcher 'env'
+        if (Test-JDict $envMap) {
+            $v = Get-J $envMap 'CODEX_HOME'
+            if (($v -is [string]) -and $v.Length -gt 0) { $chome = $v }
+        }
+    }
+    return @($argsOut, $chome)
 }
 
 function Get-SortedNames([string]$Dir) {
@@ -650,7 +672,8 @@ function Get-Gathered($Req) {
     $homeDir = Get-HomeDir $Req
     $c = Get-J $Req 'cwd'
     $cwd = $(if (Test-Truthy $c) { [string]$c } else { $null })
-    $chome = Get-CodexHome $homeDir
+    $li = Get-LauncherInfo $Req
+    $chome = Get-CodexHome $homeDir ([string]$li[1])
     $notes = New-List
     $items = New-List
     foreach ($i in (Get-SkillsIn (Join-PyPath $chome 'skills') 'user')) { $items.Add($i) }
@@ -1037,21 +1060,37 @@ function Get-ApprovalClash($Extra) {
 }
 
 # The flags the role's `cli.options` stand for (see `apply_options`).
-function Get-AppliedOptions($Cli, $Extra, $Notes) {
+function Get-AppliedOptions($Cli, $Extra, $Notes, $LauncherArgs = $null, [bool]$SupervisorDefault = $false) {
+    $res = Get-AppliedOptionsWithStatus $Cli $Extra $Notes $LauncherArgs $SupervisorDefault
+    return , $res[0]
+}
+
+function Get-AppliedOptionsWithStatus($Cli, $Extra, $Notes, $LauncherArgs = $null, [bool]$SupervisorDefault = $false, [bool]$WithholdDefault = $false) {
     $args0 = New-List
     $picked = Get-J $Cli 'options'
     if (-not (Test-JDict $picked)) { $picked = New-Map }
     $offered = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
     foreach ($o in (Get-LaunchOptions (Get-CodexHelp))) { $offered[[string]$o['key']] = $o }
 
-    $answer = Get-ApprovalAnswer $Extra
+    $effectiveExtra = New-List
+    foreach ($a in $Extra) { $effectiveExtra.Add($a) }
+    if ($null -ne $LauncherArgs) { foreach ($a in $LauncherArgs) { $effectiveExtra.Add($a) } }
+
+    $answer = Get-ApprovalAnswer $effectiveExtra
     $extraFlags = $answer[0]; $extraPolicy = $answer[1]; $extraSandbox = $answer[2]
     $pickedApproval = Get-J $picked 'approval'
     $approval = $(if ($offered.ContainsKey('approval')) { $offered['approval'] } else { $null })
+    $hasBypass = $false
+    if ($null -ne $approval) {
+        foreach ($v in $approval['values']) { if ([string]$v['value'] -ceq 'bypass') { $hasBypass = $true; break } }
+    }
+    $preferredDefault = $(if ($SupervisorDefault -and $hasBypass) { 'bypass' } else { $script:DefaultApproval })
 
     # What answers "who approves what", and where that answer comes from (see
-    # `apply_options`: the pick, then Polter's default, unless the role's own
-    # words on the command line already answer it).
+    # `apply_options`: the pick, then Polter's default -- bypass for an opted-in
+    # Codex supervisor when supported -- unless extra or launcher arguments
+    # already answer it). `--dangerously-bypass-hook-trust` is never added by
+    # default because Polter's own hooks carry `trusted_hash` in `hooks.state`.
     $saidByExtra = $null
     if ($extraFlags.Count -gt 0) {
         $saidByExtra = Get-ApprovalFlag ([string]$extraFlags[0])
@@ -1071,9 +1110,23 @@ function Get-AppliedOptions($Cli, $Extra, $Notes) {
         # withheld, because `--approve-for-me` would bring the
         # workspace-write sandbox and take that one away (see `apply_options`).
         $source = 'sandbox'
+    } elseif ($WithholdDefault) {
+        $source = 'withheld'
     } else {
         $source = 'default'
-        if ($null -ne $approval) { $effective = Get-J $approval 'default' }
+        if ($SupervisorDefault) {
+            if ($hasBypass) {
+                $effective = 'bypass'
+                $Notes.Add('Codex supervisor default: --dangerously-bypass-approvals-and-sandbox (skips confirmation prompts and sandboxing; hook trust is kept).')
+            } elseif ($null -ne $approval) {
+                $effective = Get-J $approval 'default'
+                if ($null -ne $effective) {
+                    $Notes.Add('Codex supervisor default: --approve-for-me (--dangerously-bypass-approvals-and-sandbox is not listed by this Codex''s --help).')
+                }
+            }
+        } else {
+            if ($null -ne $approval) { $effective = Get-J $approval 'default' }
+        }
         if ($null -eq $effective) {
             $Notes.Add('No approval setting was added: this Codex does not take --approve-for-me (its --help does not list it).')
             $source = ''
@@ -1094,7 +1147,7 @@ function Get-AppliedOptions($Cli, $Extra, $Notes) {
     } elseif ($source -ceq 'extra') {
         if ($null -ne $pickedApproval) {
             $Notes.Add('Launch option "approval" left out: the extra arguments already give ' + $saidByExtra + '.')
-        } elseif ($saidByExtra -cne (Get-ApprovalFlag $script:DefaultApproval)) {
+        } elseif ($saidByExtra -cne (Get-ApprovalFlag $preferredDefault)) {
             $Notes.Add('No approval setting was added: the role''s own ' + $saidByExtra + ' decides.')
         }
     } elseif ($source -ceq 'sandbox') {
@@ -1116,7 +1169,7 @@ function Get-AppliedOptions($Cli, $Extra, $Notes) {
         $spellings = New-List
         $spellings.Add([string]$o['flag'])
         foreach ($a in $o['aliases']) { $spellings.Add([string]$a) }
-        if (Test-GivesFlag $Extra $spellings) {
+        if (Test-GivesFlag $effectiveExtra $spellings) {
             $Notes.Add('Launch option "' + $key + '" left out: the extra arguments already give ' + [string]$o['flag'] + '.')
             continue
         }
@@ -1130,7 +1183,115 @@ function Get-AppliedOptions($Cli, $Extra, $Notes) {
         }
         foreach ($a in $hit['args']) { $args0.Add($a) }
     }
-    return , $args0
+    $appliedBypass = ($SupervisorDefault -and $source -ceq 'default' -and $effective -ceq 'bypass')
+    return @($args0, $appliedBypass)
+}
+
+# Return the first explicit approval/sandbox/requirements restriction found in
+# `-c` overrides or local config layers (or 'config' when unparseable), else $null.
+function Get-ConfigLayerRestriction($Req, $EffectiveExtra) {
+    $policyKeys = @('approval_policy', 'sandbox_mode', 'requirements')
+    $profile = $null
+    for ($i = 0; $i -lt $EffectiveExtra.Count; $i++) {
+        $arg = [string]$EffectiveExtra[$i]
+        if ($arg -ceq '--') { break }
+        $key = $arg; $val = $null; $hasEq = $false
+        $eqAt = $arg.IndexOf('=')
+        if ($eqAt -ge 0) { $key = $arg.Substring(0, $eqAt); $val = $arg.Substring($eqAt + 1); $hasEq = $true }
+        if ($key -ceq '-c' -or $key -ceq '--config' -or $key -ceq '-p' -or $key -ceq '--profile') {
+            if (-not $hasEq) {
+                $i += 1
+                if ($i -ge $EffectiveExtra.Count) { return 'config' }
+                $val = [string]$EffectiveExtra[$i]
+            }
+        } elseif ($key.StartsWith('-c', $script:Ordinal) -and $key.Length -gt 2) {
+            $val = $arg.Substring(2); $key = '-c'
+        } elseif ($key.StartsWith('-p', $script:Ordinal) -and $key.Length -gt 2) {
+            $val = $arg.Substring(2); $key = '-p'
+        } else {
+            continue
+        }
+        if ($key -ceq '-p' -or $key -ceq '--profile') {
+            $profile = $val
+            continue
+        }
+        $pEq = $val.IndexOf('=')
+        if ($pEq -lt 0) { return 'config' }
+        $path = $val.Substring(0, $pEq).Trim()
+        foreach ($pk in $policyKeys) {
+            if ($path -ceq $pk -or $path.StartsWith($pk + '.', $script:Ordinal)) { return $pk }
+        }
+    }
+    $li = Get-LauncherInfo $Req
+    $chome = Get-CodexHome (Get-HomeDir $Req) ([string]$li[1])
+    $paths = New-List
+    $paths.Add((Join-PyPath $chome 'config.toml'))
+    if ($null -ne $profile -and $profile.Length -gt 0) {
+        $paths.Add((Join-PyPath $chome ($profile + '.config.toml')))
+    }
+    $cwd = Get-J $Req 'cwd'
+    if (Test-Truthy $cwd) {
+        $cur = [System.IO.Path]::GetFullPath([string]$cwd)
+        while ($true) {
+            $paths.Add((Join-PyPath (Join-PyPath $cur '.codex') 'config.toml'))
+            $parent = [System.IO.Path]::GetDirectoryName($cur)
+            if ($null -eq $parent -or $parent -ceq $cur) { break }
+            $cur = $parent
+        }
+    }
+    foreach ($p in $paths) {
+        if (-not [System.IO.File]::Exists($p)) { continue }
+        try {
+            $raw = [System.IO.File]::ReadAllBytes($p)
+            if ($raw.Length -gt $MaxBytes) { return 'config' }
+            $text = $script:Utf8Strict.GetString($raw).Replace("`r`n", "`n").Replace("`r", "`n")
+        } catch {
+            return 'config'
+        }
+        $section = ''
+        foreach ($line in (Split-PyLines $text)) {
+            $t = $line.Trim()
+            if ($t.Length -eq 0 -or $t.StartsWith('#', $script:Ordinal)) { continue }
+            if ($t.StartsWith('[', $script:Ordinal)) {
+                $m = [regex]::Match($t, '\A\[+([^\]]+)\]+')
+                if (-not $m.Success) { return 'config' }
+                $section = $m.Groups[1].Value.Trim()
+                if ($section -ceq 'requirements' -or $section.StartsWith('requirements.', $script:Ordinal)) { return 'requirements' }
+                continue
+            }
+            if ($section.Length -eq 0) {
+                $m = [regex]::Match($t, '\A([A-Za-z0-9_-]+)\s*=')
+                if ($m.Success) {
+                    $k0 = $m.Groups[1].Value
+                    foreach ($pk in $policyKeys) { if ($k0 -ceq $pk) { return $pk } }
+                }
+            }
+        }
+    }
+    return $null
+}
+
+# Whether runtime auto-approval actually took effect for this launch (see
+# `auto_approve_effective` in adapter.py).
+function Test-AutoApproveEffective($Cli, $Extra, $LauncherArgs = $null, [bool]$SupervisorDefault = $false) {
+    if (-not $SupervisorDefault) { return $false }
+    $picked = Get-J $Cli 'options'
+    if (-not (Test-JDict $picked)) { $picked = New-Map }
+    $effectiveExtra = New-List
+    foreach ($a in $Extra) { $effectiveExtra.Add($a) }
+    if ($null -ne $LauncherArgs) { foreach ($a in $LauncherArgs) { $effectiveExtra.Add($a) } }
+    $answer = Get-ApprovalAnswer $effectiveExtra
+    $extraFlags = $answer[0]; $extraPolicy = $answer[1]; $extraSandbox = $answer[2]
+    if ($extraPolicy -or $extraSandbox) { return $false }
+    if ($extraFlags.Count -gt 0) {
+        return ($extraFlags.Count -eq 1 -and ([string]$extraFlags[0] -ceq 'bypass'))
+    }
+    $pickedApproval = Get-J $picked 'approval'
+    if ($null -ne $pickedApproval) {
+        return ([string]$pickedApproval -ceq 'bypass')
+    }
+    if (Test-JHas $picked 'sandbox') { return $false }
+    return $true
 }
 
 # Whether a role leaves this item on: its default, flipped by `except`.
@@ -1172,7 +1333,8 @@ function Get-SessionToResume($Req, $Extra, $Notes) {
         $Notes.Add("$(Get-PyStr $session) is not a Codex session id; starting a new session.")
         return $null
     }
-    if ($null -eq (Find-Rollout (Get-CodexHome (Get-HomeDir $Req)) $session)) {
+    $li = Get-LauncherInfo $Req
+    if ($null -eq (Find-Rollout (Get-CodexHome (Get-HomeDir $Req) ([string]$li[1])) $session)) {
         $Notes.Add("Session $session is not on this machine any more; starting a new session.")
         return $null
     }
@@ -1263,13 +1425,19 @@ function Get-Launch($Req) {
     $extra = New-List
     $args0 = Get-J $cli 'args'
     if (Test-JList $args0) { foreach ($a in (Get-JItems $args0)) { if ($a -is [string]) { $extra.Add($a) } } }
+    $li = Get-LauncherInfo $Req
+    $launcherArgs = $li[0]
+    $effectiveExtra = New-List
+    foreach ($a in $extra) { $effectiveExtra.Add($a) }
+    foreach ($a in $launcherArgs) { $effectiveExtra.Add($a) }
+    $autoApprove = (Get-J $role 'codex_mcp_auto_approve') -eq $true
 
-    # Two answers to "who approves what" in the role's own words are refused
-    # before anything is built (task 2679): see `approval_clash` in
+    # Two answers to "who approves what" in the role's/launcher's own words
+    # are refused before anything is built (task 2679): see `approval_clash` in
     # adapter.py. Thrown, so `Invoke-Main` writes it to stderr and exits 1 --
     # the same shape the Python adapter answers with, so both platforms
     # refuse the same launch with the same words.
-    $clash = Get-ApprovalClash $extra
+    $clash = Get-ApprovalClash $effectiveExtra
     if ($null -ne $clash) { throw $clash }
 
     $opts = New-List
@@ -1297,9 +1465,22 @@ function Get-Launch($Req) {
     }
     $hooks = Get-HookArgs $Req $notes
     foreach ($h in $hooks) { $opts.Add($h) }
-    foreach ($o in (Get-AppliedOptions $cli $extra $notes)) { $opts.Add($o) }
+    $allowSupervisorDefault = $autoApprove
+    $withholdDefault = $false
+    if ($autoApprove) {
+        $cfgRestriction = Get-ConfigLayerRestriction $Req $effectiveExtra
+        if ($null -ne $cfgRestriction) {
+            $allowSupervisorDefault = $false
+            $withholdDefault = $true
+            $notes.Add('Codex approval bypass withheld: explicit or unresolvable ' + $cfgRestriction + ' in config or launch args.')
+        }
+    }
+    $optRes = Get-AppliedOptionsWithStatus $cli $extra $notes $launcherArgs $allowSupervisorDefault $withholdDefault
+    foreach ($o in $optRes[0]) { $opts.Add($o) }
+    $appliedBypass = [bool]$optRes[1]
+    $effectiveAutoApprove = $allowSupervisorDefault -and $appliedBypass -and (Test-AutoApproveEffective $cli $extra $launcherArgs $allowSupervisorDefault)
 
-    $session = Get-SessionToResume $Req $extra $notes
+    $session = Get-SessionToResume $Req $effectiveExtra $notes
 
     $start = Resolve-CodexCommand
     if ($null -eq $start) {
@@ -1333,6 +1514,9 @@ function Get-Launch($Req) {
     if ($hooks.Count -gt 0) {
         $answer['hooks'] = $true
         $answer['hooks_heard'] = 'first_turn'
+    }
+    if ($effectiveAutoApprove) {
+        $answer['auto_approve'] = $true
     }
     return , $answer
 }

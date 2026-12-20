@@ -381,6 +381,8 @@
 
 "Make this terminal a supervisor" = "Make this terminal a supervisor";
 "Let the supervisor answer this terminal's permission prompts" = "Let the supervisor answer this terminal's permission prompts";
+"Allow Codex supervisor prompts automatically" = "Allow Codex supervisor prompts automatically";
+"Enabled by default for Codex supervisors. Uses bypass mode unless you pick an approval/sandbox option or extra args, approves supported user/profile MCP servers, and auto-answers plugin-declared prompts while awaiting approval." = "Enabled by default for Codex supervisors. Uses bypass mode unless you pick an approval/sandbox option or extra args, approves supported user/profile MCP servers, and auto-answers plugin-declared prompts while awaiting approval.";
 "Shield it: no tool can reach it, a supervisor's included" = "Shield it: no tool can reach it, a supervisor's included";
 "These three give the terminal something, so only you can set them, here. A supervisor that edits roles can't change them." = "These three give the terminal something, so only you can set them, here. A supervisor that edits roles can't change them.";
 "Hand it to the supervisor to watch" = "Hand it to the supervisor to watch";

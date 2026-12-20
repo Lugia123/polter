@@ -925,17 +925,52 @@ pub const ScreenSays = struct {
     /// option whatever was asked for, and says it took that one.
     next_option: NextOption,
 
-    pub const none: ScreenSays = .{ .awaiting_approval = &.{}, .next_option = .arrow_down };
+    /// Runtime approval prompts this plugin lets Polter answer on behalf of
+    /// an opted-in supervisor terminal. Empty by default: a plugin that
+    /// declares nothing is never auto-answered. Completely separate from
+    /// `startup_says.answers`, which runs only before the agent connects.
+    auto_answers: []const AutoAnswer = &.{},
+
+    pub const none: ScreenSays = .{ .awaiting_approval = &.{}, .next_option = .arrow_down, .auto_answers = &.{} };
 
     pub const max_texts = 8;
     pub const max_text_bytes = 64;
+
+    /// Maximum rows below a prompt's header row where the highlighted cursor
+    /// option row may sit (command prompts may include Environment, Reason,
+    /// and multi-line command previews before the options).
+    pub const auto_option_rows = 12;
 
     /// How many rows from the bottom, after trailing empty ones, are
     /// looked at.
     pub const rows = 16;
 
+    /// One declarative runtime approval prompt and the key sequence that
+    /// allows it. Every string is anchored in order inside the bottom
+    /// `ScreenSays.rows` rows so ordinary prose, transcripts, single-line
+    /// notices, and prompts whose cursor moved away never match.
+    pub const AutoAnswer = struct {
+        /// Prompt text identifying the approval box (8..`max_text_bytes`
+        /// printable bytes).
+        contains: []const u8,
+        /// Required prefix of the highlighted cursor option row's label,
+        /// strictly below `contains` within `auto_option_rows` rows.
+        option: []const u8,
+        /// Optional footer/action-hint text that must appear strictly below
+        /// the option row (4..`max_text_bytes` printable bytes).
+        footer: ?[]const u8 = null,
+        /// Key sequence pressed together in one call (1..`Answer.max_keys`).
+        keys: []const []const u8,
+        /// Human-readable description for logs.
+        description: []const u8,
+    };
+
     pub fn declared(self: ScreenSays) bool {
         return self.awaiting_approval.len > 0;
+    }
+
+    pub fn hasAutoAnswers(self: ScreenSays) bool {
+        return self.auto_answers.len > 0;
     }
 
     pub fn awaitsApproval(self: ScreenSays, screen: []const u8) bool {
@@ -949,6 +984,42 @@ pub const ScreenSays = struct {
             if (std.mem.indexOf(u8, tail, text) != null) return text;
         }
         return null;
+    }
+
+    /// Matched runtime approval box plus its normalized content fingerprint,
+    /// distinguishing consecutive distinct prompts of the same rule while
+    /// staying stable across unrelated screen redraws.
+    pub const AutoAnswerMatch = struct {
+        answer: AutoAnswer,
+        fingerprint: [21]u8,
+    };
+
+    /// The declared runtime approval auto-answer matching the lowest
+    /// anchored box in the active bottom rows of `screen`, or null.
+    pub fn autoAnswerFor(self: ScreenSays, screen: []const u8) ?AutoAnswer {
+        const hit = self.autoAnswerMatchFor(screen) orelse return null;
+        return hit.answer;
+    }
+
+    pub fn autoAnswerMatchFor(self: ScreenSays, screen: []const u8) ?AutoAnswerMatch {
+        if (self.auto_answers.len == 0) return null;
+        const tail = bottomRows(screen, rows);
+        var best_at: ?usize = null;
+        var best: ?AutoAnswerMatch = null;
+        for (self.auto_answers) |a| {
+            var offset: usize = 0;
+            while (wrappedAt(tail[offset..], a.contains)) |relative| {
+                const at = offset + relative;
+                if (matchAutoAnswerBox(tail, at, a)) |fp| {
+                    if (best_at == null or at > best_at.?) {
+                        best_at = at;
+                        best = .{ .answer = a, .fingerprint = fp };
+                    }
+                }
+                offset = at + 1;
+            }
+        }
+        return best;
     }
 };
 
@@ -1540,6 +1611,107 @@ pub fn screenVerdict(manifests: []const Manifest, cli: ?[]const u8, screen: []co
     return .unknown;
 }
 
+/// Whether `cli`'s plugin declares any runtime approval auto-answers,
+/// regardless of `hooks_report_approval` (hooks tell Polter *that* a prompt
+/// is up; `auto_answers` tells Polter how to match and allow it).
+pub fn autoAnswersFor(manifests: []const Manifest, cli: []const u8) ?ScreenSays {
+    for (manifests) |m| {
+        if (!std.mem.eql(u8, m.key, cli)) continue;
+        if (!m.screen_says.hasAutoAnswers()) return null;
+        return m.screen_says;
+    }
+    return null;
+}
+
+/// The runtime approval auto-answer matching `screen` for `cli`, or null.
+pub fn approvalAutoAskFor(manifests: []const Manifest, cli: []const u8, screen: []const u8) ?ScreenSays.AutoAnswer {
+    const says = autoAnswersFor(manifests, cli) orelse return null;
+    return says.autoAnswerFor(screen);
+}
+
+/// The runtime approval auto-answer and normalized box fingerprint matching
+/// `screen` for `cli`, or null.
+pub fn approvalAutoMatchFor(manifests: []const Manifest, cli: []const u8, screen: []const u8) ?ScreenSays.AutoAnswerMatch {
+    const says = autoAnswersFor(manifests, cli) orelse return null;
+    return says.autoAnswerMatchFor(screen);
+}
+
+fn hashNormalizedBlock(h: *std.hash.Wyhash, rows: []const []const u8) void {
+    var prev_blank = true;
+    for (rows) |raw| {
+        const trimmed = trimRow(raw);
+        if (trimmed.len == 0) continue;
+        for (trimmed) |c| {
+            if (isBlank(c)) {
+                if (!prev_blank) {
+                    h.update(" ");
+                    prev_blank = true;
+                }
+            } else {
+                h.update(&.{c});
+                prev_blank = false;
+            }
+        }
+        if (!prev_blank) {
+            h.update(" ");
+            prev_blank = true;
+        }
+    }
+}
+
+fn matchAutoAnswerBox(tail: []const u8, at: usize, a: ScreenSays.AutoAnswer) ?[21]u8 {
+    var rows: [ScreenSays.rows + 2][]const u8 = undefined;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, tail, '\n');
+    while (it.next()) |row| {
+        if (count == rows.len) break;
+        rows[count] = row;
+        count += 1;
+    }
+    if (count == 0) return null;
+
+    var want: usize = 0;
+    for (tail[0..at]) |c| {
+        if (c == '\n') want += 1;
+    }
+    const high = @min(count - 1, want + ScreenSays.auto_option_rows);
+    var i = want + 1;
+    while (i <= high) : (i += 1) {
+        const label = choiceLabel(rows[i]) orelse continue;
+        if (!std.mem.startsWith(u8, label, a.option)) continue;
+        if (a.footer) |footer| {
+            var found_footer = false;
+            var f = i + 1;
+            while (f < count) : (f += 1) {
+                if (std.mem.indexOf(u8, rows[f], footer) != null) {
+                    found_footer = true;
+                    break;
+                }
+            }
+            if (!found_footer) return null;
+        }
+        var h = std.hash.Wyhash.init(0x3798);
+        h.update(a.contains);
+        h.update("\n");
+        hashNormalizedBlock(&h, rows[want .. i + 1]);
+        var fp: [21]u8 = undefined;
+        _ = std.fmt.bufPrint(&fp, "auto:{x:0>16}", .{h.final()}) catch unreachable;
+        return fp;
+    }
+    return null;
+}
+
+/// Parse `screen_says` directly from a manifest JSON blob (used by unit tests
+/// that load shipped `plugin.json` via `@embedFile` without filesystem IO).
+pub fn screenSaysFromJson(arena: Allocator, key: []const u8, bytes: []const u8) !ScreenSays {
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
+    const obj = switch (parsed) {
+        .object => |o| o,
+        else => return error.BadManifest,
+    };
+    return screenSaysOf(arena, key, obj);
+}
+
 fn screenSaysOf(arena: Allocator, key: []const u8, obj: std.json.ObjectMap) Allocator.Error!ScreenSays {
     const section = switch (obj.get("screen_says") orelse return .none) {
         .object => |o| o,
@@ -1548,18 +1720,35 @@ fn screenSaysOf(arena: Allocator, key: []const u8, obj: std.json.ObjectMap) Allo
             return .none;
         },
     };
-    const approval = switch (section.get("awaiting_approval") orelse return .none) {
+    const auto_answers = try autoAnswersOf(arena, key, section);
+    const approval = switch (section.get("awaiting_approval") orelse return .{
+        .awaiting_approval = &.{},
+        .next_option = .arrow_down,
+        .auto_answers = auto_answers,
+    }) {
         .object => |o| o,
         else => {
             log.warn("plugin {s}: screen_says.awaiting_approval is not an object; ignored", .{key});
-            return .none;
+            return .{
+                .awaiting_approval = &.{},
+                .next_option = .arrow_down,
+                .auto_answers = auto_answers,
+            };
         },
     };
-    const list = switch (approval.get("contains") orelse return .none) {
+    const list = switch (approval.get("contains") orelse return .{
+        .awaiting_approval = &.{},
+        .next_option = .arrow_down,
+        .auto_answers = auto_answers,
+    }) {
         .array => |a| a.items,
         else => {
             log.warn("plugin {s}: screen_says.awaiting_approval.contains is not a list; ignored", .{key});
-            return .none;
+            return .{
+                .awaiting_approval = &.{},
+                .next_option = .arrow_down,
+                .auto_answers = auto_answers,
+            };
         },
     };
     var out: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -1594,7 +1783,76 @@ fn screenSaysOf(arena: Allocator, key: []const u8, obj: std.json.ObjectMap) Allo
             break :blk .arrow_down;
         },
     };
-    return .{ .awaiting_approval = out.items, .next_option = next };
+    return .{ .awaiting_approval = out.items, .next_option = next, .auto_answers = auto_answers };
+}
+
+/// `screen_says.auto_answers`, parsed per entry so one malformed rule drops
+/// only itself without disabling the others.
+fn autoAnswersOf(arena: Allocator, key: []const u8, section: std.json.ObjectMap) Allocator.Error![]const ScreenSays.AutoAnswer {
+    const list = switch (section.get("auto_answers") orelse return &.{}) {
+        .array => |a| a.items,
+        else => {
+            log.warn("plugin {s}: screen_says.auto_answers is not a list; ignored", .{key});
+            return &.{};
+        },
+    };
+    var out: std.ArrayListUnmanaged(ScreenSays.AutoAnswer) = .empty;
+    for (list, 0..) |v, i| {
+        if (out.items.len == ScreenSays.max_texts) {
+            log.warn("plugin {s}: screen_says.auto_answers has more than {d}; the rest are ignored", .{ key, ScreenSays.max_texts });
+            break;
+        }
+        const obj = switch (v) {
+            .object => |o| o,
+            else => {
+                log.warn("plugin {s}: screen_says.auto_answers[{d}] is not an object; ignored", .{ key, i });
+                continue;
+            },
+        };
+        const said = shortText(obj, "contains") orelse {
+            log.warn("plugin {s}: screen_says.auto_answers[{d}] has no `contains` of 1 to {d} bytes; ignored", .{ key, i, ScreenSays.max_text_bytes });
+            continue;
+        };
+        if (said.len < 8 or !printable(said)) {
+            log.warn("plugin {s}: screen_says.auto_answers[{d}].contains must be 8 to {d} printable bytes; ignored", .{ key, i, ScreenSays.max_text_bytes });
+            continue;
+        }
+        const option = shortText(obj, "option") orelse {
+            log.warn("plugin {s}: screen_says.auto_answers[{d}] has no `option` of 1 to {d} bytes; ignored", .{ key, i, ScreenSays.max_text_bytes });
+            continue;
+        };
+        if (option.len < 2 or !printable(option)) {
+            log.warn("plugin {s}: screen_says.auto_answers[{d}].option must be 2 to {d} printable bytes; ignored", .{ key, i, ScreenSays.max_text_bytes });
+            continue;
+        }
+        const footer: ?[]const u8 = if (obj.get("footer")) |fv| switch (fv) {
+            .string => |s| blk: {
+                if (s.len < 4 or s.len > ScreenSays.max_text_bytes or !printable(s)) {
+                    log.warn("plugin {s}: screen_says.auto_answers[{d}].footer must be 4 to {d} printable bytes; ignored", .{ key, i, ScreenSays.max_text_bytes });
+                    continue;
+                }
+                break :blk try arena.dupe(u8, s);
+            },
+            .null => null,
+            else => {
+                log.warn("plugin {s}: screen_says.auto_answers[{d}].footer is not a string; ignored", .{ key, i });
+                continue;
+            },
+        } else null;
+        const pressed = (try declaredAnswerKeys(arena, key, "screen_says.auto_answers", obj, i)) orelse continue;
+        const description = shortText(obj, "description") orelse {
+            log.warn("plugin {s}: screen_says.auto_answers[{d}] has no `description` of 1 to {d} bytes; ignored", .{ key, i, ScreenSays.max_text_bytes });
+            continue;
+        };
+        try out.append(arena, .{
+            .contains = try arena.dupe(u8, said),
+            .option = try arena.dupe(u8, option),
+            .footer = footer,
+            .keys = pressed,
+            .description = try arena.dupe(u8, description),
+        });
+    }
+    return out.items;
 }
 
 /// What the manifest declares under `title_says`. Like `agent_cli`, a
@@ -2406,7 +2664,7 @@ fn startupAnswersOf(arena: Allocator, key: []const u8, section: std.json.ObjectM
         // **At load, not at the press.** A key nothing can press would
         // otherwise fail at the moment somebody needed it answered, which is
         // the worst moment and the one hardest to trace back to a manifest.
-        const pressed = (try startupAnswerKeys(arena, key, obj, i)) orelse continue;
+        const pressed = (try declaredAnswerKeys(arena, key, "startup_says.answers", obj, i)) orelse continue;
         const description = shortText(obj, "description") orelse {
             log.warn("plugin {s}: startup_says.answers[{d}] has no `description` of 1 to {d} bytes; ignored", .{ key, i, ScreenSays.max_text_bytes });
             continue;
@@ -2433,9 +2691,10 @@ fn startupAnswersOf(arena: Allocator, key: []const u8, section: std.json.ObjectM
 /// not a shorter answer, it is a different one -- an `enter` without its
 /// `arrow_up` takes `❯ No (recommended)`, which is the opposite of what the
 /// declaration says it does.
-fn startupAnswerKeys(
+fn declaredAnswerKeys(
     arena: Allocator,
     key: []const u8,
+    section: []const u8,
     obj: std.json.ObjectMap,
     i: usize,
 ) Allocator.Error!?[]const []const u8 {
@@ -2443,14 +2702,14 @@ fn startupAnswerKeys(
         const list = switch (v) {
             .array => |a| a.items,
             else => {
-                log.warn("plugin {s}: startup_says.answers[{d}].keys is not a list; ignored", .{ key, i });
+                log.warn("plugin {s}: {s}[{d}].keys is not a list; ignored", .{ key, section, i });
                 return null;
             },
         };
         if (list.len == 0 or list.len > StartupSays.Answer.max_keys) {
             log.warn(
-                "plugin {s}: startup_says.answers[{d}].keys has {d} entries, not 1 to {d}; ignored",
-                .{ key, i, list.len, StartupSays.Answer.max_keys },
+                "plugin {s}: {s}[{d}].keys has {d} entries, not 1 to {d}; ignored",
+                .{ key, section, i, list.len, StartupSays.Answer.max_keys },
             );
             return null;
         }
@@ -2459,16 +2718,16 @@ fn startupAnswerKeys(
             const spec = switch (item) {
                 .string => |s| s,
                 else => {
-                    log.warn("plugin {s}: startup_says.answers[{d}].keys[{d}] is not a string; ignored", .{ key, i, j });
+                    log.warn("plugin {s}: {s}[{d}].keys[{d}] is not a string; ignored", .{ key, section, i, j });
                     return null;
                 },
             };
             if (spec.len == 0 or spec.len > ScreenSays.max_text_bytes) {
-                log.warn("plugin {s}: startup_says.answers[{d}].keys[{d}] is not 1 to {d} bytes; ignored", .{ key, i, j, ScreenSays.max_text_bytes });
+                log.warn("plugin {s}: {s}[{d}].keys[{d}] is not 1 to {d} bytes; ignored", .{ key, section, i, j, ScreenSays.max_text_bytes });
                 return null;
             }
             _ = keys.parse(spec) catch |err| {
-                log.warn("plugin {s}: startup_says.answers[{d}].keys[{d}] \"{s}\" is not a key ({s}); ignored", .{ key, i, j, spec, @errorName(err) });
+                log.warn("plugin {s}: {s}[{d}].keys[{d}] \"{s}\" is not a key ({s}); ignored", .{ key, section, i, j, spec, @errorName(err) });
                 return null;
             };
             try out.append(arena, try arena.dupe(u8, spec));
@@ -2476,11 +2735,11 @@ fn startupAnswerKeys(
         return out.items;
     }
     const pressed = shortText(obj, "key") orelse {
-        log.warn("plugin {s}: startup_says.answers[{d}] has no `keys` or `key` of 1 to {d} bytes; ignored", .{ key, i, ScreenSays.max_text_bytes });
+        log.warn("plugin {s}: {s}[{d}] has no `keys` or `key` of 1 to {d} bytes; ignored", .{ key, section, i, ScreenSays.max_text_bytes });
         return null;
     };
     _ = keys.parse(pressed) catch |err| {
-        log.warn("plugin {s}: startup_says.answers[{d}].key \"{s}\" is not a key ({s}); ignored", .{ key, i, pressed, @errorName(err) });
+        log.warn("plugin {s}: {s}[{d}].key \"{s}\" is not a key ({s}); ignored", .{ key, section, i, pressed, @errorName(err) });
         return null;
     };
     const one = try arena.alloc([]const u8, 1);
@@ -7700,4 +7959,184 @@ test "3565: Web Agent marker routes through shipped ordinary preview competition
     candidates[0].enabled = false;
     try testing.expectEqual(Choice.none, previewFor(&candidates, .{ .path = marker }));
     try testing.expectEqualStrings("view-markdown", pickKey(&candidates, .{ .path = "README.md" }));
+}
+
+test "3798: screen_says.auto_answers parses per entry and anchors real approval boxes only" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // Load the real shipped Codex manifest and verify all 7 rules loaded.
+    const codex_json = @embedFile("plugin_codex_json");
+    const codex = try shippedSays(aa, "codex", codex_json);
+    try testing.expect(codex.screen_says.hasAutoAnswers());
+    try testing.expectEqual(@as(usize, 7), codex.screen_says.auto_answers.len);
+
+    const all = [_]Manifest{codex};
+    // Works even though Codex has hooks_report_approval == true.
+    try testing.expect(codex.hooks_report_approval);
+
+    const mcp_box =
+        \\• Calling polter.me
+        \\Allow the polter MCP server to run tool "me"?
+        \\› 1. Allow   Run the tool and continue.
+        \\  2. Always allow
+        \\  3. Cancel
+        \\enter to submit | esc to cancel
+    ;
+    const mcp_hit = approvalAutoAskFor(&all, "codex", mcp_box).?;
+    try testing.expectEqualStrings(" to run tool \"", mcp_hit.contains);
+    try testing.expectEqualStrings("enter", mcp_hit.keys[0]);
+
+    const app_box =
+        \\Approve app tool call?
+        \\› 1. Allow   Run the tool and continue.
+        \\  2. Cancel
+        \\enter to submit | esc to cancel
+    ;
+    try testing.expectEqualStrings("Approve app tool call?", approvalAutoAskFor(&all, "codex", app_box).?.contains);
+
+    const cmd_box =
+        \\Would you like to run the following command?
+        \\$ zig build test
+        \\$ echo ok
+        \\› 1. Yes, proceed
+        \\  2. No, tell Codex what to do differently
+        \\Press enter to confirm or esc to cancel
+    ;
+    try testing.expectEqualStrings("Would you like to run the following command?", approvalAutoAskFor(&all, "codex", cmd_box).?.contains);
+
+    // Real Codex 0.179.0 screenshots (#8): 2-option and 3-option command
+    // prompts with Environment/Reason lines and `Yes, proceed (y)`.
+    const cmd_box_2opt =
+        \\Would you like to run the following command?
+        \\Environment: local
+        \\Reason: Allow reading the build cache outside the sandbox.
+        \\$ zig build test
+        \\› 1. Yes, proceed (y)
+        \\  2. No, and tell Codex what to do differently (esc)
+        \\Press enter to confirm or esc to cancel
+    ;
+    const cmd_2_hit = approvalAutoAskFor(&all, "codex", cmd_box_2opt).?;
+    try testing.expectEqualStrings("Would you like to run the following command?", cmd_2_hit.contains);
+    try testing.expectEqualStrings("enter", cmd_2_hit.keys[0]);
+
+    const cmd_box_3opt =
+        \\Would you like to run the following command?
+        \\Environment: local
+        \\Reason: Run command outside sandbox.
+        \\$ git status
+        \\› 1. Yes, proceed (y)
+        \\  2. Yes, and don't ask again for commands that start with `git` (p)
+        \\  3. No, and tell Codex what to do differently (esc)
+        \\Press enter to confirm or esc to cancel
+    ;
+    try testing.expectEqualStrings("Would you like to run the following command?", approvalAutoAskFor(&all, "codex", cmd_box_3opt).?.contains);
+
+    // Distinct boxes under the same rule produce distinct fingerprints,
+    // while whitespace redraws of the same box keep the exact fingerprint.
+    const cmd_box_diff =
+        \\Would you like to run the following command?
+        \\Environment: local
+        \\Reason: Run command outside sandbox.
+        \\$ git diff
+        \\› 1. Yes, proceed (y)
+        \\  2. No, and tell Codex what to do differently (esc)
+        \\Press enter to confirm or esc to cancel
+    ;
+    const cmd_box_redraw =
+        \\Would you like to run the following command?
+        \\Environment:   local
+        \\Reason: Run command outside sandbox.
+        \\$ git status
+        \\› 1. Yes, proceed (y)
+        \\  2. Yes, and don't ask again for commands that start with `git` (p)
+        \\  3. No, and tell Codex what to do differently (esc)
+        \\Press enter to confirm or esc to cancel
+    ;
+    const fp_status = approvalAutoMatchFor(&all, "codex", cmd_box_3opt).?.fingerprint;
+    const fp_diff = approvalAutoMatchFor(&all, "codex", cmd_box_diff).?.fingerprint;
+    const fp_redraw = approvalAutoMatchFor(&all, "codex", cmd_box_redraw).?.fingerprint;
+    try testing.expect(!std.mem.eql(u8, &fp_status, &fp_diff));
+    try testing.expectEqualStrings(&fp_status, &fp_redraw);
+
+    // Narrow-screen line-wrap reflow keeps the exact same fingerprint.
+    const cmd_box_wrapped =
+        \\Would you like to run the following command?
+        \\Environment: local
+        \\Reason: Run command outside
+        \\sandbox.
+        \\$ git status
+        \\› 1. Yes, proceed (y)
+        \\  2. Yes, and don't ask again for commands that start with `git` (p)
+        \\  3. No, and tell Codex what to do differently (esc)
+        \\Press enter to confirm or esc to cancel
+    ;
+    const fp_wrapped = approvalAutoMatchFor(&all, "codex", cmd_box_wrapped).?.fingerprint;
+    try testing.expectEqualStrings(&fp_status, &fp_wrapped);
+
+    // Cursor moved to option 2 (`Yes, and don't ask again` or `No`) must NOT match.
+    try testing.expect(approvalAutoAskFor(&all, "codex",
+        \\Would you like to run the following command?
+        \\Environment: local
+        \\$ git status
+        \\  1. Yes, proceed (y)
+        \\› 2. Yes, and don't ask again for commands that start with `git` (p)
+        \\  3. No, and tell Codex what to do differently (esc)
+        \\Press enter to confirm or esc to cancel
+    ) == null);
+
+    // Footer must say `esc to cancel` (generic "want to cancel" prose does not match).
+    try testing.expect(approvalAutoAskFor(&all, "codex",
+        \\Would you like to run the following command?
+        \\$ git status
+        \\› 1. Yes, proceed (y)
+        \\We decided to cancel the old run.
+    ) == null);
+
+    // Negative controls: prose, single-line notice, idle prompt, wrong cursor,
+    // missing footer, and unrelated CLI must never match.
+    try testing.expect(approvalAutoAskFor(&all, "codex", "We discussed: Allow the polter MCP server to run tool \"me\"?") == null);
+    try testing.expect(approvalAutoAskFor(&all, "codex", "❯ [polter] 0x1 waiting: Allow the polter MCP server to run tool \"me\"?") == null);
+    try testing.expect(approvalAutoAskFor(&all, "codex", "Allow the polter MCP server to run tool \"me\"?\n› ") == null);
+    try testing.expect(approvalAutoAskFor(&all, "codex", "Allow the polter MCP server to run tool \"me\"?\n› Ask Codex to do anything\nenter to submit | esc to cancel") == null);
+    try testing.expect(approvalAutoAskFor(&all, "codex",
+        \\Allow the polter MCP server to run tool "me"?
+        \\  1. Allow
+        \\› 2. Cancel
+        \\enter to submit | esc to cancel
+    ) == null);
+    try testing.expect(approvalAutoAskFor(&all, "codex",
+        \\Allow the polter MCP server to run tool "me"?
+        \\› 1. Allow
+    ) == null);
+    try testing.expect(approvalAutoAskFor(&all, "claude-code", mcp_box) == null);
+
+    // Stacked boxes: lowest anchored box wins.
+    const stacked =
+        \\Would you like to make the following edits?
+        \\› 1. Yes, proceed
+        \\enter to submit | esc to cancel
+        \\Would you like to send input to terminal 1?
+        \\› 1. Yes, proceed
+        \\enter to submit | esc to cancel
+    ;
+    try testing.expectEqualStrings("Would you like to send input to", approvalAutoAskFor(&all, "codex", stacked).?.contains);
+
+    // Per-entry validation: bad key or short contains drops only that entry.
+    const mixed = try shippedSays(aa, "mixed",
+        \\{
+        \\  "key": "mixed",
+        \\  "name": "Mixed",
+        \\  "screen_says": {
+        \\    "auto_answers": [
+        \\      {"contains": "short", "option": "1. Allow", "keys": ["enter"], "description": "too short"},
+        \\      {"contains": "Allow this action?", "option": "1. Allow", "keys": ["a"], "description": "plain text key"},
+        \\      {"contains": "Allow this action?", "option": "1. Allow", "keys": ["enter"], "description": "valid"}
+        \\    ]
+        \\  }
+        \\}
+    );
+    try testing.expectEqual(@as(usize, 1), mixed.screen_says.auto_answers.len);
+    try testing.expectEqualStrings("valid", mixed.screen_says.auto_answers[0].description);
 }

@@ -1272,6 +1272,29 @@ test "official: every reason sentence is read back as the sentence it is" {
     try testing.expect(classify("") == null);
 }
 
+test "3798: shipped polter-supervisor defaults codex_mcp_auto_approve on and honors explicit false" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const defaults = try effective(aa, &sources, .absent);
+    const shipped_sup = for (defaults) |r| {
+        if (std.mem.eql(u8, r.key, "polter-supervisor")) break r;
+    } else return error.MissingSupervisor;
+    try testing.expect(shipped_sup.polter.supervisor);
+    try testing.expect(shipped_sup.polter.codex_mcp_auto_approve);
+
+    var opted_out = shipped_sup;
+    opted_out.polter.codex_mcp_auto_approve = false;
+    const fields = try diff(aa, shipped_sup, opted_out, &.{});
+    try testing.expectEqual(@as(usize, 1), fields.len);
+    try testing.expectEqualStrings("polter.codex_mcp_auto_approve", fields[0].path);
+    try testing.expectEqual(false, fields[0].value.flag);
+    try testing.expectEqual(true, fields[0].base.flag);
+    const applied = try apply(aa, shipped_sup, fields);
+    try testing.expect(!applied.polter.codex_mcp_auto_approve);
+}
+
 test "official: the catalog names the reason beside the sentence" {
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();

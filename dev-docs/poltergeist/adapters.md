@@ -404,11 +404,76 @@ timeout 取 3，因为 codex 把 `Interrupt` 的超时钳在 3 秒以内，而�
 `fresh_clis` 给每个 CLI 标上确认方式（`fresh_assign.Confirm`）：claude-code 是 `session_start`，最多等 10 秒；codex 是 `next_turn`，打完 `/clear`
 只等 2 秒（`settle_ms`）让它把命令吃下去，然后打任务那一行，回复写 `cleared: pending`。`session_id` 变了就是清过了，terminal_list 看得到。
 
-### 9.1 总管角色的 MCP 免确认（#3697）
+### 9.1 总管角色的默认放行与 MCP 免确认（#3697、#3798）
 
-在角色库的 Polter 分区勾选 “Skip Codex MCP confirmation by default”。默认关闭，仅对
-由用户启动的 Codex 总管兑现。控制室的 `start_supervisor` 和用户从角色库启动都走
-`+launch`。RPC `role_launch` 走 worker 路径，`+launch` 不向 adapter 传这项授权。
+官方角色 `polter-supervisor` 默认开启 `polter.codex_mcp_auto_approve: true`（#3798）；
+`persona.Polter.codex_mcp_auto_approve` 结构默认值与非总管角色仍为 `false`。在角色库的
+Polter 分区仍可显式关闭该开关（写入 `official-overrides.json` 的 `{"value": false, "base": true}`），
+双宿主（macOS `RoleModels.swift`、Windows `roles.rs`）读写兼容。控制室的 `start_supervisor`
+与用户从角色库启动走 `+launch`；RPC `role_launch` 与小队 seat 走 worker 路径，`+launch` 强制
+清空该授权位，普通 worker/seat 不受影响。
+
+**codex-cli 0.179.0 启动参数与配置层边界（本机 `--help` / `--resume --help` 与二进制核验）：**
+
+| 机制 | 覆盖范围 | 不覆盖 / 边界 |
+|---|---|---|
+| `--approve-for-me` | 自动审查批准请求，固定 `workspace-write` 沙箱 | 0.179.0 help 注明 **Applies to the initial conversation only**（`codex agents` 下贯穿会话）；非总管默认仍用它 |
+| `--dangerously-bypass-approvals-and-sandbox` | 跳过命令/编辑确认并无沙箱执行（`codex` 与 `resume` 均支持） | #3798 起仅在总管且 `codex_mcp_auto_approve: true` 且未显式指定 `approval`/`sandbox`/extra 参数时作为默认启用并打印提示；旧版无此参数时回退 `--approve-for-me` 并提示 |
+| `--dangerously-bypass-hook-trust` | 跳过持久化 hook 信任检查运行启用 hooks | **不默认开启**：Polter 自身 hooks 已通过 `hooks.state` 写入 `trusted_hash`；全局跳过会执行未审查的第三方/项目 hooks |
+| `mcp_servers.<name>.default_tools_approval_mode="approve"` | 用户/profile 层已识别且启用的独立 stdio/HTTP 服务（macOS Python ≥ 3.11） | 工具级 `tools.<name>.approval_mode`、管理要求、禁用状态仍优先生效；项目独有、plugin MCP（`plugins.<id>.mcp_servers.<server>`）、内置 `codex_apps`、托管独有服务、Windows adapter（无完整 TOML 解析）均不在此注入范围内 |
+
+**自定义 launcher 透传与安全跳过（#3798）：**
+
+`src/cli/launch.zig` 不再仅因 `launcher != null` 一刀切清空 `codex_mcp_auto_approve`。当
+launcher 的命令不仅 basename 匹配 `codex`/`codex.exe`/`codex.cmd`/`codex.bat`、其 `realpath`
+与用户自身 `PATH` 上安装的对应 CLI 可执行文件同源（如 nvm 的
+`bin/codex -> ../lib/node_modules/@openai/codex/bin/codex.js` symlink），**且** `launcher.env`
+未覆盖 `PATH`、`NODE_OPTIONS`、`DYLD_*`、`LD_*` 等可劫持可执行体解析/加载的变量时，通过
+`agent_cli.writeLaunchRequestWithLauncher` 仅透传非秘密可见元数据（`command`、白名单环境变量
+`CODEX_HOME`、`args`，不透传 API key，也不把 `args` 重复拼进 `argv`）。`adapter.py` 与
+`adapter.ps1` 据此读取正确的 `CODEX_HOME` 并联合 `extra + launcher.args` 检查审批冲突与覆盖：
+单 server 覆盖仅跳过该服务并点名提示；整表替换跳过全部 MCP 注入并提示；非 `PATH` 同源、含劫持性
+环境变量或非直接二进制的 wrapper 脚本仍在 `launch.zig` 清空授权位并打印提示（如实说明：此校验
+信任用户自身 `PATH` 上的安装体）。
+
+**启动期有效授权解耦与通用插件声明式运行期确认自动放行（#3798）：**
+
+- **启动期有效授权（`launched_auto_approve`）**：`adapter.py` / `adapter.ps1` **仅当本次启动实际
+  加上了 `--dangerously-bypass-approvals-and-sandbox`**，且用户/profile/project/`-c`/launcher 配置层
+  未显式设置 `approval_policy`、`sandbox_mode` 或 `requirements`（且配置可安全解析）时才返回
+  `"auto_approve": true`；旧版回退 `--approve-for-me`、无支持旗标、显式受限参数/配置或无法解析配置一律
+  返回 `false` 并说明原因，且 Python 端在显式旗标限制下跳过 MCP 注入。
+  `+launch` 在 `expectHooks` 之后显式发送 `launched_auto_approve`（`on`/`off`）写入
+  `Bus.Agent.auto_approve`；`Bus.zig` 强制启动阶段纵深防御（必须紧跟 `hooks_expected` 且
+  `!connected && !known() && state == .idle`，并且由总管或非 agent 打开的终端发起，
+  `if (e.opened_by_agent and e.role != .supervisor) return false;`）；如实说明当前 `polter +launch`
+  与终端内普通 RPC 共用同一 socket/token，无独立 launch 专用凭证。下一轮 `hooks_expected` 重置为 `false`，
+  运行期调度**不再**从角色库重读 `codex_mcp_auto_approve`。
+- **codex-cli 0.179.0 审批状态核验（本机二进制）**：`PermissionRequest`（66 处，覆盖 exec/patch/MCP）、
+  `Action Required`（2 处，`[ ! ]` / `[ . ] Action Required` 标题）、`Approve app tool call?`（1 处）、
+  `approval_request`（38 处）。**运行期兜底只覆盖 `agent.hooks == .live and agent.state == .awaiting_approval`**
+  （不宣称覆盖无 hook 或仅标题对话；禁止仅凭可被进程控制的终端标题独立放行）+ 底部 16 行三段锚定框 +
+  `scrollback.sinceRestored`。
+- **插件声明与防漏防重放**：`plugins/<cli>/plugin.json` 的 `screen_says.auto_answers`（与仅在 agent
+  连接前生效的 `startup_says.answers` 分离）声明 `contains`（8–64 字节）、`option`（严格位于 header 下方
+  `auto_option_rows = 12` 行内的光标行标签前缀，2–64 字节）、可选 `footer`（Codex 规则锚定
+  `"esc to cancel"`，同时覆盖 `Press enter to confirm or esc to cancel` 与 `enter to submit | esc to cancel`）、
+  `keys`（1–4 个按键；用 `enter` 而非 `y`，`enter` 强锚定光标行且不会把字母敲进输入框）、`description`。
+- `App.answerApprovalPrompts` 复用 `StartupAnswers` 状态机，**以跨 matched block 折叠空白的规范化内容指纹
+  （`auto:<16-hex>`）作为 claim 身份**：窄屏换行重排保持指纹稳定；连续两个不同命令/工具弹窗各自应答一次；
+  **同文案连续问询依赖弹窗消失 `gone_ticks_to_forget`（2）拍清理**。**暂时失格**期间通过
+  `considerApprovalTick` → `poll(..., false)` 保留 claim 不重放；`session_id` 从空首次识别到值时**保留** claim，
+  仅在两个已知非空 session 变更或终端关闭时 `forget`；`approval_sessions.put` 失败（OOM）时 **fail-closed 不发键**；
+  `reloadPlugins` 保留 claim（自有拷贝）；失败有界重试（`max_tries = 3`）。
+- **双宿主 UI 边界**：macOS `RoleLibraryView.swift`（含 `Base.lproj` / `zh-Hans.lproj`）已更新开关文案
+  说明覆盖范围与显式选择边界；Windows `windows/host/src/roles.rs` 保持字段往返与序列化兼容，当前无独立 UI 开关且
+  `adapter.ps1` 仍无完整 TOML 解析（跳过 MCP `-c` 注入但已对齐默认 bypass 与 launcher 参数/冲突检查）。
+- 针对用户实拍的两类 `Would you like to run the following command?`（2 选项与 3 选项 `Yes, proceed (y)`，
+  带 `Environment: local` / `Reason:` / `$ ...` / `Press enter to confirm or esc to cancel`）：
+  `--dangerously-bypass-approvals-and-sandbox` 在引擎层原生消除命令审批与沙箱提示；若未消除且处于
+  `awaiting_approval` 状态，`auto_answers` 兜底识别光标在第 1 项并按 `enter`。
+
+以下为 #3697 原始分层与上游源码依据：
 
 Python adapter（Python ≥ 3.11）每次启动读取 `$CODEX_HOME/config.toml`（默认
 `~/.codex/config.toml`）和显式选择的新版 `--profile` 文件。对能识别且本次启用的
@@ -425,11 +490,13 @@ Codex 的配置顺序是启动参数、可信项目、选中的 profile、用户
 服务留给 Codex 自己处理：如果项目不受信，给该名字单独加审批字段会凭空造出缺
 transport 的服务器。Plugin 服务和内置 `codex_apps` 有独立的配置路径。托管或系统
 独有的服务、不能放进裸 `-c` 路径的名字也不注入。额外参数中的 MCP 表替换、显式
-服务器审批默认值以及键路径无法确定的情况保留原策略。自定义 launcher 可以改命令、
-参数和环境，这条路径会提示并跳过。普通 resume 同时用启动目录和 rollout 记录的
+服务器审批默认值以及键路径无法确定的情况保留原策略。自定义 wrapper launcher 可以改命令、
+参数和环境，会提示并跳过；直接指向 `codex` 可执行文件的 launcher 则透传可见参数与 `CODEX_HOME`
+交由 adapter 按上述规则处理。普通 resume 同时用启动目录和 rollout 记录的
 目录排查项目禁用。rollout 是本地线索，Codex 仍按线程信息、配置和用户选择决定
 最终目录。显式 `--cd` 由 Codex 优先采用；没有 `--cd` 且缺失 rollout 目录时保留
-原策略。Windows 的 PowerShell adapter 缺少完整 TOML 读取能力，会提示并跳过。
+原策略。Windows 的 PowerShell adapter 缺少完整 TOML 读取能力，MCP 自动审批会提示并跳过
+（但默认 bypass 与 launcher 参数/冲突检查已对齐）。
 [Codex resume 目录选择](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/tui/src/session_resume.rs#L31-L130)
 [Codex 配置优先级](https://learn.chatgpt.com/docs/config-file/config-basic#configuration-precedence) ·
 [配置发现与 profile 文件](https://learn.chatgpt.com/docs/config-file/config-advanced#profiles)

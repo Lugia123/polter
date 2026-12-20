@@ -646,6 +646,17 @@ first_prompts: std.AutoHashMapUnmanaged(poltergeistpkg.Bus.Id, void) = .empty,
 /// `answerStartupQuestion`.
 startup_answers: poltergeistpkg.StartupAnswers = undefined,
 
+/// Runtime approval prompts declared by a CLI's plugin
+/// (`screen_says.auto_answers`) that Polter answers once per box fingerprint
+/// for a supervisor whose launch recorded effective `auto_approve`. Shares
+/// `StartupAnswers`'s claim/retry/gate bookkeeping and owns copies of
+/// fingerprints so plugin reloads never dangle or cause duplicate key presses.
+approval_answers: poltergeistpkg.StartupAnswers = undefined,
+/// Last known `session_id` hash per terminal holding an approval claim, so a
+/// session switch (`/clear` / restart) immediately drops the old session's
+/// claim while transient eligibility jitter never forgets an active box.
+approval_sessions: std.AutoHashMapUnmanaged(poltergeistpkg.Bus.Id, u64) = .empty,
+
 /// The agents in a project's supervisor's pane that have been taken as the
 /// group's supervisor, or refused and said so (task 1795): once per agent,
 /// not at every request it makes -- and a new agent in that pane again
@@ -904,6 +915,7 @@ pub fn init(
         .owed_tells = .{ .alloc = alloc },
         .start_lines = .{ .alloc = alloc },
         .startup_answers = .{ .alloc = alloc },
+        .approval_answers = .{ .alloc = alloc },
         .poltergeist_feed = .init(alloc, global.io()),
         .file_tickets = .init(alloc, global.io()),
         .chat = .init(alloc, .{}),
@@ -1073,6 +1085,8 @@ pub fn deinit(self: *App) void {
     self.mention_retries.deinit();
     self.owed_tells.deinit();
     self.startup_answers.deinit();
+    self.approval_answers.deinit();
+    self.approval_sessions.deinit(self.alloc);
     self.start_lines.deinit();
     self.first_prompts.deinit(self.alloc);
     self.seat_judged.deinit(self.alloc);
@@ -1344,6 +1358,10 @@ pub fn tick(self: *App, rt_app: *apprt.App) !void {
             // (task 2674) -- after the state above is worked out, so what
             // this answers is a question the loop already knows is up.
             self.answerStartupQuestions(self.poltergeistElapsedMs());
+            // Runtime approval prompts declared by a CLI's plugin
+            // (`screen_says.auto_answers`), answered only for opted-in
+            // supervisor terminals once per box.
+            self.answerApprovalPrompts(self.poltergeistElapsedMs());
             // And the first prompt of a CLI that waited on the person.
             self.payFirstPrompts();
             // A fresh assignment whose clear was never confirmed.
@@ -4258,7 +4276,7 @@ fn poltergeistAgentHeard(
         .awaiting_input,
         => .only_a_change,
         // Not an agent speaking: the launcher's own two, and a file.
-        .hooks_expected, .launch_failed, .launched_for_group, .launched_with, .allowance_written, .context_reported => return,
+        .hooks_expected, .launch_failed, .launched_for_group, .launched_with, .launched_auto_approve, .allowance_written, .context_reported => return,
         // Said after every tool call, and about the turn rather than the
         // session: what this keeps (who, which session) the events above
         // have already said, and walking the groups on each tool call
@@ -10181,6 +10199,215 @@ fn answerStartupQuestions(self: *App, now_ms: u64) void {
     }
 }
 
+/// Pure eligibility check for plugin-declared runtime approval auto-answers.
+///
+/// Requires ALL four:
+///   * terminal is a supervisor (`Bus.isSupervisor`),
+///   * launch recorded effective auto-approval (`Bus.Agent.auto_approve`,
+///     never re-read from the role library and false for worker/seat/opaque
+///     launcher/explicit restricted approval or sandbox),
+///   * agent is present,
+///   * agent currently signals `awaiting_approval` (hook or declared title).
+fn approvalAutoEligible(
+    is_supervisor: bool,
+    launch_auto_approve: bool,
+    agent_present: bool,
+    awaiting_approval_signal: bool,
+) bool {
+    return is_supervisor and launch_auto_approve and agent_present and awaiting_approval_signal;
+}
+
+fn approvalAwaitingSignal(agent: *const poltergeistpkg.Bus.Agent) bool {
+    // Only a live hook `awaiting_approval` state is trusted; process-controlled
+    // terminal titles never authorize auto-pressing on their own.
+    return agent.hooks == .live and agent.state == .awaiting_approval;
+}
+
+fn approvalSessionHash(agent: *const poltergeistpkg.Bus.Agent) ?u64 {
+    const sid = agent.session_id.get() orelse return null;
+    if (sid.len == 0) return null;
+    return std.hash.Wyhash.hash(0x3798, sid);
+}
+
+/// Record the first known session for `id` (keeping any existing claim) and
+/// drop an approval claim only when moving from one known session to another.
+/// Fails with `error.OutOfMemory` if the session cannot be recorded, so the
+/// caller fails closed without pressing a key.
+fn reconcileApprovalSession(
+    alloc: Allocator,
+    answers: *poltergeistpkg.StartupAnswers,
+    sessions: *std.AutoHashMapUnmanaged(poltergeistpkg.Bus.Id, u64),
+    id: poltergeistpkg.Bus.Id,
+    sess_hash: ?u64,
+) Allocator.Error!void {
+    const s = sess_hash orelse return;
+    if (sessions.get(id)) |prev| {
+        if (prev != s) {
+            answers.forget(id);
+            _ = sessions.remove(id);
+            try sessions.put(alloc, id, s);
+        }
+        return;
+    }
+    try sessions.put(alloc, id, s);
+}
+
+/// One tick of the runtime approval state machine.
+///
+/// Called directly by `answerApprovalPrompts` and by unit tests so transient
+/// ineligibility (`poll(..., false)`) is verified by behavior rather than
+/// source inspection.
+fn considerApprovalTick(
+    answers: *poltergeistpkg.StartupAnswers,
+    sessions: *std.AutoHashMapUnmanaged(poltergeistpkg.Bus.Id, u64),
+    id: poltergeistpkg.Bus.Id,
+    eligible: bool,
+    question: ?[]const u8,
+    now_ms: u64,
+    perm: poltergeistpkg.Bus.Answer,
+    child_exited: bool,
+    person_typing: bool,
+) !poltergeistpkg.StartupAnswers.Considered {
+    if (eligible) {
+        return answers.consider(id, question, now_ms, perm, child_exited, person_typing);
+    }
+    const v_held = try answers.poll(id, question, now_ms, false);
+    if (answers.claimOf(id) == null) _ = sessions.remove(id);
+    return .{ .gate = .wait, .verdict = v_held };
+}
+
+fn approvalAutoAllowed(self: *App, id: poltergeistpkg.Bus.Id, agent: *const poltergeistpkg.Bus.Agent) bool {
+    return approvalAutoEligible(
+        self.poltergeist.isSupervisor(id),
+        agent.auto_approve,
+        self.agentPresent(id),
+        approvalAwaitingSignal(agent),
+    );
+}
+
+/// Answer runtime approval prompts declared by a CLI plugin's
+/// `screen_says.auto_answers` for supervisors with launch-time effective
+/// `auto_approve`.
+///
+/// Claims are keyed by a whitespace-normalized content fingerprint of the
+/// matched box (so consecutive distinct prompts under the same rule are each
+/// answered once; identical-text back-to-back prompts wait for
+/// `gone_ticks_to_forget` looks without the box) and are **not** forgotten on
+/// transient ineligibility -- only on box disappearance, a change between two
+/// known sessions, or terminal close.
+fn answerApprovalPrompts(self: *App, now_ms: u64) void {
+    for (self.surfaces.items) |v| {
+        const surface: *Surface = v.core();
+        const id = surface.id;
+        if (self.isChatSurface(id)) continue;
+
+        const agent = self.poltergeist.agentOf(id);
+        const sess_hash = approvalSessionHash(agent);
+        reconcileApprovalSession(self.alloc, &self.approval_answers, &self.approval_sessions, id, sess_hash) catch |err| {
+            log.warn("poltergeist: could not record session for approval prompt on 0x{x}, so nothing was pressed err={}", .{ id, err });
+            continue;
+        };
+
+        const eligible = self.approvalAutoAllowed(id, agent);
+        const has_claim = self.approval_answers.claimOf(id) != null;
+        if (!eligible and !has_claim) continue;
+
+        const cli = if (self.personas.launchOf(id)) |l| l.choice.cli else agent.cli.get() orelse continue;
+        self.ensurePlugins();
+        if (poltergeistpkg.Plugin.autoAnswersFor(self.poltergeist_says, cli) == null) continue;
+
+        const screen = poltergeistReadActive(self, self.alloc, id, 0) catch |err| {
+            log.debug("poltergeist: could not read active screen for approval auto-answer id={x} err={}", .{ id, err });
+            continue;
+        };
+        defer self.alloc.free(screen);
+        const hit = approvalAutoMatchOnScreen(self.poltergeist_says, cli, screen);
+        const question: ?[]const u8 = if (hit) |*m| m.fingerprint[0..] else null;
+
+        const perm = self.poltergeist.answer(id);
+        const decided = considerApprovalTick(
+            &self.approval_answers,
+            &self.approval_sessions,
+            id,
+            eligible,
+            question,
+            now_ms,
+            perm,
+            surface.child_exited,
+            surface.personTyping(),
+        ) catch |err| {
+            log.warn("poltergeist: could not record the approval prompt of 0x{x}, so nothing was pressed err={}", .{ id, err });
+            continue;
+        };
+
+        if (question == null and self.approval_answers.claimOf(id) == null) {
+            _ = self.approval_sessions.remove(id);
+        }
+        switch (decided.gate) {
+            .press => {},
+            .leave_it => if (hit != null) log.info(
+                "poltergeist: the approval prompt on 0x{x} is not pressed: permission={s} child_exited={} -- left for the person",
+                .{ id, perm.word(), surface.child_exited },
+            ),
+            .wait => if (hit != null and eligible) log.info(
+                "poltergeist: somebody is at 0x{x} just now, so its approval prompt was left alone this time",
+                .{id},
+            ),
+        }
+        switch (decided.verdict) {
+            .wait => continue,
+            .gave_up => {
+                log.warn(
+                    "poltergeist: the approval prompt on 0x{x} took none of the {d} keys its CLI's plugin declares; nothing more will be pressed at it",
+                    .{ id, poltergeistpkg.StartupAnswers.max_tries },
+                );
+                continue;
+            },
+            .answer => {},
+        }
+
+        const m = hit orelse continue;
+        // Fail-closed on OOM: if we cannot persist the session id for cleanup,
+        // do not press a key.
+        if (sess_hash) |s| {
+            self.approval_sessions.put(self.alloc, id, s) catch |err| {
+                self.approval_answers.failed(id);
+                log.warn("poltergeist: could not record session for approval prompt on 0x{x}, so nothing was pressed err={}", .{ id, err });
+                continue;
+            };
+        }
+        pressDeclaredKeys(
+            &self.approval_answers,
+            id,
+            m.answer.keys,
+            m.answer.description,
+            "approval prompt",
+            SurfaceStartupPresser{ .surface = surface },
+        );
+    }
+}
+
+fn approvalAutoMatchOnScreen(
+    manifests: []const poltergeistpkg.Plugin.Manifest,
+    cli: []const u8,
+    screen: []const u8,
+) ?poltergeistpkg.Plugin.ScreenSays.AutoAnswerMatch {
+    return poltergeistpkg.Plugin.approvalAutoMatchFor(
+        manifests,
+        cli,
+        scrollback.sinceRestored(screen, scrollback.boundaryWording()),
+    );
+}
+
+fn approvalAutoAskOnScreen(
+    manifests: []const poltergeistpkg.Plugin.Manifest,
+    cli: []const u8,
+    screen: []const u8,
+) ?poltergeistpkg.Plugin.ScreenSays.AutoAnswer {
+    const m = approvalAutoMatchOnScreen(manifests, cli, screen) orelse return null;
+    return m.answer;
+}
+
 /// `pressStartupKeys`'s press, at the terminal the question is on.
 const SurfaceStartupPresser = struct {
     surface: *Surface,
@@ -10212,16 +10439,27 @@ fn pressStartupKeys(
     a: poltergeistpkg.Plugin.StartupSays.Answer,
     press: anytype,
 ) void {
-    for (a.keys, 0..) |k, i| {
+    pressDeclaredKeys(answers, id, a.keys, a.description, "startup question", press);
+}
+
+fn pressDeclaredKeys(
+    answers: *poltergeistpkg.StartupAnswers,
+    id: poltergeistpkg.Bus.Id,
+    key_list: []const []const u8,
+    description: []const u8,
+    kind: []const u8,
+    press: anytype,
+) void {
+    for (key_list, 0..) |k, i| {
         const outcome = press.press(k) catch |err| {
             if (i == 0) {
                 answers.failed(id);
-                log.warn("poltergeist: could not press {s} at the startup question on 0x{x} err={}", .{ k, id, err });
+                log.warn("poltergeist: could not press {s} at the {s} on 0x{x} err={}", .{ k, kind, id, err });
             } else {
                 answers.sent(id);
                 log.warn(
-                    "poltergeist: {s} reached the startup question on 0x{x} but {s} did not, err={}; the box may still be showing and the rest is the person's",
-                    .{ a.keys[0], id, k, err },
+                    "poltergeist: {s} reached the {s} on 0x{x} but {s} did not, err={}; the box may still be showing and the rest is the person's",
+                    .{ key_list[0], kind, id, k, err },
                 );
             }
             return;
@@ -10234,17 +10472,17 @@ fn pressStartupKeys(
         if (outcome != .written) {
             if (i == 0) {
                 answers.failed(id);
-                log.warn("poltergeist: {s} did not reach the program at the startup question on 0x{x} outcome={s}", .{ k, id, @tagName(outcome) });
+                log.warn("poltergeist: {s} did not reach the program at the {s} on 0x{x} outcome={s}", .{ k, kind, id, @tagName(outcome) });
             } else {
                 answers.sent(id);
                 log.warn(
-                    "poltergeist: {s} reached the startup question on 0x{x} but {s} did not, outcome={s}; the box may still be showing and the rest is the person's",
-                    .{ a.keys[0], id, k, @tagName(outcome) },
+                    "poltergeist: {s} reached the {s} on 0x{x} but {s} did not, outcome={s}; the box may still be showing and the rest is the person's",
+                    .{ key_list[0], kind, id, k, @tagName(outcome) },
                 );
             }
             return;
         }
-        log.info("poltergeist: pressed {s} at the startup question on 0x{x} ({d}/{d}): {s}", .{ k, id, i + 1, a.keys.len, a.description });
+        log.info("poltergeist: pressed {s} at the {s} on 0x{x} ({d}/{d}): {s}", .{ k, kind, id, i + 1, key_list.len, description });
     }
     // Every key reached the program: the question is Polter's no more,
     // whatever its box goes on drawing.
@@ -21428,6 +21666,8 @@ pub fn deleteSurface(self: *App, rt_surface: *apprt.Surface) void {
             // A terminal that is given this id later is another one, and
             // another one's startup question is its own (task 2674).
             self.startup_answers.forget(poltergeistpkg.Bus.idOf(rt_surface.core()));
+            self.approval_answers.forget(poltergeistpkg.Bus.idOf(rt_surface.core()));
+            _ = self.approval_sessions.remove(poltergeistpkg.Bus.idOf(rt_surface.core()));
             self.controlRoomTouch();
             continue;
         }
@@ -23636,4 +23876,120 @@ test "3572: stop tell records only immediate submission and has no deferred retr
     const ordinary = try codeOf(alloc, "\npub fn tellSurface(");
     defer alloc.free(ordinary);
     try std.testing.expect(std.mem.indexOf(u8, ordinary, "self.owed_tells.owe(id, text)") != null);
+}
+
+test "3798: approval auto-answers require launch auth and awaiting signal, fingerprint boxes, and hold claims across jitter" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // Eligibility gate: all four must hold (supervisor + launch-time effective
+    // auto_approve + live agent + awaiting_approval hook/title signal).
+    try t.expect(approvalAutoEligible(true, true, true, true));
+    try t.expect(!approvalAutoEligible(false, true, true, true));
+    try t.expect(!approvalAutoEligible(true, false, true, true));
+    try t.expect(!approvalAutoEligible(true, true, false, true));
+    try t.expect(!approvalAutoEligible(true, true, true, false));
+
+    // Awaiting signal requires live hooks AND awaiting_approval; title alone
+    // never authorizes auto-pressing.
+    var agent: poltergeistpkg.Bus.Agent = .none;
+    try t.expect(!approvalAwaitingSignal(&agent));
+    agent.title_waits = true;
+    try t.expect(!approvalAwaitingSignal(&agent));
+    agent.state = .awaiting_approval;
+    try t.expect(!approvalAwaitingSignal(&agent));
+    agent.hooks = .live;
+    try t.expect(approvalAwaitingSignal(&agent));
+    agent.state = .in_turn;
+    try t.expect(!approvalAwaitingSignal(&agent));
+
+    // Restored history must never trigger runtime approval auto-answer.
+    const codex_says = try poltergeistpkg.Plugin.screenSaysFromJson(aa, "codex", @embedFile("plugin_codex_json"));
+    const codex: poltergeistpkg.Plugin.Manifest = .{ .key = "codex", .exec = "p", .screen_says = codex_says };
+    const manifests = [_]poltergeistpkg.Plugin.Manifest{codex};
+    const box_a =
+        \\Allow the polter MCP server to run tool "me"?
+        \\› 1. Allow   Run the tool and continue.
+        \\enter to submit | esc to cancel
+    ;
+    const box_b =
+        \\Allow the polter MCP server to run tool "group_post"?
+        \\› 1. Allow   Run the tool and continue.
+        \\enter to submit | esc to cancel
+    ;
+    var marker_buf: [256]u8 = undefined;
+    var old: std.Io.Writer.Allocating = .init(aa);
+    try old.writer.print("{s}\n{s}\n$ codex\n", .{ box_a, scrollback.boundaryLine(&marker_buf) });
+    try t.expect(approvalAutoMatchOnScreen(&manifests, "codex", old.written()) == null);
+
+    const hit_a = approvalAutoMatchOnScreen(&manifests, "codex", box_a).?;
+    const hit_b = approvalAutoMatchOnScreen(&manifests, "codex", box_b).?;
+    try t.expect(!std.mem.eql(u8, &hit_a.fingerprint, &hit_b.fingerprint));
+
+    // Behavioral test of considerApprovalTick + reconcileApprovalSession:
+    // consecutive distinct boxes answer once each; transient ineligibility
+    // holds the claim without replaying; first known session keeps the claim;
+    // changing from one known session to another drops the claim.
+    var answers: poltergeistpkg.StartupAnswers = .{ .alloc = t.allocator };
+    defer answers.deinit();
+    var sessions: std.AutoHashMapUnmanaged(poltergeistpkg.Bus.Id, u64) = .empty;
+    defer sessions.deinit(t.allocator);
+
+    const d1 = try considerApprovalTick(&answers, &sessions, 0x42, true, hit_a.fingerprint[0..], 1_000, .allowed, false, false);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Gate.press, d1.gate);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Verdict.answer, d1.verdict);
+    answers.sent(0x42);
+
+    // First session id discovered (`null` -> `sess-1`) must NOT drop the claim,
+    // AND must actually persist the session so a later switch to `sess-2` drops
+    // the old claim without any manual `sessions.put`.
+    var s1: poltergeistpkg.Bus.Agent = .none;
+    s1.session_id.set("sess-1");
+    const h1 = approvalSessionHash(&s1).?;
+    try reconcileApprovalSession(t.allocator, &answers, &sessions, 0x42, h1);
+    try t.expect(answers.claimOf(0x42) != null);
+    try t.expectEqual(@as(?u64, h1), sessions.get(0x42));
+
+    // Transient ineligibility while box_a stays up must keep the claim and
+    // must NOT replay when eligibility returns.
+    const d_jitter = try considerApprovalTick(&answers, &sessions, 0x42, false, hit_a.fingerprint[0..], 2_000, .allowed, false, false);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Verdict.wait, d_jitter.verdict);
+    try t.expect(answers.claimOf(0x42) != null);
+    const d_after_jitter = try considerApprovalTick(&answers, &sessions, 0x42, true, hit_a.fingerprint[0..], 3_000, .allowed, false, false);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Verdict.wait, d_after_jitter.verdict);
+
+    // Second distinct prompt under the exact same rule answers once too.
+    const d2 = try considerApprovalTick(&answers, &sessions, 0x42, true, hit_b.fingerprint[0..], 4_000, .allowed, false, false);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Gate.press, d2.gate);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Verdict.answer, d2.verdict);
+    answers.sent(0x42);
+
+    // Unknown session hash keeps the claim; known session change drops it.
+    var s_empty: poltergeistpkg.Bus.Agent = .none;
+    try t.expect(approvalSessionHash(&s_empty) == null);
+    try reconcileApprovalSession(t.allocator, &answers, &sessions, 0x42, null);
+    try t.expect(answers.claimOf(0x42) != null);
+    var s2: poltergeistpkg.Bus.Agent = .none;
+    s2.session_id.set("sess-2");
+    const h2 = approvalSessionHash(&s2).?;
+    try reconcileApprovalSession(t.allocator, &answers, &sessions, 0x42, h2);
+    try t.expect(answers.claimOf(0x42) == null);
+    try t.expectEqual(@as(?u64, h2), sessions.get(0x42));
+
+    // Gate blocks shielded / off / typing without spending tries.
+    const d_shield = try considerApprovalTick(&answers, &sessions, 0x43, true, hit_a.fingerprint[0..], 1_000, .shielded, false, false);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Gate.leave_it, d_shield.gate);
+    try t.expect(answers.claimOf(0x43) == null);
+    const d_off = try considerApprovalTick(&answers, &sessions, 0x43, true, hit_a.fingerprint[0..], 1_000, .off, false, false);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Gate.leave_it, d_off.gate);
+    try t.expect(answers.claimOf(0x43) == null);
+    const d_typing = try considerApprovalTick(&answers, &sessions, 0x43, true, hit_a.fingerprint[0..], 1_000, .allowed, false, true);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Gate.wait, d_typing.gate);
+    try t.expect(answers.claimOf(0x43) == null);
+
+    const reload = try codeOf(t.allocator, "\npub fn reloadPlugins(");
+    defer t.allocator.free(reload);
+    try t.expect(std.mem.indexOf(u8, reload, "approval_answers") == null);
 }

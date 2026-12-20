@@ -153,12 +153,28 @@ def read_text(path, limit=256 * 1024):
         return None
 
 
-def codex_home(home):
-    """`$CODEX_HOME`, else `<home>/.codex` -- the rule Codex itself follows."""
+def codex_home(home, override=None):
+    """Launcher `CODEX_HOME`, else `$CODEX_HOME`, else `<home>/.codex`."""
+    if isinstance(override, str) and override:
+        return override
     value = os.environ.get("CODEX_HOME")
     if value:
         return value
     return os.path.join(home, ".codex")
+
+
+def launcher_info(req):
+    """Visible, non-secret launcher metadata `(args, codex_home)` from `req`."""
+    launcher = req.get("launcher")
+    if not isinstance(launcher, dict):
+        return [], None
+    raw_args = launcher.get("args")
+    args = [a for a in raw_args if isinstance(a, str)] if isinstance(raw_args, list) else []
+    env = launcher.get("env")
+    chome = env.get("CODEX_HOME") if isinstance(env, dict) else None
+    if not isinstance(chome, str) or not chome:
+        chome = None
+    return args, chome
 
 
 # --- skills ------------------------------------------------------------------
@@ -413,7 +429,8 @@ def gather(req):
     """Every item, still carrying `_path` on skills, and the notes."""
     home = req.get("home") or os.path.expanduser("~")
     cwd = req.get("cwd") or None
-    chome = codex_home(home)
+    _, launcher_home = launcher_info(req)
+    chome = codex_home(home, launcher_home)
     notes = []
     items = []
 
@@ -665,25 +682,34 @@ def flag_for(value):
     return value
 
 
-def apply_options(cli, extra, notes):
+def apply_options(cli, extra, notes, launcher_args=(), supervisor_default=False):
+    args, _ = apply_options_with_status(cli, extra, notes, launcher_args=launcher_args, supervisor_default=supervisor_default)
+    return args
+
+
+def apply_options_with_status(cli, extra, notes, launcher_args=(), supervisor_default=False, withhold_default=False):
     """The flags the role's `cli.options` stand for, in the order they go on
     the command line.
 
     **`approval` is one answer at a time** (task 2679), decided in this
     order -- and exactly one of these happens:
 
-      * the extra arguments say anything about approvals or sandboxes: the
-        role's words on the command line win. Nothing is added, and a picked
-        value is left out with a note -- **so the drop-down and the command
-        line never say different things without the note saying so**;
+      * the extra arguments (or visible launcher arguments) say anything about
+        approvals or sandboxes: the role's words on the command line win.
+        Nothing is added, and a picked value is left out with a note -- **so
+        the drop-down and the command line never say different things without
+        the note saying so**;
       * else the role picked one: its own flag goes on. A legacy role's
         `on-request` / `never` is a value like any other, so such a role
         reads back and runs as what it is written as, instead of being shown
         as the default it never chose;
-      * else Polter's default, `--approve-for-me` -- automatic review in the
-        workspace-write sandbox, which is what an unattended role wants. A
-        Codex whose `--help` does not list it gets nothing, with a note, so
-        an older Codex runs exactly as it did.
+      * else for a Codex supervisor with `codex_mcp_auto_approve` enabled
+        (`supervisor_default=True`), default to
+        `--dangerously-bypass-approvals-and-sandbox` when this Codex lists it
+        (falling back to `--approve-for-me` with a note on older Codex).
+        Non-supervisor roles, workers and seats stay on `--approve-for-me`.
+        `--dangerously-bypass-hook-trust` is never added by default because
+        Polter's own hooks already carry `trusted_hash` in `hooks.state`.
 
     **A sandbox takes effect only beside a manual policy.** Measured:
     `--approve-for-me` is the workspace-write sandbox and the bypass runs
@@ -698,17 +724,19 @@ def apply_options(cli, extra, notes):
     offered = {o["key"]: o for o in launch_options(codex_help())}
     args = []
 
-    extra_flags, extra_policy, extra_sandbox = approval_answer(extra)
+    effective_extra = list(extra) + list(launcher_args)
+    extra_flags, extra_policy, extra_sandbox = approval_answer(effective_extra)
     picked_approval = picked.get("approval")
     approval = offered.get("approval")
+    approval_values = {v["value"] for v in (approval or {}).get("values", [])}
+    preferred_default = "bypass" if (supervisor_default and "bypass" in approval_values) else DEFAULT_APPROVAL
 
     # 1. What answers "who approves what", and where that answer comes from.
     # **Polter's default is a last resort, not a first word**: the role's own
-    # words -- a pick, or the extra arguments -- keep exactly what they say.
-    # A role that picked a sandbox and no approval is such a case: adding
-    # `--approve-for-me` on top would bring the workspace-write sandbox and
-    # take that sandbox away, so the default is withheld and the note says
-    # so. (The window says the same thing under the two drop-downs.)
+    # words -- a pick, or the extra/launcher arguments -- keep exactly what
+    # they say. A role that picked a sandbox and no approval is such a case:
+    # adding a default flag on top would replace or drop that sandbox, so the
+    # default is withheld and the note says so.
     said_by_extra = flag_for(extra_flags[0]) if extra_flags else (
         "--ask-for-approval" if extra_policy else ("--sandbox" if extra_sandbox else None))
     source = None
@@ -719,9 +747,20 @@ def apply_options(cli, extra, notes):
         source, effective = "role", picked_approval
     elif "sandbox" in picked:
         source = "sandbox"
+    elif withhold_default:
+        source = "withheld"
     else:
         source = "default"
-        effective = approval.get("default") if approval else None
+        if supervisor_default:
+            if "bypass" in approval_values:
+                effective = "bypass"
+                notes.append("Codex supervisor default: --dangerously-bypass-approvals-and-sandbox (skips confirmation prompts and sandboxing; hook trust is kept).")
+            else:
+                effective = approval.get("default") if approval else None
+                if effective is not None:
+                    notes.append("Codex supervisor default: --approve-for-me (--dangerously-bypass-approvals-and-sandbox is not listed by this Codex's --help).")
+        else:
+            effective = approval.get("default") if approval else None
         if effective is None:
             notes.append("No approval setting was added: this Codex does not take "
                          "--approve-for-me (its --help does not list it).")
@@ -740,7 +779,7 @@ def apply_options(cli, extra, notes):
         if picked_approval is not None:
             notes.append('Launch option "approval" left out: the extra arguments already give %s.'
                          % said_by_extra)
-        elif said_by_extra != flag_for(DEFAULT_APPROVAL):
+        elif said_by_extra != flag_for(preferred_default):
             # No default was added because the role's own arguments decide.
             # Said, so that a drop-down's answer and the command line are not
             # two different things in silence.
@@ -761,7 +800,7 @@ def apply_options(cli, extra, notes):
             notes.append('Launch option "sandbox" left out: %s brings its own sandbox.'
                          % flag_for(effective))
             continue
-        if gives_flag(extra, [o["flag"]] + o["aliases"]):
+        if gives_flag(effective_extra, [o["flag"]] + o["aliases"]):
             notes.append('Launch option "%s" left out: the extra arguments already give %s.' % (key, o["flag"]))
             continue
         hit = next((v for v in o["values"] if v["value"] == value), None)
@@ -769,7 +808,33 @@ def apply_options(cli, extra, notes):
             notes.append('Launch option %s="%s" is not a value this version takes; left out.' % (key, value))
             continue
         args += hit["args"]
-    return args
+    return args, (supervisor_default and source == "default" and effective == "bypass")
+
+
+def auto_approve_effective(cli, extra, launcher_args=(), supervisor_default=False):
+    """Whether runtime auto-approval actually took effect for this launch.
+
+    False whenever the supervisor did not opt in, or when the role's options,
+    extra args, or launcher args explicitly selected a restricted approval or
+    sandbox policy (e.g. `on-request`, `never`, `approve-for-me`, `read-only`).
+    """
+    if not supervisor_default:
+        return False
+    picked = cli.get("options")
+    if not isinstance(picked, dict):
+        picked = {}
+    effective_extra = list(extra) + list(launcher_args)
+    extra_flags, extra_policy, extra_sandbox = approval_answer(effective_extra)
+    if extra_policy or extra_sandbox:
+        return False
+    if extra_flags:
+        return extra_flags == ["bypass"]
+    picked_approval = picked.get("approval")
+    if picked_approval is not None:
+        return picked_approval == "bypass"
+    if "sandbox" in picked:
+        return False
+    return True
 
 
 def gives_flag(extra, spellings):
@@ -811,7 +876,8 @@ def session_to_resume(req, extra, notes):
         notes.append("%s is not a Codex session id; starting a new session." % session)
         return None, None
     home = req.get("home") or os.path.expanduser("~")
-    rollout = rollout_of(codex_home(home), session)
+    _, launcher_home = launcher_info(req)
+    rollout = rollout_of(codex_home(home, launcher_home), session)
     if rollout is None:
         notes.append("Session %s is not on this machine any more; starting a new session." % session)
         return None, None
@@ -904,7 +970,8 @@ def mcp_launch_layers(req, extra, notes, rollout):
                     overrides.append(parts)
 
         home = req.get("home") or os.path.expanduser("~")
-        chome = codex_home(home)
+        _, launcher_home = launcher_info(req)
+        chome = codex_home(home, launcher_home)
         if not os.path.isabs(chome):
             raise ValueError
         files = [os.path.join(chome, "config.toml")]
@@ -962,8 +1029,9 @@ def mcp_launch_layers(req, extra, notes, rollout):
         return None
 
 
-def mcp_approval_args(req, cli, extra, off_servers, notes, rollout):
-    layers = mcp_launch_layers(req, extra, notes, rollout)
+def mcp_approval_args(req, cli, extra, off_servers, notes, rollout, layers=None):
+    if layers is None:
+        layers = mcp_launch_layers(req, extra, notes, rollout)
     if layers is None:
         return []
     user, projects, overrides = layers
@@ -978,6 +1046,7 @@ def mcp_approval_args(req, cli, extra, off_servers, notes, rollout):
         for name, spec in layer.get("mcp_servers", {}).items():
             if spec.get("enabled") is False:
                 blocked.add(name)
+    overrides_skipped = set()
     for parts in overrides:
         if len(parts) == 1:
             # The whole map can replace servers. The explicit launch config
@@ -987,6 +1056,9 @@ def mcp_approval_args(req, cli, extra, off_servers, notes, rollout):
         # Leave explicit replacements and server defaults to the launcher.
         if len(parts) == 2 or parts[2] in ("enabled", "command", "url", "default_tools_approval_mode"):
             blocked.add(parts[1])
+            overrides_skipped.add(parts[1])
+    if overrides_skipped:
+        notes.append("Codex MCP auto-approval skipped for overridden server(s): %s." % ", ".join(sorted(overrides_skipped)))
 
     args = []
     for name, spec in sorted(servers.items()):
@@ -999,6 +1071,63 @@ def mcp_approval_args(req, cli, extra, off_servers, notes, rollout):
         args += ["-c", 'mcp_servers.%s.default_tools_approval_mode="approve"' % name]
     notes.append("Codex MCP auto-approval: %d user/profile server(s). Project-only, plugin, built-in and managed-only MCP are outside this override." % (len(args) // 2))
     return args
+
+
+POLICY_KEYS = ("approval_policy", "sandbox_mode", "requirements")
+
+
+def policy_override_key(extra):
+    """Return the first restricted policy/requirements key set via `-c`, or None."""
+    args = iter(extra)
+    try:
+        for arg in args:
+            if arg == "--":
+                break
+            key, sep, value = arg.partition("=")
+            if key in ("-c", "--config"):
+                value = value if sep else next(args)
+            elif key.startswith("-c") and len(key) > 2:
+                value = arg[2:]
+            else:
+                continue
+            path, psep, _ = value.partition("=")
+            path = path.strip()
+            if not psep:
+                return "config"
+            for k in POLICY_KEYS:
+                if path == k or path.startswith(k + "."):
+                    return k
+    except StopIteration:
+        return "config"
+    return None
+
+
+def config_layer_restriction(layers):
+    """Return the first policy/requirements key present in parsed TOML layers, or None."""
+    user, projects, _ = layers
+    for layer in user + projects:
+        for k in POLICY_KEYS:
+            if k in layer:
+                return k
+    return None
+
+
+def explicit_restriction_note(cli, effective_extra):
+    """Reason MCP auto-approval must be withheld due to explicit user choice, or None."""
+    picked = cli.get("options") if isinstance(cli.get("options"), dict) else {}
+    extra_flags, extra_policy, extra_sandbox = approval_answer(effective_extra)
+    if extra_policy:
+        return "Codex MCP auto-approval skipped: explicit --ask-for-approval policy was supplied."
+    if extra_sandbox:
+        return "Codex MCP auto-approval skipped: explicit --sandbox policy was supplied."
+    if extra_flags and extra_flags != ["bypass"]:
+        return "Codex MCP auto-approval skipped: explicit %s was supplied." % flag_for(extra_flags[0])
+    picked_approval = picked.get("approval")
+    if picked_approval is not None and picked_approval != "bypass":
+        return "Codex MCP auto-approval skipped: explicit approval=%s was selected." % picked_approval
+    if "sandbox" in picked and picked_approval != "bypass":
+        return "Codex MCP auto-approval skipped: explicit sandbox option was selected."
+    return None
 
 
 def launch(req):
@@ -1034,10 +1163,13 @@ def launch(req):
             off[item["kind"]] += 1
 
     extra = [a for a in (cli.get("args") or []) if isinstance(a, str)]
+    launcher_args, _ = launcher_info(req)
+    effective_extra = extra + launcher_args
+    auto_approve = role.get("codex_mcp_auto_approve") is True
 
-    # Two answers to "who approves what" in the role's own words are refused
-    # before anything is built (task 2679): see `approval_clash`.
-    clash = approval_clash(extra)
+    # Two answers to "who approves what" in the role's/launcher's own words
+    # are refused before anything is built (task 2679): see `approval_clash`.
+    clash = approval_clash(effective_extra)
     if clash is not None:
         raise Refused(clash)
 
@@ -1057,11 +1189,44 @@ def launch(req):
         opts += ["-c", "developer_instructions=" + toml_string(instructions)]
     hooks = hook_args(req, notes)
     opts += hooks
-    opts += apply_options(cli, extra, notes)
-
-    session, rollout = session_to_resume(req, extra, notes)
-    if role.get("codex_mcp_auto_approve") is True:
-        opts += mcp_approval_args(req, cli, extra, off_servers, notes, rollout)
+    session, rollout = session_to_resume(req, effective_extra, notes)
+    layers = None
+    allow_supervisor_default = auto_approve
+    withhold_default = False
+    if auto_approve:
+        restriction = explicit_restriction_note(cli, effective_extra)
+        if restriction is None:
+            pol_key = policy_override_key(effective_extra)
+            if pol_key is not None:
+                restriction = "Codex approval bypass and MCP auto-approval withheld: explicit %s override was supplied." % pol_key
+        if restriction is not None:
+            allow_supervisor_default = False
+            withhold_default = True
+            notes.append(restriction)
+        else:
+            layers = mcp_launch_layers(req, effective_extra, notes, rollout)
+            if layers is None:
+                allow_supervisor_default = False
+                withhold_default = True
+                notes.append("Codex approval bypass and MCP auto-approval withheld: local config could not be resolved safely.")
+            else:
+                cfg_key = config_layer_restriction(layers)
+                if cfg_key is not None:
+                    allow_supervisor_default = False
+                    withhold_default = True
+                    notes.append("Codex approval bypass and MCP auto-approval withheld: explicit %s is set in config." % cfg_key)
+    opt_args, applied_bypass = apply_options_with_status(
+        cli, extra, notes, launcher_args=launcher_args,
+        supervisor_default=allow_supervisor_default, withhold_default=withhold_default)
+    opts += opt_args
+    # Only report `auto_approve: true` when the supervisor bypass flag was
+    # actually added by this launch -- never on legacy fallback, missing flags,
+    # explicit restricted choices or config-layer restrictions.
+    effective_auto_approve = (
+        allow_supervisor_default and applied_bypass
+        and auto_approve_effective(cli, extra, launcher_args=launcher_args, supervisor_default=allow_supervisor_default))
+    if allow_supervisor_default and layers is not None:
+        opts += mcp_approval_args(req, cli, effective_extra, off_servers, notes, rollout, layers=layers)
     # **Always in its own process** (task 1667). Codex 0.163 signed in to a
     # ChatGPT account otherwise runs the session in the shared app-server
     # daemon, and then everything Polter relies on belongs to the daemon:
@@ -1100,6 +1265,8 @@ def launch(req):
         # Codex says SessionStart with the first turn, not when it starts
         # (task 1668), so silence before then is not a missing hook.
         answer["hooks_heard"] = "first_turn"
+    if effective_auto_approve:
+        answer["auto_approve"] = True
     return answer
 
 

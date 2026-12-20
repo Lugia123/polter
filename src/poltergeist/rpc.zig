@@ -10118,7 +10118,7 @@ pub fn showsAnAgent(req: Request) bool {
         // does not compile until somebody has said whether hearing it
         // means an agent is there.
         .agent_event => |ev| switch (ev.event) {
-            .hooks_expected, .launch_failed, .launched_for_group, .launched_with => false,
+            .hooks_expected, .launch_failed, .launched_for_group, .launched_with, .launched_auto_approve => false,
             .session_started,
             .turn_started,
             .turn_resumed,
@@ -21551,7 +21551,7 @@ test "launched standing: only the launcher's own word is not an agent" {
     for (std.enums.values(AgentEvent.Kind)) |kind| {
         const shows = showsAnAgent(.{ .agent_event = hookEvent(kind) });
         // The three a launcher sends for itself are the three that are not.
-        try testing.expectEqual(kind != .hooks_expected and kind != .launch_failed and kind != .launched_for_group and kind != .launched_with, shows);
+        try testing.expectEqual(kind != .hooks_expected and kind != .launch_failed and kind != .launched_for_group and kind != .launched_with and kind != .launched_auto_approve, shows);
     }
     try testing.expect(showsAnAgent(.me));
     try testing.expect(showsAnAgent(.terminal_list));
@@ -24760,7 +24760,7 @@ test "ControlRoom resume: the host hears what an agent's hooks said, after the b
     // there is what the host does next.
     try testing.expectEqualStrings("s-9", b.agentOf(worker).session_id.get().?);
 
-    for ([_]AgentEvent.Kind{ .hooks_expected, .launch_failed, .launched_for_group, .launched_with }) |kind| {
+    for ([_]AgentEvent.Kind{ .hooks_expected, .launch_failed, .launched_for_group, .launched_with, .launched_auto_approve }) |kind| {
         fake.heard = null;
         _ = try dispatch(testing.allocator, &b, fake.host(), term(worker), .{ .agent_event = hookEvent(kind) });
         try testing.expect(fake.heard == null);
