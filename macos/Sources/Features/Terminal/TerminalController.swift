@@ -56,6 +56,9 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     /// re-showing a tab/window that was already closed.
     private var pendingInitialPresentation: DispatchWorkItem?
 
+    // AppKit may not report the tab group consistently until the next event loop.
+    private var isPresentingNewTab = false
+
     /// This is set to false by init if the window managed by this controller should not be restorable.
     /// For example, terminals executing custom scripts are not restorable.
     private var restorable: Bool = true
@@ -464,6 +467,36 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         return c
     }
 
+    /// A newly loaded window can still have a frame on the launch display.
+    /// Seed it from the visible tab before AppKit joins the two windows, even
+    /// when the insertion anchor is an inactive tab at the end of the group.
+    private static func attachNewTab(
+        _ window: NSWindow,
+        to anchor: NSWindow,
+        ordered: NSWindow.OrderingMode,
+        groupFrame: NSRect?
+    ) -> Bool {
+        let originalFrame = window.frame
+        if let groupFrame {
+            window.setFrame(groupFrame, display: false)
+        }
+        let attached = anchor.addTabbedWindowSafely(window, ordered: ordered)
+        if let groupFrame {
+            // AppKit can choose the insertion anchor's old frame during attachment.
+            let frame = attached ? groupFrame : originalFrame
+            if window.frame != frame {
+                window.setFrame(frame, display: attached)
+            }
+        }
+        return attached
+    }
+
+    private static func newTabGroupFrame(_ parent: NSWindow) -> NSRect? {
+        let visibleWindow = parent.tabGroup?.selectedWindow ?? parent
+        guard !visibleWindow.styleMask.contains(.fullScreen) else { return nil }
+        return visibleWindow.frame
+    }
+
     /// A tab holding an existing split tree, beside `neighbor` in its tab
     /// group -- before it for `.below`, after it for `.above` -- and in
     /// front (a pane let go in a gap of a tab strip, task 1557). Undo closes
@@ -475,6 +508,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         ordered: NSWindow.OrderingMode,
         inheritBackgroundOpacity: Bool? = nil
     ) -> TerminalController {
+        let groupFrame = newTabGroupFrame(neighbor)
         let c = TerminalController.init(ghostty, withSurfaceTree: tree)
         if let inheritBackgroundOpacity {
             c.isBackgroundOpaque = inheritBackgroundOpacity
@@ -486,11 +520,17 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             if let group = neighbor.tabGroup, group.windows.contains(window) {
                 group.removeWindow(window)
             }
-            if window.tabbingMode != .disallowed, neighbor.addTabbedWindowSafely(window, ordered: ordered) {
+            if window.tabbingMode != .disallowed,
+               attachNewTab(window, to: neighbor, ordered: ordered, groupFrame: groupFrame) {
+                c.isPresentingNewTab = true
                 neighbor.tabGroup?.selectedWindow = window
             }
         }
         c.showWindowSafely(self)
+        if c.isPresentingNewTab, let window = c.window, let groupFrame, window.frame != groupFrame {
+            window.setFrame(groupFrame, display: true)
+        }
+        c.isPresentingNewTab = false
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
             c.relabelTabs()
         }
@@ -538,6 +578,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         }
 
         // Create a new window and add it to the parent
+        let groupFrame = newTabGroupFrame(parent)
         let controller = TerminalController.init(ghostty, withBaseConfig: baseConfig)
         controller.isBackgroundOpaque = parentController.isBackgroundOpaque
         guard let window = controller.window else { return controller }
@@ -559,22 +600,22 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         }
 
         // If we don't allow tabs then we create a new window instead.
+        var tabCreated = false
         if window.tabbingMode != .disallowed {
-            let tabCreated: Bool
             // Add the window to the tab group and show it.
             switch ghostty.config.windowNewTabPosition {
             case "end":
                 // If we already have a tab group and we want the new tab to open at the end,
                 // then we use the last window in the tab group as the parent.
                 if let last = parent.tabGroup?.windows.last {
-                    tabCreated = last.addTabbedWindowSafely(window, ordered: .above)
+                    tabCreated = attachNewTab(window, to: last, ordered: .above, groupFrame: groupFrame)
                 } else {
                     fallthrough
                 }
 
             case "current": fallthrough
             default:
-                tabCreated = parent.addTabbedWindowSafely(window, ordered: .above)
+                tabCreated = attachNewTab(window, to: parent, ordered: .above, groupFrame: groupFrame)
             }
             if tabCreated && !inFront {
                 // **A tab, and nothing brought in front** (`ControlRoomRules.newTab`):
@@ -600,7 +641,12 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         // so this must cross the Objective-C exception bridge.
         // We don't need to dispatch this because `tabbingMode = .disallowed`
         // for HiddenTitlebarTerminalWindow.
+        controller.isPresentingNewTab = tabCreated
         controller.showWindowSafely(self)
+        if tabCreated, let groupFrame, window.frame != groupFrame {
+            window.setFrame(groupFrame, display: true)
+        }
+        controller.isPresentingNewTab = false
 
         // Windows with `macos-titlebar-style = hidden` create new windows when the
         // new tab binding is pressed, we should cascade those windows as well.
@@ -610,7 +656,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         // next-event-loop-tick logic that Cocoa is doing that we need to be after.
         controller.scheduleInitialPresentation {
             // Only cascade if we aren't fullscreen and are alone in the tab group.
-            if !window.styleMask.contains(.fullScreen) &&
+            if !tabCreated && !window.styleMask.contains(.fullScreen) &&
                 window.tabGroup?.windows.count ?? 1 == 1 {
                 let hasFixedPos = controller.derivedConfig.windowPositionX != nil && controller.derivedConfig.windowPositionY != nil
                 Self.applyCascade(to: window, hasFixedPos: hasFixedPos)
@@ -1321,7 +1367,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         // had just dragged to another display back to where some other
         // window had been (task 1618). The group has already given the tab
         // its frame; nothing here changes it.
-        if isTabbedBesideOthers {
+        if isPresentingNewTab || isTabbedBesideOthers {
             super.showWindow(sender)
             syncAppearance()
             return

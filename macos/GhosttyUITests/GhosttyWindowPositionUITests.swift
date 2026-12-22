@@ -174,6 +174,78 @@ final class GhosttyWindowPositionUITests: GhosttyCustomConfigCase {
          XCTAssertEqual(windowFrame2.height, rightFrame.height, accuracy: 5, "New window should use size from config")
     }
 
+    // MARK: - Tab groups moved between displays
+
+    @MainActor func testNewTabsStayOnMovedDisplayCurrent() async throws {
+        try await runMovedTabGroupTest(position: "current")
+    }
+
+    @MainActor func testNewTabsStayOnMovedDisplayEnd() async throws {
+        try await runMovedTabGroupTest(position: "end")
+    }
+
+    @MainActor private func runMovedTabGroupTest(position: String) async throws {
+        let screens = NSScreen.screens
+        try XCTSkipUnless(screens.count >= 2, "Requires two displays")
+        let primary = screens[0]
+        let other = screens[1]
+        try updateConfig(
+            """
+            macos-titlebar-style = native
+            window-new-tab-position = \(position)
+            window-width = 60
+            window-height = 20
+            title = "GhosttyWindowPositionUITests"
+            """
+        )
+        let app = try ghosttyApplication()
+        app.launchEnvironment["GHOSTTY_CLEAR_USER_DEFAULTS"] = "YES"
+        app.launch()
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 5))
+
+        // XCTest frames use the top-left of the primary display as their origin.
+        func moveWindow(to screen: NSScreen) async throws {
+            let frame = window.frame
+            let top = primary.frame.maxY - screen.visibleFrame.maxY
+            let source = window.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: frame.width / 2, dy: 12))
+            let destination = source.withOffset(CGVector(
+                dx: screen.visibleFrame.midX - frame.midX,
+                dy: top + 80 - frame.minY))
+            source.press(forDuration: 0.2, thenDragTo: destination)
+            try await Task.sleep(for: .seconds(0.5))
+            let moved = window.frame
+            let visible = CGRect(x: screen.visibleFrame.minX, y: top,
+                                 width: screen.visibleFrame.width, height: screen.visibleFrame.height)
+            XCTAssertTrue(visible.contains(CGPoint(x: moved.midX, y: moved.midY)), "Window did not move to display")
+        }
+
+        try await moveWindow(to: other)
+        // In end mode, leave an inactive insertion anchor from the original display.
+        let existingTabs = position == "end" ? 2 : 1
+        if existingTabs == 2 {
+            window.groups["Terminal pane"].typeKey("t", modifierFlags: .command)
+            XCTAssertTrue(app.wait(for: \.tabs.count, toEqual: 2, timeout: 5))
+            window.tabs.firstMatch.click()
+        }
+        try await moveWindow(to: primary)
+        let expected = window.frame
+
+        for count in (existingTabs + 1)...(existingTabs + 3) {
+            if count > 2 { window.tabs.firstMatch.click() }
+            window.groups["Terminal pane"].typeKey("t", modifierFlags: .command)
+            XCTAssertTrue(app.wait(for: \.tabs.count, toEqual: count, timeout: 5))
+            try await Task.sleep(for: .seconds(0.5))
+            let actual = window.frame
+            XCTAssertEqual(actual.minX, expected.minX, accuracy: 2, "Tab \(count) changed x")
+            XCTAssertEqual(actual.minY, expected.minY, accuracy: 2, "Tab \(count) changed y")
+            XCTAssertEqual(actual.width, expected.width, accuracy: 2, "Tab \(count) changed width")
+            XCTAssertEqual(actual.height, expected.height, accuracy: 2, "Tab \(count) changed height")
+        }
+    }
+
     // MARK: - Restore round-trip per titlebar style
 
     @MainActor func testRestoredNative() throws { try runRestoreTest(titlebarStyle: "native") }
