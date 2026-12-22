@@ -315,6 +315,49 @@ extension ControlRoomWorkdirs {
     }
 }
 
+// The model owns these choices for the lifetime of the control room.
+extension ControlRoomWorkdirs {
+    struct ScrollRestore {
+        var target: CGFloat?
+
+        /// A short document can clamp a requested scroll. Until the target is
+        /// reached, the observed offset must not replace the remembered one.
+        mutating func observed(_ offset: CGFloat) -> CGFloat? {
+            if let target, abs(offset - target) > 1 { return nil }
+            target = nil
+            return offset
+        }
+    }
+
+    struct ExplorerMemory {
+        struct State {
+            var tree = Tree()
+            var openDirectories: Set<String> = []
+            private var scrolls: [Set<String>: CGFloat] = [:]
+            private var selections: [Set<String>: String] = [:]
+
+            func scroll(for roots: Set<String>) -> CGFloat { scrolls[roots] ?? 0 }
+
+            mutating func rememberScroll(_ y: CGFloat, for roots: Set<String>) {
+                scrolls[roots] = y
+            }
+
+            func selected(for roots: Set<String>) -> String? { selections[roots] }
+
+            mutating func rememberSelection(_ path: String?, for roots: Set<String>) {
+                selections[roots] = path
+            }
+        }
+
+        private var groups: [String: State] = [:]
+
+        subscript(group: String) -> State {
+            get { groups[group] ?? State() }
+            set { groups[group] = newValue }
+        }
+    }
+}
+
 // MARK: - What the left-hand column is showing
 
 extension ControlRoomWorkdirs {
@@ -1373,6 +1416,11 @@ extension ControlRoomWorkdirs {
         /// stays. Task 3492's cross-host rule (`workdirs::Levels::retry`).
         mutating func retry(_ path: String) {
             refused[path] = nil
+        }
+
+        /// Restore only UI choices; a fresh page obtains its own tickets and levels.
+        mutating func restoreOpenDirectories(_ paths: Set<String>) {
+            open = paths
         }
 
         /// Everything that was read is gone: the group changed, or the core

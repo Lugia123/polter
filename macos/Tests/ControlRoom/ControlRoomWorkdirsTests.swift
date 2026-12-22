@@ -28,6 +28,52 @@ struct ControlRoomWorkdirsTests {
         """
     }
 
+    @Test func shortContentCannotOverwritePendingDeepScrollRestoration() {
+        var restoration = Workdirs.ScrollRestore(target: 600)
+        #expect(restoration.observed(30) == nil)
+        #expect(restoration.target == 600)
+        #expect(restoration.observed(250) == nil)
+        #expect(restoration.target == 600)
+        #expect(restoration.observed(600) == 600)
+        #expect(restoration.target == nil)
+        #expect(restoration.observed(420) == 420)
+    }
+
+    @Test func explorerMemoryRestoresTheGroupAndKeepsOtherGroupsIndependent() {
+        var memory = Workdirs.ExplorerMemory()
+        memory["first"].tree.toggle("root-a")
+        memory["first"].tree.select("/root-a/file.md")
+        memory["first"].openDirectories.insert("/root-b/folder")
+        memory["first"].rememberScroll(180, for: ["root-a", "root-b"])
+        memory["first"].rememberSelection("/root-a/file.md", for: ["root-a", "root-b"])
+        memory["first"].rememberScroll(55, for: ["root-b"])
+        memory["first"].rememberSelection("/root-b/deep.md", for: ["root-b"])
+
+        memory["second"].tree.select("/root-b/other.md")
+        memory["second"].openDirectories.insert("/root-a/other")
+        memory["second"].rememberScroll(40, for: ["root-a", "root-b"])
+
+        let restored = memory["first"]
+        #expect(!restored.tree.isOpen("root-a"))
+        #expect(restored.tree.isOpen("root-b"))
+        #expect(restored.tree.selected == "/root-a/file.md")
+        #expect(restored.openDirectories == ["/root-b/folder"])
+        #expect(restored.scroll(for: ["root-a", "root-b"]) == 180)
+        #expect(restored.scroll(for: ["root-b"]) == 55)
+        #expect(restored.selected(for: ["root-a", "root-b"]) == "/root-a/file.md")
+        #expect(restored.selected(for: ["root-b"]) == "/root-b/deep.md")
+        #expect(memory["second"].tree.selected == "/root-b/other.md")
+        #expect(memory["second"].openDirectories == ["/root-a/other"])
+        #expect(memory["second"].scroll(for: ["root-a", "root-b"]) == 40)
+        #expect(memory["new"].tree.selected == nil)
+        #expect(memory["new"].scroll(for: ["root-a"]) == 0)
+
+        var levels = Workdirs.Levels()
+        levels.restoreOpenDirectories(restored.openDirectories)
+        #expect(levels.isOpen("/root-b/folder"))
+        #expect(!levels.isOpen("/root-a/other"))
+    }
+
     // MARK: The request
 
     @Test func theRequestAsksForTheWorkdirsPageOfOneGroup() {

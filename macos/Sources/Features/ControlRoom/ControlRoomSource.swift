@@ -94,6 +94,7 @@ final class ControlRoomModel: ObservableObject {
     @Published private(set) var selection: String?
     /// The working directories of the selected group (task 2634, #2140 M2).
     @Published var workdirs: ControlRoomWorkdirs.Answer?
+    var workdirsExplorerMemory = ControlRoomWorkdirs.ExplorerMemory()
     /// Refresh the working directories for the currently selected group.
     var onRefreshWorkdirs: () -> Void = {}
     func refreshWorkdirs() {

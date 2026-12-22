@@ -75,6 +75,9 @@ struct ControlRoomWorkdirsPage: View {
     /// has to walk, so the tree is lazy (the supervisor's scope for task
     /// 2670: 文件树按目录懒加载).
     @State private var levels = Levels()
+    @State private var treeScroller = ControlRoomScroller()
+    @State private var restored = false
+    @State private var activeRootIDs: Set<String>?
     /// The search field's text, and the walk it is running.
     @State private var query = ""
     @State private var search = Search(roots: [], query: "")
@@ -227,8 +230,16 @@ struct ControlRoomWorkdirsPage: View {
         .coordinateSpace(name: Self.pageSpace)
         .background(theme.terminalBackground.color)
         .onAppear {
+            let memory = model.workdirsExplorerMemory[group]
+            tree = memory.tree
+            levels.restoreOpenDirectories(memory.openDirectories)
+            restored = true
+            if ready {
+                restoreRootSelection()
+                searchRootIdentity = ControlRoomWorkdirs.Roots(group: group, dirs: dirs)
+                readOpenDirectories()
+            }
             model.refreshWorkdirs()
-            readOpenDirectories()
             registerLeaveGuard()
             // **A walk stopped by leaving the page is carried on when it
             // comes back**, under a new generation: `onDisappear` ticked the
@@ -258,7 +269,7 @@ struct ControlRoomWorkdirsPage: View {
             // minted for the group that was left. `Answer` carries the group
             // it was worked out for, so listening to the answer as a whole
             // fires on the group whether or not the directories differ.
-            guard ready else { return }
+            guard restored, ready else { return }
             // ⚠️ **And the second guard is the roots** (task 2808). The
             // answer changes whenever *anything* in it does, and what moves
             // without a root changing is real: each row carries its
@@ -274,59 +285,60 @@ struct ControlRoomWorkdirsPage: View {
             let now = ControlRoomWorkdirs.Roots(group: group, dirs: dirs)
             guard now != searchRootIdentity else { return }
             searchRootIdentity = now
-            // Nothing that can fold or unfold a root is called here: the
-            // roots' open/shut state is `Tree`'s and only a click changes it
-            // (the supervisor's rule for this page is 不做任何自动折叠).
-            // What a root that is open needs is its level read, and a root
-            // that was open in the group just left is not open here.
-            tree.keep(only: ids)
+            // Keep the group's choices even if a root temporarily disappears.
+            // Fresh levels and tickets are obtained for the current answer.
+            restoreRootSelection()
+            let opened = levels.open
             levels.forget()
+            levels.restoreOpenDirectories(opened)
             readOpenDirectories()
             restartSearch()
         }
-        .onChange(of: group) { _ in
-            // **A pure reset of what is no longer this group's, and nothing
-            // else.** The roots of the group in front are not known yet --
-            // `model.workdirs` still holds the old answer and `dirs` is empty
-            // until it says otherwise -- so nothing here reads a directory,
-            // mints a ticket for one, or starts a walk: that is the handler
-            // above, which runs when the matching answer lands.
-            //
-            // ⚠️ **`guard !ready` is what keeps the two handlers from
-            // fighting.** Both can run in one turn (a new group and its
-            // answer can arrive together), and in *either* order this leaves
-            // the page set up exactly once: if the answer landed first, it
-            // has already reset and restarted, and this must not wipe it; if
-            // this ran first, the answer's handler has not yet, and this is
-            // the reset it will build on. Which one ran first is therefore
-            // not a thing the page's behaviour depends on.
-            guard !ready else { return }
-            refusal = nil
-            // **The roots go too**, so that the answer's handler starts the
-            // walk even if the group is switched back before an answer for
-            // the one in between ever landed: without this the roots still
-            // in hand would match the old group's and the walk would not be
-            // started for a page whose search was just emptied.
-            searchRootIdentity = nil
-            levels.forget()
-            search = Search(roots: [], query: "")
-            generation &+= 1
+        .onChange(of: tree) { _ in
+            guard restored else { return }
+            model.workdirsExplorerMemory[group].tree = tree
+            if let activeRootIDs {
+                model.workdirsExplorerMemory[group].rememberSelection(tree.selected, for: activeRootIDs)
+            }
+        }
+        .onChange(of: levels.open) { _ in
+            guard restored else { return }
+            model.workdirsExplorerMemory[group].openDirectories = levels.open
         }
         // **Leaving the page stops the walk.** A round is a closure the main
         // queue will run later, and a page nobody is looking at must not go
         // on reading directories -- nor write its results back over the
         // search the next visit starts.
         .onDisappear {
+            if restored {
+                model.workdirsExplorerMemory[group].tree = tree
+                if let activeRootIDs {
+                    model.workdirsExplorerMemory[group].rememberSelection(tree.selected, for: activeRootIDs)
+                }
+                model.workdirsExplorerMemory[group].openDirectories = levels.open
+            }
             generation &+= 1
             clearLeaveGuard()
         }
     }
 
+    /// The explorer has one scroll view and one selected row. Remember those
+    /// against the set of roots that view actually displayed, so a temporary
+    /// switch to another workdir in the same group cannot overwrite them.
+    private func restoreRootSelection() {
+        let roots = Set(ids)
+        guard activeRootIDs != roots else { return }
+        if let activeRootIDs {
+            model.workdirsExplorerMemory[group].rememberSelection(tree.selected, for: activeRootIDs)
+        }
+        tree.select(model.workdirsExplorerMemory[group].selected(for: roots))
+        activeRootIDs = roots
+    }
+
     /// **The group and the page can change under this page, and either
     /// destroys its one live page** (task 3492). The guard the tab strip
     /// uses is registered with the model, which calls it before it changes
-    /// either; the group is read at the moment of the ask and not captured,
-    /// because this page's identity survives a change of group.
+    /// either; the group is read at the moment of the ask.
     private func registerLeaveGuard() {
         let token = UUID()
         leaveToken = token
@@ -841,7 +853,7 @@ struct ControlRoomWorkdirsPage: View {
                 link: dirs.isEmpty ? nil : (Tile.collapseAll, { tree.collapseAll(ids) }),
                 showsRefresh: true)
 
-            if !dirs.isEmpty {
+            if restored, let roots = activeRootIDs, roots == Set(ids), !dirs.isEmpty {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(dirs.enumerated()), id: \.element.id) { i, dir in
@@ -851,7 +863,14 @@ struct ControlRoomWorkdirsPage: View {
                     .padding(.horizontal, Tile.bodyPadX)
                     .padding(.top, Tile.bodyPadY)
                     .padding(.bottom, Tile.rootsPadBottom)
+                    .background(ControlRoomScrollReader(
+                        scroller: treeScroller,
+                        restore: model.workdirsExplorerMemory[group].scroll(for: roots)
+                    ) { y in
+                        model.workdirsExplorerMemory[group].rememberScroll(y, for: roots)
+                    })
                 }
+                .id(roots)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 // ⚠️ **Two different facts, two different lines.** Waiting for
