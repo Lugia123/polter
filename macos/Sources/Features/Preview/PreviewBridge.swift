@@ -284,7 +284,7 @@ extension PreviewBridge: WebViewShell.Page {
             return ok;
           }),
           // -> {dark, colours, size, radius}
-          look: () => post("look"),
+          look: (options) => post("look", options),
           // ({fullText, baseVersion}) -> what the core would write. **Not a write.**
           propose: (fullText, baseVersion) =>
             post("propose", { fullText: fullText, baseVersion: baseVersion }),
@@ -404,7 +404,7 @@ extension PreviewBridge: WKScriptMessageHandlerWithReply {
         // windows get them, so a preview and the window around it do not
         // disagree about a colour.
         case .look:
-            return .success(PreviewRoutes.look(
+            var look = PreviewRoutes.look(
                 dark: NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua,
                 // Never below the menu font: the rule the whole app holds to,
                 // and the reason this is asked of the system rather than
@@ -414,7 +414,15 @@ extension PreviewBridge: WKScriptMessageHandlerWithReply {
                     "ui": NSFont.systemFont(ofSize: ControlRoomLook.Font.body).fontName,
                     "mono": NSFont.monospacedSystemFont(
                         ofSize: ControlRoomLook.Font.body, weight: .regular).fontName,
-                ]))
+                ])
+            if pluginPage?.key == "view-markdown" {
+                let key = "preview.markdown.outlineVisible"
+                if let visible = argument["markdownOutlineVisible"] as? Bool {
+                    UserDefaults.standard.set(visible, forKey: key)
+                }
+                look["markdownOutlineVisible"] = UserDefaults.standard.object(forKey: key) as? Bool ?? true
+            }
+            return .success(look)
 
         // **Not a write.** The text goes to the core, which works out what
         // would be written; `files_commit` is a separate call, made only once
