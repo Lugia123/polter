@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Polter Web Debugger P0</title>
+  <style>
+    body { width: 320px; margin: 16px; font: 14px/1.5 system-ui, sans-serif; }
+    h1 { font-size: 16px; }
+    button { margin: 0 4px 6px 0; }
+    img { max-width: 100%; }
+    #status { overflow-wrap: anywhere; }
+  </style>
+  <script src="popup.js" defer></script>
+</head>
+<body>
+  <h1>Polter Web Debugger P0</h1>
+  <p>仅调试 <code>http://127.0.0.1:18765/</code> 的当前普通标签页。每次授权只允许一次保存。发送报告会把请求编号、错误码、按钮数和断点结果交给本机宿主。截图可在此预览。</p>
+  <button id="grant" disabled>授权并开始调试</button>
+  <button id="revoke" disabled>停止并撤销授权</button>
+  <div>
+    <button id="dom" disabled>统计按钮</button>
+    <button id="screenshot" disabled>预览截图</button>
+    <button id="report" disabled>发送本机报告</button>
+  </div>
+  <p id="evidence"></p>
+  <p id="status" role="status"></p>
+  <img id="preview" alt="当前实验标签页截图" hidden>
+</body>
+</html>
