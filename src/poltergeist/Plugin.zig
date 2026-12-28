@@ -2090,6 +2090,25 @@ pub fn load(
     io: std.Io,
     dir: []const u8,
 ) !Manifest {
+    return loadManifest(arena, io, dir, false);
+}
+
+/// A source check must distinguish an absent or invalid manifest from one
+/// the process could not read. The normal plugin inventory is best effort.
+pub fn loadCheckingSource(
+    arena: Allocator,
+    io: std.Io,
+    dir: []const u8,
+) !Manifest {
+    return loadManifest(arena, io, dir, true);
+}
+
+fn loadManifest(
+    arena: Allocator,
+    io: std.Io,
+    dir: []const u8,
+    comptime verify_source: bool,
+) !Manifest {
     const path = try std.fmt.allocPrint(arena, "{s}/plugin.json", .{dir});
 
     const bytes = std.Io.Dir.cwd().readFileAlloc(
@@ -2098,6 +2117,10 @@ pub fn load(
         arena,
         .limited(64 * 1024),
     ) catch |err| {
+        if (verify_source) switch (err) {
+            error.FileNotFound, error.IsDir, error.StreamTooLong => {},
+            else => return err,
+        };
         log.warn("plugin: could not read {s} err={}", .{ path, err });
         return error.NoManifest;
     };
@@ -2108,6 +2131,7 @@ pub fn load(
         bytes,
         .{},
     ) catch |err| {
+        if (verify_source and err == error.OutOfMemory) return err;
         log.warn("plugin: {s} will not parse err={}", .{ path, err });
         return error.BadManifest;
     };

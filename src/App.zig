@@ -6110,12 +6110,17 @@ const Installed = struct {
     /// directory, and a second derivation of "where does this plugin live"
     /// is a second answer to a question that has one.
     dir: []const u8,
+    /// The scan's verdict from the search base and its SHIPPED list.
+    origin: poltergeistpkg.Plugin.Shipped.Verdict,
+
     /// Its directory, when it is in the bundle's plugin directory and that
     /// directory's `SHIPPED` does not name it (task 1683): left over from
     /// another release. Null for a shipped plugin, for one in the user's
     /// own directory, and for any in a bundle with no list to hold it to.
     /// It is loaded all the same; `plugin_list` says so.
-    stray: ?[]const u8,
+    fn strayPath(self: Installed) ?[]const u8 {
+        return if (self.origin == .stray) self.dir else null;
+    }
 };
 
 /// Every plugin in the search path, nearest first.
@@ -6133,6 +6138,19 @@ fn scanPlugins(
     environ_map: *const std.process.Environ.Map,
     keep_disabled: bool,
 ) []const Installed {
+    const bases = poltergeistpkg.Plugin.searchBases(arena, io, environ_map);
+    return self.scanPluginsIn(arena, io, environ_map, bases, keep_disabled, false) catch unreachable;
+}
+
+fn scanPluginsIn(
+    self: *App,
+    arena: Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    bases: []const poltergeistpkg.Plugin.Base,
+    keep_disabled: bool,
+    comptime verify_source: bool,
+) ![]const Installed {
     var found: std.ArrayListUnmanaged(Installed) = .empty;
 
     // Two dedupes, and they are not the same one twice. `dirs` is what makes
@@ -6148,9 +6166,12 @@ fn scanPlugins(
     // each storing every message -- see `dev-docs/poltergeist/plugins.md`.
     var keys: std.StringHashMapUnmanaged([]const u8) = .empty;
 
-    for (poltergeistpkg.Plugin.searchBases(arena, io, environ_map)) |b| {
+    for (bases) |b| {
         const base = b.path;
-        var dir = std.Io.Dir.cwd().openDir(io, base, .{ .iterate = true }) catch continue;
+        var dir = std.Io.Dir.cwd().openDir(io, base, .{ .iterate = true }) catch |err| {
+            if (verify_source and err != error.FileNotFound) return err;
+            continue;
+        };
         defer dir.close(io);
 
         // What this release says it put here, read once per directory: only
@@ -6162,7 +6183,7 @@ fn scanPlugins(
             .unknown;
 
         var it = dir.iterate();
-        while (it.next(io) catch null) |entry| {
+        while (it.next(io) catch |err| if (verify_source) return err else null) |entry| {
             if (entry.kind != .directory) continue;
 
             // A leading underscore means "this directory is not a plugin".
@@ -6174,26 +6195,38 @@ fn scanPlugins(
 
             if (dirs.contains(entry.name)) continue;
 
-            const name = arena.dupe(u8, entry.name) catch continue;
-            dirs.put(arena, name, {}) catch {};
+            const name = arena.dupe(u8, entry.name) catch |err| {
+                if (verify_source) return err;
+                continue;
+            };
+            dirs.put(arena, name, {}) catch |err| {
+                if (verify_source) return err;
+            };
 
-            const path = std.fmt.allocPrint(arena, "{s}/{s}", .{ base, name }) catch continue;
+            const path = std.fmt.allocPrint(arena, "{s}/{s}", .{ base, name }) catch |err| {
+                if (verify_source) return err;
+                continue;
+            };
 
             // Not one this release shipped: said, once per process, and
             // loaded all the same -- refusing it would be a behaviour change
             // the person did not ask for, and the line says how to undo it.
-            const stray: ?[]const u8 = switch (shipped.of(b.bundled, name)) {
-                .stray => path,
-                .user, .unknown, .shipped => null,
-            };
-            if (stray != null and !self.poltergeist_strays_said) log.warn(
+            const origin = shipped.of(b.bundled, name);
+            if (origin == .stray and !self.poltergeist_strays_said) log.warn(
                 "plugin {s} in the bundled plugins directory is not part of this " ++
                     "release (probably left over from an older one unpacked over it); " ++
                     "delete {s}",
                 .{ name, path },
             );
 
-            const manifest = poltergeistpkg.Plugin.load(arena, io, path) catch |err| {
+            const manifest = (if (verify_source)
+                poltergeistpkg.Plugin.loadCheckingSource(arena, io, path)
+            else
+                poltergeistpkg.Plugin.load(arena, io, path)) catch |err| {
+                if (verify_source) switch (err) {
+                    error.NoManifest, error.BadManifest, error.BadKey => {},
+                    else => return err,
+                };
                 log.warn("poltergeist: plugin {s} would not load err={}", .{ name, err });
                 continue;
             };
@@ -6207,7 +6240,9 @@ fn scanPlugins(
                 );
                 continue;
             }
-            keys.put(arena, manifest.key, path) catch {};
+            keys.put(arena, manifest.key, path) catch |err| {
+                if (verify_source) return err;
+            };
 
             const settings = self.pluginSettings(arena, io, environ_map, manifest.key);
             if (!keep_disabled and !settings.enabled) {
@@ -6273,9 +6308,12 @@ fn scanPlugins(
             found.append(arena, .{
                 .manifest = manifest,
                 .settings = settings,
-                .stray = stray,
+                .origin = origin,
                 .dir = path,
-            }) catch continue;
+            }) catch |err| {
+                if (verify_source) return err;
+                continue;
+            };
         }
     }
 
@@ -11820,7 +11858,7 @@ fn pluginListFor(
             .key = manifest.key,
             .name = manifest.name,
             .enabled = installed.settings.enabled,
-            .stray = installed.stray != null,
+            .stray = installed.origin == .stray,
             .events = events,
             .calls = manifest.wants.calls,
             .groups = manifest.wants.groups,
@@ -11866,7 +11904,7 @@ fn pluginListFor(
             .groupless = manifest.wants.groupless(),
             .log_open = self.chat_log != null,
             .status = status,
-            .stray = installed.stray,
+            .stray = installed.strayPath(),
         };
         view.note = try poltergeistpkg.report.residentNote(alloc, facts);
         if (for_person) view.note_say = try poltergeistpkg.report.residentNoteSay(alloc, facts);
@@ -12011,8 +12049,14 @@ pub fn configurePlugin(
     var environ_map = try global.environMap();
     defer environ_map.deinit();
 
-    const installed = self.installedPlugin(alloc, io, &environ_map, key) orelse
-        return error.NoSuchPlugin;
+    const installed = try self.installedPluginForSave(
+        alloc,
+        io,
+        &environ_map,
+        poltergeistpkg.Plugin.searchBases(alloc, io, &environ_map),
+        key,
+        enable,
+    );
     const manifest = installed.manifest;
 
     // `rpc.Guard.enabling` already refuses this with the sentence an agent
@@ -12132,7 +12176,7 @@ pub fn configurePlugin(
         .groupless = manifest.wants.groupless(),
         .log_open = self.chat_log != null,
         .status = null,
-        .stray = installed.stray,
+        .stray = installed.strayPath(),
     });
     if (note.len == 0) return .{ .said = said, .started = started };
 
@@ -12316,6 +12360,105 @@ fn installedPlugin(
     return null;
 }
 
+/// The bundled Web Debugger guide is a promise about which plugin will be
+/// enabled. The settings form and MCP both send only a manifest key, so
+/// resolve it again at save time using the same precedence as runtime.
+/// Refusing by source is only for a request to enable this one plugin.
+fn installedPluginForSave(
+    self: *App,
+    alloc: Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    bases: []const poltergeistpkg.Plugin.Base,
+    key: []const u8,
+    enable: ?bool,
+) !Installed {
+    const verify_source = (enable orelse false) and std.mem.eql(u8, key, "web-debugger");
+    const found = if (verify_source) verified: {
+        // A missing config directory on disk is fine. An unresolved search
+        // base would make any match from the bundle alone inconclusive.
+        if (bases.len == 0 or bases[0].bundled) return error.WebDebuggerSourceConflict;
+        break :verified self.scanPluginsIn(alloc, io, environ_map, bases, true, true) catch
+            return error.WebDebuggerSourceConflict;
+    } else try self.scanPluginsIn(alloc, io, environ_map, bases, true, false);
+    for (found) |installed| {
+        if (!std.mem.eql(u8, installed.manifest.key, key)) continue;
+        if (verify_source and (installed.origin != .shipped or
+            !std.mem.eql(u8, std.fs.path.basename(installed.dir), key)))
+        {
+            return error.WebDebuggerSourceConflict;
+        }
+        return installed;
+    }
+    return if (verify_source) error.WebDebuggerSourceConflict else error.NoSuchPlugin;
+}
+
+test "3912: Web Debugger save resolves the bundled source again" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const user_base = try std.fs.path.join(alloc, &.{ root, "polter", "plugins" });
+    const bundle_base = try std.fs.path.join(alloc, &.{ root, "bundle" });
+    const bases: []const poltergeistpkg.Plugin.Base = &.{
+        .{ .path = user_base, .bundled = false },
+        .{ .path = bundle_base, .bundled = true },
+    };
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    try env.put("XDG_CONFIG_HOME", root);
+
+    const key = "web-debugger";
+    const manifest =
+        \\{"key":"web-debugger","preview":{"extensions":[".test"],"page":"ui/index.html","reads":"file"}}
+    ;
+    try tmp.dir.createDirPath(io, "bundle/web-debugger");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bundle/web-debugger/plugin.json", .data = manifest });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bundle/SHIPPED", .data = "web-debugger\n" });
+
+    // Only the plugin scanner's App fields are needed here.
+    var app: App = undefined;
+    app.alloc = testing.allocator;
+    app.poltergeist_strays_said = false;
+    app.poltergeist_unrunnable_said = .{};
+    defer app.poltergeist_unrunnable_said.deinit(app.alloc);
+    const opened = try app.installedPluginForSave(alloc, io, &env, bases, key, true);
+    try testing.expectEqual(.shipped, opened.origin);
+
+    // An identical manifest appearing after the form opened is still a
+    // different source. Both directory shadowing and key shadowing matter.
+    inline for (.{ "web-debugger", "a-different-directory" }) |name| {
+        const subdir = "polter/plugins/" ++ name;
+        try tmp.dir.createDirPath(io, subdir);
+        try tmp.dir.writeFile(io, .{ .sub_path = subdir ++ "/plugin.json", .data = manifest });
+        try testing.expectError(error.WebDebuggerSourceConflict, app.installedPluginForSave(
+            alloc,
+            io,
+            &env,
+            bases,
+            key,
+            true,
+        ));
+        const stopping = try app.installedPluginForSave(alloc, io, &env, bases, key, false);
+        try testing.expectEqual(.user, stopping.origin);
+        try tmp.dir.deleteTree(io, subdir);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "bundle/SHIPPED", .data = "" });
+    try testing.expectError(error.WebDebuggerSourceConflict, app.installedPluginForSave(
+        alloc,
+        io,
+        &env,
+        bases,
+        key,
+        true,
+    ));
+}
+
 /// Prove a plugin works before the night it is needed.
 ///
 /// A plugin subscribed to `terminal.quiet` is really sent through, going
@@ -12374,7 +12517,7 @@ fn pluginTest(
             .groupless = installed.manifest.wants.groupless(),
             .log_open = self.chat_log != null,
             .status = if (self.residentFor(installed.manifest.key)) |a| a.status() else null,
-            .stray = installed.stray,
+            .stray = installed.strayPath(),
         });
     }
 

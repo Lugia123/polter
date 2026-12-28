@@ -270,13 +270,21 @@ pub fn selection_hidden() -> bool {
 pub fn refresh_catalog() {
     let cat = plugins::catalog();
     let runtimes = plugins::runtimes();
-    ST.with(|c| {
+    let source_changed = ST.with(|c| {
         let s = &mut *c.borrow_mut();
-        let key = s.selected.and_then(|i| s.plugins.get(i)).map(|p| p.key.clone());
+        let previous = s.selected.and_then(|i| s.plugins.get(i));
+        let selected = previous.and_then(|p| cat.iter().position(|next| next.key == p.key));
+        let source_changed = previous.is_some_and(|p| {
+            p.key == "web-debugger" && selected.is_none_or(|i| cat[i].dir != p.dir)
+        });
         s.plugins = cat;
         s.runtimes = runtimes;
-        s.selected = key.and_then(|k| s.plugins.iter().position(|p| p.key == k));
+        s.selected = selected;
+        source_changed
     });
+    if source_changed && !section().0.is_null() {
+        rebuild();
+    }
 }
 
 fn refresh_runtimes() {
@@ -644,14 +652,18 @@ fn laid() -> (shell::SectionGrid, rules::Detail, i32) {
         s.selected.and_then(|i| s.plugins.get(i)).cloned().map(|p| (p.clone(), rules::dot(&facts(&p, &s.runtimes))))
     });
     let (banner, head_h) = match &p {
+        Some((p, d)) if is_bundled_web_debugger(p) => (*d == Dot::Changed, 0),
         Some((p, d)) => (*d == Dot::Changed, head(p, *d, g.editor.width() - 2 * shell::scale(grid::PAD, dpi)).height),
         None => (false, 0),
     };
     let (line_h, _) = metrics(HFONT(FONT_MONO.load(Ordering::Acquire)));
     let switch_text_w = text_width(&tr("Let this plugin run"), font());
     let mut d = rules::detail(g.editor, dpi, rules::DetailInput { banner, head_h, log_line_h: line_h, switch_text_w });
-    if p.as_ref().is_some_and(|(p, _)| web_agent_page(p)) {
+    if p.as_ref().is_some_and(|(p, _)| single_page(p)) {
         d.body.top = d.tabs.top;
+    }
+    if p.as_ref().is_some_and(|(p, _)| is_bundled_web_debugger(p)) {
+        d.body.bottom = d.log.bottom.max(d.body.top);
     }
     (g, d, dpi)
 }
@@ -864,7 +876,7 @@ fn rebuild() {
         }
     }
     let values = read_fields(&made);
-    let key = plugin.as_ref().map(|p| p.key.clone());
+    let log_key = plugin.as_ref().filter(|p| !is_bundled_web_debugger(p)).map(|p| p.key.as_str());
     ST.with(|c| {
         let s = &mut *c.borrow_mut();
         s.fields = made;
@@ -872,13 +884,16 @@ fn rebuild() {
         s.status.clear();
         s.tested = None;
         let selected = s.plugins.get(s.selected.unwrap_or(usize::MAX));
-        if selected.is_some_and(web_agent_page) {
-            s.tab = Tab::Page;
-        } else if !selected.is_some_and(|p| crate::plugins::page_of(p).is_some()) {
-            s.tab = Tab::Settings;
+        // Direct display does not replace the tab chosen for other plugins.
+        if !selected.is_some_and(is_bundled_web_debugger) {
+            if selected.is_some_and(web_agent_page) {
+                s.tab = Tab::Page;
+            } else if !selected.is_some_and(|p| plugins::page_of(p).is_some()) {
+                s.tab = Tab::Settings;
+            }
         }
     });
-    reload_log(key.as_deref());
+    reload_log(log_key);
     relayout();
     changed();
 }
@@ -969,10 +984,14 @@ fn relayout() {
     }
     let (g, d, dpi) = laid();
     LAID_HEAD.store(d.head.height(), Ordering::Release);
-    let s = |v: i32| shell::scale(v, dpi);
-    let has = current().is_some();
-    let web_agent = current().is_some_and(|(key, _)| key == "web-agent");
-    let tab = ST.with(|c| c.borrow().tab);
+    let (plugin, tab) = ST.with(|c| {
+        let st = c.borrow();
+        (st.selected.and_then(|i| st.plugins.get(i)).cloned(), st.tab)
+    });
+    let has = plugin.is_some();
+    let web_debugger = plugin.as_ref().is_some_and(is_bundled_web_debugger);
+    let web_agent = plugin.as_ref().is_some_and(|p| p.key == "web-agent");
+    let tab = if web_debugger { Tab::Page } else { tab };
     let place = |h: HWND, r: Rect, show: bool| unsafe {
         let _ = SetWindowPos(
             h,
@@ -986,27 +1005,22 @@ fn relayout() {
     };
     if let Some(f) = fixed() {
         place(f.switch, d.switch, has);
-        place(f.test, g.actions[0], !web_agent);
-        place(f.revert, g.actions[1], true);
+        place(f.test, g.actions[0], !web_agent && !web_debugger);
+        place(f.revert, g.actions[1], !web_debugger);
         place(f.save, g.actions[2], true);
-        place(f.refresh_log, d.log_buttons[0], has);
-        place(f.show_log, d.log_buttons[1], has);
-        place(f.show_folder, d.log_buttons[2], has);
-        place(f.log, d.log, has);
+        place(f.refresh_log, d.log_buttons[0], has && !web_debugger);
+        place(f.show_log, d.log_buttons[1], has && !web_debugger);
+        place(f.show_folder, d.log_buttons[2], has && !web_debugger);
+        place(f.log, d.log, has && !web_debugger);
     }
     let form = form_hwnd();
     place(form, d.body, has && tab == Tab::Settings);
     layout_form(dpi);
     // The page, over the same body, when its tab is on.
-    let page = ST.with(|c| {
-        let st = c.borrow();
-        st.selected.and_then(|i| st.plugins.get(i)).cloned()
-    });
-    match page {
+    match plugin {
         Some(p) if tab == Tab::Page && plugins::page_of(&p).is_some() => crate::plugin_page::show(win, to_rect(d.body), &p),
         _ => crate::plugin_page::hide(),
     }
-    let _ = s;
     let _ = unsafe { InvalidateRect(Some(win), None, false) };
 }
 
@@ -1203,6 +1217,16 @@ pub fn save_now() -> Result<(), String> {
             crate::settings_win::crumb_changed();
             Ok(())
         }
+        Err(name) if name == "WebDebuggerSourceConflict" => {
+            refresh_catalog();
+            if is_dirty() {
+                rebuild();
+            }
+            crate::settings_win::crumb_changed();
+            let why = tr("Use the bundled Web Debugger to enable it.");
+            set_status(why.clone(), true);
+            Err(why)
+        }
         Err(name) => {
             let why = tr("Could not save: {}").replace("{}", &name);
             set_status(why.clone(), true);
@@ -1260,12 +1284,21 @@ fn show_folder() {
     }
 }
 
-/// The tab on screen, and setting it: functions of their own so the borrow
-/// ends before the caller lays anything out (`borrow-across-dispatch.py`).
+/// A single page opens directly, even when the bundled debugger page is unavailable.
+fn single_page(plugin: &Plugin) -> bool {
+    is_bundled_web_debugger(plugin) || web_agent_page(plugin)
+}
+
+fn is_bundled_web_debugger(plugin: &Plugin) -> bool {
+    plugin.key == "web-debugger" && plugins::shipped_dir().is_some_and(|dir| dir.join(&plugin.key) == plugin.dir)
+}
+
 fn web_agent_page(plugin: &Plugin) -> bool {
     plugin.key == "web-agent" && plugins::page_of(plugin).is_some()
 }
 
+/// The tab on screen, and setting it: functions of their own so the borrow
+/// ends before the caller lays anything out (`borrow-across-dispatch.py`).
 fn tab_now() -> Tab {
     ST.with(|c| c.borrow().tab)
 }
@@ -1273,8 +1306,10 @@ fn tab_now() -> Tab {
 fn set_tab(t: Tab) {
     ST.with(|c| {
         let mut s = c.borrow_mut();
-        let single = s.selected.and_then(|i| s.plugins.get(i)).is_some_and(web_agent_page);
-        s.tab = if single { Tab::Page } else { t };
+        let plugin = s.selected.and_then(|i| s.plugins.get(i));
+        if !plugin.is_some_and(is_bundled_web_debugger) {
+            s.tab = if plugin.is_some_and(web_agent_page) { Tab::Page } else { t };
+        }
     });
 }
 
@@ -1302,7 +1337,7 @@ fn tab_at(x: i32, y: i32) -> Option<Tab> {
     let (has_page, single) = ST.with(|c| {
         let s = c.borrow();
         let p = s.selected.and_then(|i| s.plugins.get(i));
-        (p.is_some_and(|p| plugins::page_of(p).is_some()), p.is_some_and(web_agent_page))
+        (p.is_some_and(|p| plugins::page_of(p).is_some()), p.is_some_and(single_page))
     });
     if single { return None; }
     rules::tabs(has_page).into_iter().enumerate().find_map(|(i, t)| rules::tab_rect(&d, dpi, i).contains(x, y).then_some(t))
@@ -1381,6 +1416,8 @@ fn paint(win: HWND) {
         return;
     };
     let dot = dot.unwrap_or(Dot::On);
+    let web_debugger = is_bundled_web_debugger(&p);
+    let tab = if web_debugger { Tab::Page } else { tab };
 
     if let Some(b) = d.banner {
         let r = to_rect(b);
@@ -1394,20 +1431,19 @@ fn paint(win: HWND) {
         draw_text(hdc, &tr("Restart Polter to apply"), &t, f, theme::warn(), DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
     }
 
-    let h = head(&p, dot, d.head.width());
-    let mut y = d.head.top;
-    // The block gets what `rules::detail` left it -- less than it asked for
-    // when the window is short (task 990) -- so a line that would run past
-    // its bottom is cut there, with an ellipsis, and nothing after it is
-    // drawn over the switch.
-    for (i, (text, font, colour, height)) in h.lines.iter().enumerate() {
-        if y >= d.head.bottom {
-            break;
+    if !web_debugger {
+        let h = head(&p, dot, d.head.width());
+        let mut y = d.head.top;
+        // Crop the header to the room left to it in a short window.
+        for (i, (text, font, colour, height)) in h.lines.iter().enumerate() {
+            if y >= d.head.bottom {
+                break;
+            }
+            let r = RECT { left: d.head.left, top: y, right: d.head.right, bottom: (y + height).min(d.head.bottom) };
+            let flags = if i == 0 { DT_SINGLELINE | DT_END_ELLIPSIS } else { DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL };
+            draw_text(hdc, text, &r, *font, *colour, flags);
+            y += height + s(grid::BUTTON_GAP);
         }
-        let r = RECT { left: d.head.left, top: y, right: d.head.right, bottom: (y + height).min(d.head.bottom) };
-        let flags = if i == 0 { DT_SINGLELINE | DT_END_ELLIPSIS } else { DT_WORDBREAK | DT_END_ELLIPSIS | DT_EDITCONTROL };
-        draw_text(hdc, text, &r, *font, *colour, flags);
-        y += height + s(grid::BUTTON_GAP);
     }
 
     // The switch's label column, and what is missing beside it.
@@ -1429,21 +1465,21 @@ fn paint(win: HWND) {
         DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
     );
 
-    // The tabs: the selected one bold, with a line under it.
     let has_page = plugins::page_of(&p).is_some();
-    for (i, t) in rules::tabs(has_page).into_iter().filter(|_| !web_agent_page(&p)).enumerate() {
-        let r = to_rect(rules::tab_rect(&d, dpi, i));
-        let on = t == tab;
-        let word = match t {
-            Tab::Settings => tr("Settings"),
-            Tab::Page => tr("Page"),
-        };
-        draw_text(hdc, &word, &r, if on { bold } else { f }, if on { theme::text() } else { theme::dim() }, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
-        if on {
-            fill(hdc, &RECT { left: r.left, top: r.bottom - s(2), right: r.right, bottom: r.bottom }, theme::focus());
+    // The tabs: the selected one bold, with a line under it.
+    if !single_page(&p) {
+        for (i, t) in rules::tabs(has_page).into_iter().enumerate() {
+            let r = to_rect(rules::tab_rect(&d, dpi, i));
+            let on = t == tab;
+            let word = match t {
+                Tab::Settings => tr("Settings"),
+                Tab::Page => tr("Page"),
+            };
+            draw_text(hdc, &word, &r, if on { bold } else { f }, if on { theme::text() } else { theme::dim() }, DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+            if on {
+                fill(hdc, &RECT { left: r.left, top: r.bottom - s(2), right: r.right, bottom: r.bottom }, theme::focus());
+            }
         }
-    }
-    if !web_agent_page(&p) {
         fill(hdc, &RECT { left: d.tabs.left, top: d.tabs.bottom, right: d.tabs.right, bottom: d.tabs.bottom + 1 }, theme::border());
     }
 
@@ -1453,16 +1489,18 @@ fn paint(win: HWND) {
     if tab == Tab::Page {
         // What the page tab says when the page itself cannot be shown
         // (§5.3): the tab stays, and names what is missing.
-        let why = match crate::plugin_page::state() {
-            rules::PageState::Ready | rules::PageState::Loading => None,
-            rules::PageState::LoaderMissing => Some(tr(
+        let why = match (web_debugger, has_page, crate::plugin_page::state()) {
+            (true, false, _) => Some(tr("The plugin page is unavailable.")),
+            (_, _, rules::PageState::Ready | rules::PageState::Loading) => None,
+            (true, _, _) => Some(tr("The plugin page is unavailable.")),
+            (_, _, rules::PageState::LoaderMissing) => Some(tr(
                 "This plugin brings its own page, and it cannot be shown: WebView2Loader.dll is not next to polter-host.exe, so this installation is incomplete.",
             )),
-            rules::PageState::RuntimeMissing => Some(
+            (_, _, rules::PageState::RuntimeMissing) => Some(
                 tr("This plugin brings its own page, and it cannot be shown: the Microsoft Edge WebView2 Runtime is not installed on this computer. Get it from {} and reopen this window.")
                     .replace("{}", rules::RUNTIME_URL),
             ),
-            rules::PageState::Failed(hr) => Some(
+            (_, _, rules::PageState::Failed(hr)) => Some(
                 tr("This plugin brings its own page, and it could not be opened (error 0x{}).").replace("{}", &format!("{:08X}", hr as u32)),
             ),
         };
@@ -1471,15 +1509,15 @@ fn paint(win: HWND) {
         }
     }
 
-    // The log's heading.
-    draw_text(hdc, &tr("Log"), &to_rect(d.log_head), bold, theme::text(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    // The frame around the log box, from its own rectangle.
-    if theme::custom_drawing() {
-        let r = to_rect(d.log);
-        unsafe {
-            let br = CreateSolidBrush(COLORREF(theme::border()));
-            FrameRect(hdc, &RECT { left: r.left - 1, top: r.top - 1, right: r.right + 1, bottom: r.bottom + 1 }, br);
-            let _ = DeleteObject(br.into());
+    if !web_debugger {
+        draw_text(hdc, &tr("Log"), &to_rect(d.log_head), bold, theme::text(), DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+        if theme::custom_drawing() {
+            let r = to_rect(d.log);
+            unsafe {
+                let br = CreateSolidBrush(COLORREF(theme::border()));
+                FrameRect(hdc, &RECT { left: r.left - 1, top: r.top - 1, right: r.right + 1, bottom: r.bottom + 1 }, br);
+                let _ = DeleteObject(br.into());
+            }
         }
     }
     let _ = unsafe { EndPaint(win, &ps) };

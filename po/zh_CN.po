@@ -4097,6 +4097,10 @@ msgstr "已保存。"
 msgid "Could not save: {}"
 msgstr "保存失败：{}"
 
+#: windows/host/src/plugins_ui.rs
+msgid "Use the bundled Web Debugger to enable it."
+msgstr "请使用 Polter 随附的 Web Debugger 以启用插件。"
+
 #: windows/host/src/plugins_ui.rs:1195
 msgid "Save changes to this plugin?"
 msgstr "保存对这个插件的更改吗？"

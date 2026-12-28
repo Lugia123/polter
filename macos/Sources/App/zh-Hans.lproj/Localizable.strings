@@ -454,6 +454,7 @@
 "A plugin was tested less than a minute ago. Try again in a minute." = "一分钟内已经测试过插件，请一分钟后再试。";
 "This plugin is no longer installed." = "这个插件已经不在了。";
 "A setting is not one this plugin declares." = "有一项设置不是这个插件声明过的。";
+"Use the bundled Web Debugger to enable it." = "请使用 Polter 随附的 Web Debugger 以启用插件。";
 "The core refused: %@" = "核心拒绝了：%@";
 /* 设置窗口·项目栏目（settings.md §6） */
 "No matching projects" = "没有匹配的项目";

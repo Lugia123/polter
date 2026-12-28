@@ -44,6 +44,8 @@ enum PluginCore {
                 return String(localized: "This plugin is no longer installed.", comment: "设置窗口：插件已不在")
             case .refused("UnknownParameter"):
                 return String(localized: "A setting is not one this plugin declares.", comment: "设置窗口：插件，写了 manifest 没声明的参数")
+            case .refused("WebDebuggerSourceConflict"):
+                return String(localized: "Use the bundled Web Debugger to enable it.", comment: "启用 Web Debugger 时检测到来源冲突")
             case .refused(let name):
                 return String(format: String(localized: "The core refused: %@", comment: "设置窗口：插件，核心拒绝，%@ 是错误名"), name)
             }

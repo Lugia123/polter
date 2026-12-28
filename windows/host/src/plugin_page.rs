@@ -113,7 +113,7 @@ pub fn show(parent: HWND, rect: RECT, p: &Plugin) {
         let s = &mut *c.borrow_mut();
         s.parent = parent;
         s.rect = rect;
-        (s.key.as_deref() == Some(p.key.as_str()), s.controller.clone())
+        (s.key.as_deref() == Some(p.key.as_str()) && s.dir == dir, s.controller.clone())
     });
     if same {
         if let Some(ctl) = controller {

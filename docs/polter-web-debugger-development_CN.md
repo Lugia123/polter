@@ -1,6 +1,23 @@
 # Polter Web Debugger 开发与验收计划
 
-参见[设计、四种模式与权限边界](polter-web-debugger-design_CN.md)。[P0 README 与运行方式](../tools/web-debugger/README.md)。macOS 已完成隔离实验，普通 Chrome 和 Windows 仍待验收。
+参见[设计、四种模式与权限边界](polter-web-debugger-design_CN.md)。[P0 README 与运行方式](../tools/web-debugger/README.md)。macOS 的隔离实验仅覆盖 P0 路线。
+
+## Polter Web Debugger 0.1.0 随包验收（#3912）
+
+本节列出产品入口和待验条件。下方历史结果不计入本版通过数。普通 Chrome 在 macOS、Windows 上均待专席验证。
+
+| 入口 | 核对方法与失败判据 |
+| --- | --- |
+| 随包文件与技能 | 核对插件与扩展的名称、版本和插件默认关闭状态。分别检查两端资源目录的 `polter/plugins/SHIPPED` 和 `polter/plugins/web-debugger/` 下的清单、扩展、界面与 `setup/extension.py`。插件目录打包时排除 Markdown，[总管技能](../src/poltergeist/skills/web-debugger.md)另装到 `poltergeist/web-debugger.md`。在无源码仓环境用 `skill_read("web-debugger")` 读取指引，核对 Python 环境并调用助手 |
+| 插件开关与来源 | 总管先用 `plugin_list` 查询，字段一致仍需核对来源。确认随包来源并获授权后，才可用 `plugin_configure` 传入 `enabled:true`。用户在设置中停用。两端待验同名目录、不同目录声明相同 key、打开设置后新增覆盖三种情况，不能从随包引导启用其他副本 |
+| 总管安装与更新 | 助手先只读检查随包与本地版本，报告将做的变更。经明确授权才可使用 `--apply` 写入固定用户目录。验证首次准备、同版重复执行、升级、防止意外降级、残包拒绝、陌生文件及链接保护、替换中断后的恢复。核对机器可读结果，不把文件就绪报成 Chrome 已加载 |
+| `ui/index.html` | 仅说明请总管安装或更新、在 Chrome 确认、点击扩展使用。无假状态、无无效按钮、无需填写参数 |
+| `chrome-extension/popup.html` | 确认加载 `popup.js`，元素 ID 为 `site`、`status`、`start`、`stop`。用真实工具栏点击验证站点、开始检查、检查中、停止检查及失败提示。无日志、实验按钮或开发术语 |
+| 当前页授权 | 检查 `activeTab` 范围，拒绝非 HTTP(S) 页。切页、导航、停止与启动同时发生、断连和迟到回调均不能把旧授权或计数带到新页面。只保留聚合错误数，核对敏感样本未进入显示、存储或外发内容。Web Agent 权限不变 |
+
+更新前先停止检查。操作中断后保留原目录与备份，执行 `check`。如返回 `recovery_required`，先用 `rollback` 查看计划，经授权执行 `rollback --apply` 后再次 `check`。首次准备中断并撤回后，若返回 `prepare_available` 且没有已安装版本，需重新准备，成功后请用户首次加载。已有可用版本时，只有此前从该目录加载过才提示重新加载。无法确认文件归属或恢复结果时停止操作，不覆盖现有目录。
+
+模拟测试只能证明所模拟的状态转换。实际打包、助手运行环境、Chrome 人工确认、权限生效和撤销需分别记录证据。当前页计数不证明实时 MCP 连接、宿主上报或多终端可读取页面。下方八项是长期验收，按路线分别记录。
 
 ## 功能进度与阶段交付
 
@@ -32,7 +49,7 @@ P1.1 会话模块 6 项通过，撤权故障注入命中旧租约断言。P1.2 �
 
 专用账号执行 7 项测试全部通过（Python 3.14 空过滤为 0 项，退出码 5）。CLI 从上述 Chrome 对照实验的真实 Host 记录读取一条诊断，核对预期编号后由 MCP 返回 HTTP_422、JS_ERROR、一个按钮、断点命中和服务端 quantity_missing。输出不包含原请求编号。故意关闭错号拒绝或泄露编号时，相应断言均失败。
 
-调用方仍须验证 Polter 身份、绑定原始任务和文档、限制快照重放，并在撤权或导航时终止转发。当前提供单次快照，实时订阅和插件入口待接入。
+调用方仍须验证 Polter 身份、绑定原始任务和文档、限制快照重放，并在撤权或导航时终止转发。当前提供单次快照，尚未支持实时订阅，随包插件也未接入该回放桥。
 
 ## 已验证的本机链路
 

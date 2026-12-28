@@ -1,6 +1,14 @@
 import AppKit
 import SwiftUI
 
+private extension Plugin {
+    var isBundledWebDebugger: Bool {
+        guard key == "web-debugger", let bundled = PluginCatalog.bundledDirectory else { return false }
+        let bundledPath = bundled.appendingPathComponent(key, isDirectory: true).standardizedFileURL.path
+        return directory.standardizedFileURL.path == bundledPath
+    }
+}
+
 /// The Plugins section's state: which plugin is shown, its settings as
 /// saved and as being edited, and what the core says about each (settings.md
 /// §5). Saving goes through the core's writer (`PluginCore.configure`).
@@ -45,10 +53,13 @@ final class PluginsPane: ObservableObject, SettingsPane {
     /// Read everything again: what is installed, what the core says, and the
     /// shown plugin's file. A draft being edited is kept.
     func reload() {
+        let previousDirectory = plugin?.directory
         plugins = PluginCatalog.installed()
         statuses = PluginCore.statuses()
         if let selection, !plugins.contains(where: { $0.key == selection }) {
             load(nil)
+        } else if selection == "web-debugger", plugin?.directory != previousDirectory {
+            load(selection)
         } else if !isDirty {
             load(selection, keepMessages: true)
         }
@@ -88,12 +99,13 @@ final class PluginsPane: ObservableObject, SettingsPane {
         }
         saved = settings
         draft = settings
-        if tab == .page && plugin.pageURL == nil { tab = .settings }
+        if !plugin.isBundledWebDebugger && tab == .page && plugin.pageURL == nil { tab = .settings }
         reloadLog()
     }
 
     func reloadLog() {
-        guard let key = selection, let url = PluginCatalog.logURL(for: key) else {
+        guard let plugin, !plugin.isBundledWebDebugger,
+              let url = PluginCatalog.logURL(for: plugin.key) else {
             logLines = []
             return
         }
@@ -165,6 +177,10 @@ final class PluginsPane: ObservableObject, SettingsPane {
 
         switch PluginCore.configure(plugin.key, enabled: draft.enabled, params: params) {
         case .failure(let failure):
+            if failure == .refused("WebDebuggerSourceConflict") {
+                revert()
+                reload()
+            }
             status = failure.message
             return false
         case .success:
@@ -230,16 +246,21 @@ struct PluginsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: Grid.groupGap) {
                     if pane.restartPending { restartBanner }
-                    header(plugin)
-                    switchRow(plugin)
-                    if plugin.key == "web-agent" {
-                        WebAgentDiagnosticsView(
-                            enabled: pane.saved.enabled && pane.draft.enabled,
-                            bundledExtension: PluginCatalog.bundledDirectory?
-                                .appendingPathComponent("web-agent/chrome-extension", isDirectory: true))
+                    if plugin.isBundledWebDebugger {
+                        switchRow(plugin)
+                        webDebuggerPage(plugin)
                     } else {
-                        tabs(plugin)
-                        log(plugin)
+                        header(plugin)
+                        switchRow(plugin)
+                        if plugin.key == "web-agent" {
+                            WebAgentDiagnosticsView(
+                                enabled: pane.saved.enabled && pane.draft.enabled,
+                                bundledExtension: PluginCatalog.bundledDirectory?
+                                    .appendingPathComponent("web-agent/chrome-extension", isDirectory: true))
+                        } else {
+                            tabs(plugin)
+                            log(plugin)
+                        }
                     }
                 }
                 .padding(Grid.pad)
@@ -344,15 +365,26 @@ struct PluginsView: View {
                 // The plugin's own page, in the tab rather than a window of
                 // its own (settings.md §5.3). A new page per plugin: the
                 // bridge is one plugin's, and its origin is too.
-                PluginPage(
-                    plugin: plugin,
-                    onSave: { pane.pageSaved() },
-                    onClose: { pane.tab = .settings })
-                    .id(plugin.key)
-                    .frame(height: 520)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
+                pluginPage(plugin, onClose: { pane.tab = .settings })
             }
         }
+    }
+
+    @ViewBuilder
+    private func webDebuggerPage(_ plugin: Plugin) -> some View {
+        if plugin.pageURL != nil {
+            pluginPage(plugin, onClose: nil)
+        } else {
+            Text(String(localized: "The plugin page is unavailable.", comment: "设置窗口：插件自带页面无法显示"))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func pluginPage(_ plugin: Plugin, onClose: (() -> Void)?) -> some View {
+        PluginPage(plugin: plugin, onSave: { pane.pageSaved() }, onClose: onClose)
+            .id(plugin.key)
+            .frame(height: 520)
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(nsColor: .separatorColor)))
     }
 
     private func log(_ plugin: Plugin) -> some View {
@@ -412,12 +444,14 @@ struct PluginsView: View {
                     .help(result.text)
                     .textSelection(.enabled)
             }
-            if pane.plugin != nil {
-                if pane.plugin?.key != "web-agent" {
+            if let plugin = pane.plugin {
+                if plugin.key != "web-agent" && !plugin.isBundledWebDebugger {
                     Button(String(localized: "Test", comment: "设置窗口：插件，测试按钮（与 plugin_test 同一逻辑）")) { pane.test() }
                 }
-                Button(String(localized: "Revert", comment: "角色库：放弃修改回到已保存的版本")) { pane.revert() }
-                    .disabled(!pane.isDirty)
+                if !plugin.isBundledWebDebugger {
+                    Button(String(localized: "Revert", comment: "角色库：放弃修改回到已保存的版本")) { pane.revert() }
+                        .disabled(!pane.isDirty)
+                }
                 Button(String(localized: "Save", comment: "角色库：保存按钮")) { _ = pane.save() }
                     .keyboardShortcut("s", modifiers: .command)
                     .disabled(!pane.isDirty)

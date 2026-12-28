@@ -13070,6 +13070,10 @@ fn dispatchOne(
                         "UnknownPlugin",
                         try unknownPluginMessage(alloc, p.key),
                     ),
+                    error.WebDebuggerSourceConflict => hostFailure(
+                        "WebDebuggerSourceConflict",
+                        "Polter could not verify the bundled Web Debugger. Check the user plugins directory for a copy, then refresh the plugin list.",
+                    ),
                     error.NotImplemented => hostFailure("NotImplemented", not_wired_up),
                     else => hostFailure("HostRefused", "the plugin's settings could not be written"),
                 };
@@ -15468,6 +15472,7 @@ const FakeHost = struct {
     /// Raised by every plugin call, for the failures that only the host can
     /// know about -- an unknown key, a test asked for too soon.
     plugin_error: ?anyerror = null,
+    plugin_configure_error: ?anyerror = null,
 
     /// The directories a `file:` reference may point into.
     roots: []const []const u8 = &fake_roots,
@@ -15803,6 +15808,7 @@ const FakeHost = struct {
     ) anyerror![]const u8 {
         const self: *FakeHost = @ptrCast(@alignCast(ctx));
         if (self.plugin_error) |err| return err;
+        if (self.plugin_configure_error) |err| return err;
         self.configured = .{ .key = key, .enable = enable, .params = params };
         return alloc.dupe(u8, "written");
     }
@@ -18921,6 +18927,23 @@ test "the plugin tools are the supervisor's" {
         };
         try testing.expect(!std.mem.eql(u8, "NotPermitted", code));
     }
+}
+
+test "3912: Web Debugger MCP reports a source conflict found at save time" {
+    var b = try testBus(testing.allocator);
+    defer b.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var fake: FakeHost = .{
+        .plugins = &.{.{ .key = "web-debugger", .name = "Polter Web Debugger" }},
+        .plugin_configure_error = error.WebDebuggerSourceConflict,
+    };
+    const res = try dispatch(arena.allocator(), &b, fake.host(), term(boss), .{ .plugin_configure = .{
+        .key = "web-debugger",
+        .enabled = true,
+    } });
+    try testing.expectEqualStrings("WebDebuggerSourceConflict", res.failed.code);
+    try testing.expect(fake.configured == null);
 }
 
 test "a cmd: reference is refused however it is written" {
