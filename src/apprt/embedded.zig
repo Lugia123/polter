@@ -278,13 +278,13 @@ pub const App = struct {
     }
 
     /// Create a new surface for the app.
-    fn newSurface(self: *App, opts: Surface.Options) !*Surface {
+    fn newSurface(self: *App, opts: Surface.Options, managed: ?CoreApp.ManagedCliTab.Claim) !*Surface {
         // Grab a surface allocation because we're going to need it.
         var surface = try self.core_app.alloc.create(Surface);
         errdefer self.core_app.alloc.destroy(surface);
 
         // Create the surface
-        try surface.init(self, opts);
+        try surface.initWithManagedCli(self, opts, managed);
         errdefer surface.deinit();
 
         return surface;
@@ -723,6 +723,10 @@ pub const Surface = struct {
     };
 
     pub fn init(self: *Surface, app: *App, opts: Options) !void {
+        return self.initWithManagedCli(app, opts, null);
+    }
+
+    fn initWithManagedCli(self: *Surface, app: *App, opts: Options, managed: ?CoreApp.ManagedCliTab.Claim) !void {
         self.* = .{
             .app = app,
             .platform = try .init(opts.platform_tag, opts.platform),
@@ -753,6 +757,13 @@ pub const Surface = struct {
         // Shallow copy the config so that we can modify it.
         var config = try apprt.surface.newConfig(app.core_app, &app.config, opts.context);
         defer config.deinit();
+
+        if (managed) |claim| {
+            const wd = try poltergeistpkg.workdir.check(config.arenaAlloc(), global.io(), claim.cwd);
+            var wd_val: configpkg.WorkingDirectory = .{ .path = wd };
+            try wd_val.finalize(config.arenaAlloc());
+            config.@"working-directory" = wd_val;
+        }
 
         // If we have a working directory from the options then we set it.
         if (opts.working_directory) |c_wd| {
@@ -863,13 +874,11 @@ pub const Surface = struct {
 
         // Initialize our surface right away. We're given a view that is
         // ready to use.
-        try self.core_surface.init(
-            app.core_app.alloc,
-            &config,
-            app.core_app,
-            app,
-            self,
-        );
+        if (managed) |claim| {
+            try self.core_surface.initManagedCli(app.core_app.alloc, &config, app.core_app, app, self, claim.argv);
+        } else {
+            try self.core_surface.init(app.core_app.alloc, &config, app.core_app, app, self);
+        }
         errdefer self.core_surface.deinit();
 
         // Now that the core surface has an id, tell the app this one is
@@ -3109,6 +3118,38 @@ pub const CAPI = struct {
         };
     }
 
+    /// macOS native main-thread entry. Never fall back to an ordinary surface.
+    export fn ghostty_surface_new_managed_cli(
+        app: *App,
+        opts: *const apprt.Surface.Options,
+        plan_id: u64,
+    ) ?*Surface {
+        if (!CoreApp.isManagedCliTabThread()) return null;
+        app.last_error_len = 0;
+        apprt.failure.clearDetail();
+        return managedSurfaceNew(app, opts.*, plan_id) catch |err| {
+            log.err("error initializing managed surface err={}", .{err});
+            const text = apprt.failure.describe(&app.last_error_buf, @errorName(err), apprt.failure.detail());
+            app.last_error_len = text.len;
+            return null;
+        };
+    }
+
+    fn managedSurfaceNew(app: *App, opts: apprt.Surface.Options, plan_id: u64) !*Surface {
+        const claim = try app.core_app.claimManagedCliTab(plan_id);
+        errdefer app.core_app.failManagedCliTab(plan_id);
+        if (opts.platform_tag != @intFromEnum(PlatformTag.macos) or opts.context != .tab or
+            opts.command != null or opts.initial_input != null or opts.working_directory != null or
+            opts.env_var_count != 0 or opts.poltergeist_chat or opts.wait_after_command or
+            opts.history_restore != null or opts.scrollback_restore != null)
+            return error.ManagedTabInvalidSurfaceOptions;
+
+        const surface = try app.newSurface(opts, claim);
+        errdefer app.closeSurface(surface);
+        try app.core_app.recordManagedCliTab(plan_id, &surface.core_surface);
+        return surface;
+    }
+
     /// Why the last `ghostty_surface_new` on this app returned null, as text
     /// an apprt can put in front of a person: the error's name, then what the
     /// failing code knew (for OpenGL on Windows, the driver that was there and
@@ -3123,7 +3164,12 @@ pub const CAPI = struct {
         app: *App,
         opts: *const apprt.Surface.Options,
     ) !*Surface {
-        return try app.newSurface(opts.*);
+        return try app.newSurface(opts.*, null);
+    }
+
+    export fn ghostty_surface_managed_rollback_state(surface: *Surface, plan_id: u64) u8 {
+        if (!CoreApp.isManagedCliTabThread()) return 0;
+        return surface.core_surface.managed_tab_rollback.state(plan_id);
     }
 
     export fn ghostty_surface_free(ptr: *Surface) void {

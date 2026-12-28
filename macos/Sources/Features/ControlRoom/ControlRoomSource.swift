@@ -142,11 +142,12 @@ final class ControlRoomModel: ObservableObject {
     /// **The working-directories page's leave guard, while that page is in
     /// front** (task 3492). It takes the move the person asked for and a
     /// `stay` continuation, and returns true when the move may happen now;
-    /// false when the page has taken it and will call `leave` on an explicit
-    /// Discard (or a finished save) or `stay` on Cancel / a save that is not
-    /// ready. Nil when no workdirs page is drawn, which is the only state in
-    /// which the one live page is not the page's to lose.
-    var workdirsBeforeLeave: ((_ leave: @escaping () -> Void, _ stay: @escaping () -> Void) -> Bool)?
+    /// false when confirmation is needed. If confirmation is allowed, the page
+    /// calls `leave` on Discard or a successful Save, and `stay` on Cancel or
+    /// failure. With confirmation disabled the guard never retains either closure.
+    var workdirsBeforeLeave: ((
+        _ leave: @escaping () -> Void, _ stay: @escaping () -> Void, _ allowConfirmation: Bool
+    ) -> Bool)?
     /// Which registration of the guard is in force, so a page that goes
     /// does not clear the one that replaced it just set.
     var workdirsLeaveOwner: UUID?
@@ -161,9 +162,14 @@ final class ControlRoomModel: ObservableObject {
     /// it will call `leave` or `stay` once the person has answered.
     @discardableResult
     func leaveWorkdirs(then leave: @escaping () -> Void, stay: @escaping () -> Void = {}) -> Bool {
-        if let before = workdirsBeforeLeave, !before(leave, stay) { return false }
+        if let before = workdirsBeforeLeave, !before(leave, stay, true) { return false }
         leave()
         return true
+    }
+
+    /// Queries the same guard without presenting a sheet or queueing a leave.
+    func canLeaveWorkdirsImmediately() -> Bool {
+        workdirsBeforeLeave?({}, {}, false) ?? true
     }
 
     /// Told which cards are wholly on screen, each time that changes.

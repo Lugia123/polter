@@ -196,7 +196,10 @@ final class ScriptWindow: NSObject {
         guard NSApp.validateScript(command: command) else { return nil }
 
         if let managedTerminalController = preferredController as? TerminalController {
-            managedTerminalController.closeWindowImmediately()
+            if !managedTerminalController.closeWindowSynchronously() {
+                command.scriptErrorNumber = errAEEventFailed
+                command.scriptErrorString = "Window could not close synchronously."
+            }
             return nil
         }
 
@@ -206,7 +209,10 @@ final class ScriptWindow: NSObject {
             return nil
         }
 
-        windowContainer.close()
+        if !TerminalController.didCloseSynchronously([windowContainer], close: { windowContainer.close() }) {
+            command.scriptErrorNumber = errAEEventFailed
+            command.scriptErrorString = "Window could not close synchronously."
+        }
         return nil
     }
 

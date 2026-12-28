@@ -343,11 +343,12 @@ struct ControlRoomWorkdirsPage: View {
         let token = UUID()
         leaveToken = token
         model.workdirsLeaveOwner = token
-        model.workdirsBeforeLeave = { [weak model] leave, stay in
+        model.workdirsBeforeLeave = { [weak model] leave, stay, allowConfirmation in
             guard let model else { return true }
             let key = PreviewSlot.workdirsKey(group: model.selection ?? "")
             let tabs = ghostty.previewStore.workbench(key)
             guard let current = tabs.current, current.dirty else { return true }
+            guard allowConfirmation else { return false }
             askDraftSheet { answer in
                 switch answer {
                 case .cancel:

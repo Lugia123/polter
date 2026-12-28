@@ -177,6 +177,7 @@ extension BaseTerminalController {
     /// there, in front, and leaves where it was the way a dragged pane
     /// always has (`polterLetGo`).
     func polterDrop(_ source: Ghostty.SurfaceView, onStackOf target: Ghostty.SurfaceView, at index: Int) {
+        guard !source.isManagedTabProvisional, !target.isManagedTabProvisional else { return }
         guard holdsStacks, surfaceTree.contains(target) else { return }
         if let stack = surfaceTree.stack(of: target), stack.members.contains(where: { $0 === source }) {
             // Along its own strip. `index` counts the tab itself; where it
@@ -209,6 +210,9 @@ extension BaseTerminalController {
     /// itself when it goes behind: then what its new pane shows has it.
     /// The answer is the tool's: applied, or why not.
     func polterMovePane(_ view: Ghostty.SurfaceView, onto target: Ghostty.SurfaceView, splitRight: Bool) -> (applied: Bool, text: String) {
+        guard !view.isManagedTabProvisional, !target.isManagedTabProvisional else {
+            return (false, "a managed terminal is still being created")
+        }
         guard surfaceTree.contains(target) else { return (false, "the terminal it goes to is not in a terminal tab") }
         guard view !== target else { return (false, "a terminal cannot be moved onto itself") }
         guard splitRight || holdsStacks else { return (false, "this window holds no stacks") }

@@ -242,6 +242,12 @@ pub fn deinit(self: *Thread) void {
 
 /// The main entrypoint for the thread.
 pub fn threadMain(self: *Thread, io: *termio.Termio) void {
+    // Also covers startup failures before Exec has installed a child waiter.
+    const managed_cli_key = switch (io.backend) {
+        .exec => |exec| exec.managed_cli_key,
+    };
+    defer if (managed_cli_key) |key| termio.Exec.markManagedCliEnded(io.surface_mailbox, key);
+
     // Call child function so we can use errors...
     self.threadMain_(io) catch |err| {
         log.warn("error in io thread err={}", .{err});
@@ -433,7 +439,7 @@ pub fn threadMain(self: *Thread, io: *termio.Termio) void {
     // If our loop is not stopped, then we need to keep running so that
     // messages are drained and we can wait for the surface to send a stop
     // message.
-    if (!self.loop.stopped()) {
+    if (managed_cli_key == null and !self.loop.stopped()) {
         log.warn("abrupt io thread exit detected, starting xev to drain mailbox", .{});
         defer log.debug("io thread fully exiting after abnormal failure", .{});
         self.flags.drain = true;
@@ -468,11 +474,34 @@ fn threadMain_(self: *Thread, io: *termio.Termio) !void {
     // to hook into the event loop as needed. The thread data is created
     // on the stack here so that it has a stable pointer throughout the
     // lifetime of the thread.
-    try io.threadEnter(self, &cb.data);
+    const surface = io.surface_mailbox.surface;
+    const managed = surface.managed_cli_key != null;
+    var stop_poll = if (managed) try @import("../poltergeist/ManagedCliTab.zig").StopPoll.init(
+        &surface.managed_tab_rollback.closing,
+    ) else null;
+    defer if (stop_poll) |*poll| poll.timer.deinit();
+
+    // Registration can enqueue callbacks borrowing cb.data. Stop before
+    // teardown, and never reenter this managed loop from the outer catch.
+    io.threadEnter(self, &cb.data) catch |err| {
+        if (managed) self.loop.stop();
+        return err;
+    };
     defer cb.data.deinit();
     defer io.threadExit(&cb.data);
+    defer if (managed) self.loop.stop();
 
+    if (stop_poll) |*poll| {
+        if (stopManagedBeforeRun(&self.loop, poll.requested)) return;
+        poll.arm(&self.loop);
+    }
     try self.run(&cb);
+}
+
+fn stopManagedBeforeRun(loop: *xev.Loop, closing: *const std.atomic.Value(bool)) bool {
+    if (!closing.load(.acquire)) return false;
+    loop.stop();
+    return true;
 }
 
 /// The event loop, and what has to happen after it stops. Apart from
@@ -1720,4 +1749,32 @@ test "3572: production screen sampling stamps both mailbox messages with watcher
     const report = std.mem.indexOf(u8, code, ".poltergeist_report = .{") orelse return error.MissingReport;
     try testing.expect(std.mem.indexOf(u8, code[heartbeat..report], ".monitor_epoch = self.quiescence_monitor_epoch") != null);
     try testing.expect(std.mem.indexOf(u8, code[report..], ".monitor_epoch = self.quiescence_monitor_epoch") != null);
+}
+
+test "3928: managed stop between watcher registration and run leaves kqueue callbacks uncalled" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const Fixture = struct {
+        fn complete(
+            fired: ?*bool,
+            _: *xev.Loop,
+            _: *xev.Completion,
+            result: xev.Timer.RunError!void,
+        ) xev.CallbackAction {
+            result catch return .disarm;
+            fired.?.* = true;
+            return .disarm;
+        }
+    };
+    var loop = try xev.Loop.init(.{});
+    defer loop.deinit();
+    var timer = try xev.Timer.init();
+    defer timer.deinit();
+    var completion: xev.Completion = .{};
+    var fired = false;
+    timer.run(&loop, &completion, 1, bool, &fired, Fixture.complete);
+    const closing: std.atomic.Value(bool) = .init(true);
+    try std.testing.expect(stopManagedBeforeRun(&loop, &closing));
+    try std.testing.expect(loop.stopped());
+    try loop.run(.until_done);
+    try std.testing.expect(!fired);
 }

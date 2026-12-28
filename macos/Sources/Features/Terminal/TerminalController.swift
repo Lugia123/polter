@@ -62,6 +62,11 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     /// This is set to false by init if the window managed by this controller should not be restorable.
     /// For example, terminals executing custom scripts are not restorable.
     private var restorable: Bool = true
+    private(set) var managedTabPending = false
+
+    override var undoManager: ExpiringUndoManager? {
+        managedTabPending ? nil : super.undoManager
+    }
 
     /// The configuration derived from the Ghostty config so we don't need to rely on references.
     private(set) var derivedConfig: DerivedConfig
@@ -232,7 +237,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         }
 
         // If our surface tree is now nil then we close our window.
-        if to.isEmpty {
+        if to.isEmpty && !managedTabPending {
             self.window?.close()
         }
     }
@@ -243,6 +248,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         moveFocusFrom oldView: Ghostty.SurfaceView? = nil,
         undoAction: String? = nil
     ) {
+        guard !managedTabPending else { return }
         // We have a special case if our tree is empty to close our tab immediately.
         // This makes it so that undo is handled properly.
         if newTree.isEmpty {
@@ -495,6 +501,172 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         let visibleWindow = parent.tabGroup?.selectedWindow ?? parent
         guard !visibleWindow.styleMask.contains(.fullScreen) else { return nil }
         return visibleWindow.frame
+    }
+
+    @MainActor
+    static func newManagedTab(
+        _ ghostty: Ghostty.App,
+        beside source: Ghostty.SurfaceView,
+        in parent: NSWindow,
+        planID: UInt64
+    ) -> Bool {
+        guard planID != 0, let app = ghostty.app, NSScreen.main != nil, ghostty.config.windowDecorations,
+              let sourceSurface = source.surface, let parentContent = parent.contentView,
+              let parentController = parent.windowController as? TerminalController,
+              parentController.ghostty === ghostty,
+              parent.tabbingMode != .disallowed else { return false }
+        if let fullscreen = parentController.fullscreenStyle,
+           fullscreen.isFullscreen && !fullscreen.supportsTabs { return false }
+
+        func sourceIsCurrent() -> Bool {
+            ghostty.app == app && source.surface == sourceSurface &&
+                source.homeWindow === parent && parent.contentView === parentContent &&
+                parent.windowController === parentController &&
+                BaseTerminalController.controller(owning: source) === parentController
+        }
+        guard sourceIsCurrent() else { return false }
+
+        let originalGroup = parent.tabGroup
+        let selected = originalGroup?.selectedWindow ?? parent
+        let selectedContent = selected.contentView
+        let key = NSApp.keyWindow
+        let keyContent = key?.contentView
+        let keyResponder = key?.firstResponder
+        let main = NSApp.mainWindow
+        let mainContent = main?.contentView
+        let appWasActive = NSApp.isActive
+
+        // Attach an empty tab first. Refused tabbing must not start a process,
+        // and a failed managed Surface must not leave an empty tab behind.
+        let controller = TerminalController(ghostty, withSurfaceTree: .init())
+        controller.restorable = false
+        controller.managedTabPending = true
+        guard let window = controller.window, let content = window.contentView else { return false }
+        var handedOff = false
+
+        func restoreBackgroundSelection() {
+            // Only undo selection of our new window. A different selection
+            // may have been made by a synchronous AppKit callback.
+            if let group = window.tabGroup, originalGroup == nil || group === originalGroup,
+               group.selectedWindow === window, let selectedContent,
+               selected.contentView === selectedContent,
+               group.windows.contains(where: { $0 === selected }) {
+                group.selectedWindow = selected
+            }
+            func canRestoreWindowFocus() -> Bool {
+                appWasActive && NSApp.isActive
+            }
+            func stillSelected(_ saved: NSWindow) -> Bool {
+                guard let current = saved.tabGroup?.selectedWindow else { return true }
+                return current === saved || current === window
+            }
+            guard canRestoreWindowFocus() else { return }
+            if NSApp.mainWindow === window, let main, let mainContent, main.contentView === mainContent,
+               NSApp.windows.contains(where: { $0 === main }), stillSelected(main), main.canBecomeMain {
+                main.makeMain()
+            }
+            guard canRestoreWindowFocus(), NSApp.keyWindow === window,
+                  let key, let keyContent, key.contentView === keyContent,
+                  NSApp.windows.contains(where: { $0 === key }), stillSelected(key), key.canBecomeKey else { return }
+            // AppKit retains each window's responder. Restore the saved pane
+            // only while the old window has a default responder.
+            if let responder = keyResponder as? NSView, responder.window === key,
+               key.firstResponder == nil || key.firstResponder === key {
+                key.makeFirstResponder(responder)
+            }
+            guard canRestoreWindowFocus(), key.contentView === keyContent, stillSelected(key),
+                  NSApp.keyWindow === window else { return }
+            key.makeKey()
+        }
+
+        func discardTab(_ provisional: Ghostty.SurfaceView?) -> Bool {
+            restoreBackgroundSelection()
+            if let provisional, let owner = BaseTerminalController.controller(owning: provisional) {
+                guard let remaining = try? owner.surfaceTree.removing(member: provisional) else { return false }
+                if let terminal = owner as? TerminalController {
+                    // An unexpected rehome must not close someone else's tab.
+                    let wasPending = terminal.managedTabPending
+                    terminal.managedTabPending = true
+                    terminal.surfaceTree = remaining
+                    terminal.managedTabPending = wasPending
+                } else {
+                    owner.surfaceTree = remaining
+                }
+            }
+            // Publishing a tree can synchronously rehome the exact view.
+            // Until it has no owner, neither close its original tab nor free it.
+            if let provisional, BaseTerminalController.controller(owning: provisional) != nil { return false }
+            if window.contentView === content, window.windowController === controller {
+                if controller.surfaceTree.isEmpty {
+                    window.close()
+                } else {
+                    controller.managedTabPending = false
+                }
+            }
+            return provisional.map { BaseTerminalController.controller(owning: $0) == nil } ?? true
+        }
+        defer { if !handedOff { _ = discardTab(nil) } }
+
+        guard sourceIsCurrent() else { return false }
+        if let group = parent.tabGroup, group.windows.contains(window) {
+            group.removeWindow(window)
+        }
+        guard sourceIsCurrent(), parent.tabGroup === originalGroup,
+              window.contentView === content, window.tabbingMode != .disallowed,
+              attachNewTab(window, to: parent, ordered: .above, groupFrame: newTabGroupFrame(parent)),
+              let tabGroup = parent.tabGroup,
+              originalGroup == nil || tabGroup === originalGroup else { return false }
+
+        func placementIsCurrent() -> Bool {
+            sourceIsCurrent() && window.contentView === content &&
+                window.windowController === controller && parent.tabGroup === tabGroup &&
+                window.tabGroup === tabGroup &&
+                tabGroup.windows.contains(where: { $0 === parent }) &&
+                tabGroup.windows.contains(where: { $0 === window })
+        }
+
+        restoreBackgroundSelection()
+        guard placementIsCurrent(), controller.surfaceTree.isEmpty,
+              tabGroup.selectedWindow !== window, NSApp.keyWindow !== window,
+              NSApp.mainWindow !== window else { return false }
+        let view = Ghostty.SurfaceView(app, managedPlanID: planID)
+        guard let surface = view.surface else { return false }
+        func canCommit() -> Bool {
+            placementIsCurrent() && view.surface == surface &&
+                controller.surfaceTree.isEmpty && view.window == nil &&
+                BaseTerminalController.controller(owning: view) == nil &&
+                tabGroup.selectedWindow !== window && NSApp.keyWindow !== window && NSApp.mainWindow !== window
+        }
+        // The Core may reject its final checks after this action returns.
+        // Keep the new Surface alive until it sends the matching finish action.
+        ghostty.holdManagedTab(.init(
+            app: app,
+            planID: planID,
+            surface: surface,
+            canCommit: canCommit,
+            publish: {
+                controller.surfaceTree = .init(view: view)
+                if BaseTerminalController.controller(owning: view) === controller {
+                    controller.focusedSurface = view
+                }
+                controller.relabelTabs()
+                restoreBackgroundSelection()
+                guard placementIsCurrent(), view.surface == surface,
+                      BaseTerminalController.controller(owning: view) === controller,
+                      controller.surfaceTree.members().count == 1,
+                      controller.focusedSurface === view,
+                      tabGroup.selectedWindow !== window, NSApp.keyWindow !== window,
+                      NSApp.mainWindow !== window else { return false }
+                view.finishManagedTabPublication()
+                controller.managedTabPending = false
+                return true
+            },
+            detach: { discardTab(view) },
+            release: { view.discardUncommittedManagedSurface() }
+        ))
+        handedOff = true
+        restoreBackgroundSelection()
+        return canCommit()
     }
 
     /// A tab holding an existing split tree, beside `neighbor` in its tab
@@ -845,6 +1017,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         _ node: SplitTree<Ghostty.SurfaceView>.Node,
         withConfirmation: Bool = true
     ) {
+        guard !managedTabPending else { return }
         // If this isn't the root then we're dealing with a split closure.
         // Nor is it when the root is a pane holding a stack: the next of its
         // terminals takes the place of the one that goes, and the tab stays.
@@ -872,6 +1045,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     }
 
     func closeTabImmediately(registerRedo: Bool = true) {
+        guard !managedTabPending else { return }
         guard let window = window else { return }
         guard let tabGroup = window.tabGroup,
                 tabGroup.windows.count > 1 else {
@@ -905,10 +1079,21 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         window.close()
     }
 
-    private func closeOtherTabsImmediately() {
-        guard let window = window else { return }
-        guard let tabGroup = window.tabGroup else { return }
-        guard tabGroup.windows.count > 1 else { return }
+    private static func canCloseManagedTabTargets(_ windows: [NSWindow]) -> Bool {
+        windows.allSatisfy { window in
+            guard let controller = window.windowController as? BaseTerminalController else { return true }
+            return (controller as? TerminalController)?.managedTabPending != true &&
+                !controller.surfaceTree.contains(where: { $0.isManagedTabProvisional })
+        }
+    }
+
+    @discardableResult
+    private func closeOtherTabsImmediately() -> Bool {
+        guard !managedTabPending else { return false }
+        guard let window, let tabGroup = window.tabGroup else { return true }
+        let targets = tabGroup.windows.filter { $0 !== window }
+        guard !targets.isEmpty else { return true }
+        guard Self.canCloseManagedTabTargets(targets) else { return false }
 
         // Start an undo grouping
         if let undoManager {
@@ -919,7 +1104,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         }
 
         // Iterate through all tabs except the current one.
-        for window in tabGroup.windows where window != self.window {
+        for window in targets {
             // We ignore any non-terminal tabs. They don't currently exist and we can't
             // properly undo them anyways so I'd rather ignore them and get a bug report
             // later if and when we introduce non-terminal tabs.
@@ -952,22 +1137,25 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
                 }
             }
         }
+        return true
     }
 
-    private func closeTabsOnTheRightImmediately() {
-        guard let window = window else { return }
-        guard let tabGroup = window.tabGroup else { return }
-        guard let currentIndex = tabGroup.windows.firstIndex(of: window) else { return }
+    @discardableResult
+    private func closeTabsOnTheRightImmediately() -> Bool {
+        guard !managedTabPending else { return false }
+        guard let window, let tabGroup = window.tabGroup,
+              let currentIndex = tabGroup.windows.firstIndex(of: window) else { return true }
 
-        let tabsToClose = tabGroup.windows.enumerated().filter { $0.offset > currentIndex }
-        guard !tabsToClose.isEmpty else { return }
+        let tabsToClose = Array(tabGroup.windows.dropFirst(currentIndex + 1))
+        guard !tabsToClose.isEmpty else { return true }
+        guard Self.canCloseManagedTabTargets(tabsToClose) else { return false }
 
         undoManager?.beginUndoGrouping()
         defer {
             undoManager?.endUndoGrouping()
         }
 
-        for (_, candidate) in tabsToClose {
+        for candidate in tabsToClose {
             if let controller = candidate.windowController as? TerminalController {
                 controller.closeTabImmediately(registerRedo: false)
             }
@@ -992,6 +1180,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
                 }
             }
         }
+        return true
     }
 
     /// Closes the current window (including any other tabs) immediately and
@@ -1005,7 +1194,9 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     /// the undo registration below has not run yet.
     func closeWindowImmediately() {
         guard let window else { return }
-        let control = (window.tabGroup?.windows ?? [window])
+        let targets = window.tabGroup?.windows ?? [window]
+        guard Self.canCloseManagedTabTargets(targets) else { return }
+        let control = targets
             .compactMap { $0.windowController as? ControlRoomController }
             .first
         guard let control else { return closeWindowImmediatelyNow() }
@@ -1013,14 +1204,45 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     }
 
     private func closeWindowImmediatelyNow() {
-        guard let window = window else { return }
+        guard let window else { return }
+        let targets = window.tabGroup?.windows ?? [window]
+        guard Self.canCloseManagedTabTargets(targets) else { return }
+        closeWindow(window, targets: targets)
+    }
+
+    /// Tools and scripts never present a sheet or enqueue a later close.
+    func closeWindowSynchronously() -> Bool {
+        guard let window else { return false }
+        let targets = window.tabGroup?.windows ?? [window]
+        guard Self.canCloseManagedTabTargets(targets),
+              targets.compactMap({ $0.windowController as? ControlRoomController })
+                  .allSatisfy({ $0.model.canLeaveWorkdirsImmediately() }) else { return false }
+        return Self.didCloseSynchronously(targets) {
+            closeWindow(window, targets: targets)
+        }
+    }
+
+    /// Observe every original target, including tabs that were already hidden.
+    static func didCloseSynchronously(_ targets: [NSWindow], close: () -> Void) -> Bool {
+        let expected = Set(targets.map { ObjectIdentifier($0) })
+        var closed = Set<ObjectIdentifier>()
+        let observer = NotificationCenter.default.publisher(for: NSWindow.willCloseNotification).sink { event in
+            guard let window = event.object as? NSWindow else { return }
+            closed.insert(ObjectIdentifier(window))
+        }
+        defer { observer.cancel() }
+        close()
+        return expected.isSubset(of: closed) && targets.allSatisfy { !$0.isVisible }
+    }
+
+    private func closeWindow(_ window: NSWindow, targets: [NSWindow]) {
 
         cancelPendingInitialPresentation()
 
         registerUndoForCloseWindow()
 
-        if let tabGroup = window.tabGroup, tabGroup.windows.count > 1 {
-            tabGroup.windows.forEach { window in
+        if targets.count > 1 {
+            targets.forEach { window in
                 // Clear out the surfacetree to ensure there is no undo state.
                 // This prevents unnecessary undos registered since AppKit may
                 // process them on later ticks so we can't just disable undo registration.
@@ -1190,9 +1412,13 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     }
 
     static private func closeAllWindowsImmediatelyNow() {
+        let controllers = all
+        guard Self.canCloseManagedTabTargets(controllers.flatMap {
+            $0.window.map { $0.tabGroup?.windows ?? [$0] } ?? []
+        }) else { return }
         let undoManager = (NSApp.delegate as? AppDelegate)?.undoManager
         undoManager?.beginUndoGrouping()
-        all.forEach { $0.closeWindowImmediately() }
+        controllers.forEach { $0.closeWindowImmediately() }
         // The control room is a window too, and has nothing running in it
         // to ask about.
         ControlRoomController.closeWithAllWindows()
@@ -1253,6 +1479,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
 
     /// The current undo state for this controller
     var undoState: UndoState? {
+        guard !managedTabPending else { return nil }
         guard let window else { return nil }
         guard !surfaceTree.isEmpty else { return nil }
         return .init(
@@ -1422,6 +1649,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     lazy private(set) var tabGroupCloseCoordinator = TabGroupCloseCoordinator()
 
     override func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard !managedTabPending else { return false }
         tabGroupCloseCoordinator.windowShouldClose(sender) { [weak self] scope in
             guard let self else { return }
             switch scope {
@@ -1568,6 +1796,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
 
         // If we only have one window then we have no other tabs to close
         guard tabGroup.windows.count > 1 else { return }
+        guard Self.canCloseManagedTabTargets(tabGroup.windows.filter { $0 !== window }) else { return }
 
         // Check if we have to confirm close.
         guard tabGroup.windows.contains(where: { window in
@@ -1601,6 +1830,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
 
         let tabsToClose = tabGroup.windows.enumerated().filter { $0.offset > currentIndex }
         guard !tabsToClose.isEmpty else { return }
+        guard Self.canCloseManagedTabTargets(tabsToClose.map { $0.element }) else { return }
 
         let needsConfirm = tabsToClose.contains { (_, candidate) in
             guard let controller = candidate.windowController as? TerminalController else {
@@ -1667,8 +1897,10 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     /// dialog used to go up, the close is refused and the agent is told. The
     /// person's own close (`closeTab(_:)` and friends) still asks.
     func closeFromTool(scope: ToolCloseScope, confirm: Bool) -> ToolCloseResult {
+        guard !managedTabPending else { return .refused }
         switch scope {
         case .thisTab:
+            if let window, !Self.canCloseManagedTabTargets([window]) { return .refused }
             // The same fall-through the menu item takes: a lone tab is a
             // window, and closing it as a tab would close the window anyway.
             guard (window?.tabGroup?.windows.count ?? 0) > 1 else {
@@ -1696,8 +1928,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
                 .filter { $0 != window }
                 .compactMap { $0.windowController as? TerminalController }
             guard others.contains(where: { self.toolCloseAsks($0.surfaceTree, confirm: confirm) }) else {
-                closeOtherTabsImmediately()
-                return .closed
+                return closeOtherTabsImmediately() ? .closed : .refused
             }
 
             // Refused, not asked (#989): the dialog that used to go up here
@@ -1716,8 +1947,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             guard !toClose.isEmpty else { return .closed }
 
             guard toClose.contains(where: { self.toolCloseAsks($0.surfaceTree, confirm: confirm) }) else {
-                closeTabsOnTheRightImmediately()
-                return .closed
+                return closeTabsOnTheRightImmediately() ? .closed : .refused
             }
 
             // Refused, not asked (#989): the dialog that used to go up here
@@ -1730,12 +1960,12 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             // Every tab in the group goes, so every tab in the group gets a
             // say -- the same sweep `closeWindow(_:)` makes.
             let windows: [NSWindow] = window.tabGroup?.windows ?? [window]
+            guard Self.canCloseManagedTabTargets(windows) else { return .refused }
             let controllers = windows.compactMap { $0.windowController as? TerminalController }
             guard controllers.contains(
                 where: { self.toolCloseAsks($0.surfaceTree, confirm: confirm) }
             ) else {
-                closeWindowImmediately()
-                return .closed
+                return closeWindowSynchronously() ? .closed : .refused
             }
 
             // Refused, not asked (#989): the dialog that used to go up here
@@ -1789,6 +2019,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         // if we're closing the window. If we don't have a tabgroup for any
         // reason we check ourselves.
         let windows: [NSWindow] = window.tabGroup?.windows ?? [window]
+        guard Self.canCloseManagedTabTargets(windows) else { return }
         let confirmControllers = windows
             .compactMap({ $0.windowController as? TerminalController })
             .filter({ $0.surfaceTree.contains(where: { $0.needsConfirmQuit }) })
@@ -1962,6 +2193,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     // MARK: - Notifications
 
     @objc private func onMoveTab(notification: SwiftUI.Notification) {
+        guard !managedTabPending else { return }
         guard let target = notification.object as? Ghostty.SurfaceView else { return }
         guard target == self.focusedSurface else { return }
         guard let window = self.window else { return }
@@ -1974,6 +2206,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         guard let windowController = window.windowController else { return }
         guard let tabGroup = windowController.window?.tabGroup else { return }
         guard let selectedWindow = tabGroup.selectedWindow else { return }
+        guard (selectedWindow.windowController as? TerminalController)?.managedTabPending != true else { return }
         let tabbedWindows = tabGroup.windows
         guard tabbedWindows.count > 0 else { return }
         guard let selectedIndex = tabbedWindows.firstIndex(where: { $0 == selectedWindow }) else { return }

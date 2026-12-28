@@ -169,6 +169,15 @@ final class ScriptTerminal: NSObject {
             return nil
         }
 
+        if let terminalController = controller as? TerminalController,
+           terminalController.surfaceTree.members().count == 1,
+           (terminalController.window?.tabGroup?.windows.count ?? 1) <= 1 {
+            if !terminalController.closeWindowSynchronously() {
+                command.scriptErrorNumber = errAEEventFailed
+                command.scriptErrorString = "Window could not close synchronously."
+            }
+            return nil
+        }
         controller.closeSurface(surfaceView, withConfirmation: false)
         return nil
     }

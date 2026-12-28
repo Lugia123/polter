@@ -303,7 +303,7 @@ class BaseTerminalController: NSWindowController,
         baseConfig config: Ghostty.SurfaceConfiguration? = nil
     ) -> Ghostty.SurfaceView? {
         // We can only create new splits for surfaces in our tree.
-        guard surfaceTree.root?.node(view: oldView) != nil else { return nil }
+        guard !oldView.isManagedTabProvisional, surfaceTree.root?.node(view: oldView) != nil else { return nil }
 
         // Create a new surface view
         guard let ghostty_app = ghostty.app else { return nil }
@@ -580,6 +580,7 @@ class BaseTerminalController: NSWindowController,
         _ view: Ghostty.SurfaceView,
         withConfirmation: Bool = true
     ) {
+        guard !view.isManagedTabProvisional else { return }
         guard let node = surfaceTree.root?.node(view: view) else {
             // Not what any pane shows, and still one of this tab's: it is
             // stacked behind another. A node knows only the view its pane
@@ -706,6 +707,7 @@ class BaseTerminalController: NSWindowController,
     /// (`removing(member:)`) and the pane stays; a pane of one goes. Nil
     /// when `view` is not here.
     func polterTakingOut(_ view: Ghostty.SurfaceView) -> (tree: SplitTree<Ghostty.SurfaceView>, focus: Ghostty.SurfaceView?)? {
+        guard !view.isManagedTabProvisional else { return nil }
         if surfaceTree.stack(of: view) != nil {
             guard let tree = try? surfaceTree.removing(member: view) else { return nil }
             let successor = surfaceTree.stack(of: view)?.members.first { $0 !== view && tree.isShown($0) }
@@ -749,6 +751,8 @@ class BaseTerminalController: NSWindowController,
         undoAction: String? = nil
     ) {
         // Setup our new split tree
+        guard !surfaceTree.contains(where: { $0.isManagedTabProvisional }),
+              !newTree.contains(where: { $0.isManagedTabProvisional }) else { return }
         let oldTree = surfaceTree
         surfaceTree = newTree
         if let newView {
@@ -1073,7 +1077,7 @@ class BaseTerminalController: NSWindowController,
     /// already refused a pane alone in its tab on its own strip.
     @objc private func ghosttySurfaceDragEndedOnTabStrip(_ notification: Notification) {
         guard let target = notification.object as? Ghostty.SurfaceView else { return }
-        guard surfaceTree.contains(target) else { return }
+        guard !target.isManagedTabProvisional, surfaceTree.contains(target) else { return }
         guard let neighbor = notification.userInfo?[Notification.Name.ghosttySurfaceDragEndedOnTabStripNeighborKey] as? NSWindow,
               let raw = notification.userInfo?[Notification.Name.ghosttySurfaceDragEndedOnTabStripOrderedKey] as? Int,
               let ordered = NSWindow.OrderingMode(rawValue: raw) else { return }
@@ -1281,6 +1285,7 @@ class BaseTerminalController: NSWindowController,
         destination: Ghostty.SurfaceView,
         zone: TerminalSplitDropZone
     ) {
+        guard !source.isManagedTabProvisional, !destination.isManagedTabProvisional else { return }
         // Map drop zone to split direction
         let direction: SplitTree<Ghostty.SurfaceView>.NewDirection
         switch zone {

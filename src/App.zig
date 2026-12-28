@@ -22,6 +22,7 @@ const log = std.log.scoped(.app);
 
 const poltergeistpkg = @import("poltergeist/main.zig");
 const scrollback = @import("termio/scrollback.zig");
+const termio = @import("termio.zig");
 
 /// Least time between telling one terminal it has messages. Agents talking
 /// to each other can produce a burst; being told once about all of it is
@@ -757,6 +758,16 @@ poltergeist_epoch: ?std.Io.Timestamp = null,
 /// `poltergeist-mcp` is on, so the default build opens nothing.
 poltergeist_server: ?poltergeistpkg.Server = null,
 
+// The exec thread only attaches the pre-reap process reference. Registration
+// and all authorization/lifecycle decisions belong to the App thread.
+/// Points to the plan only during the synchronous managed-tab action.
+managed_cli_tab: ?*ManagedCliTab = null,
+
+managed_cli_launches: ?poltergeistpkg.WebDebuggerLaunch = null,
+managed_cli_mutex: std.Io.Mutex = .init,
+managed_cli_end_due: std.atomic.Value(bool) = .init(false),
+managed_search_end_due: std.atomic.Value(bool) = .init(false),
+
 /// App-thread state. Only a verified native-host connection can create a
 /// request. The normal IPC listener cannot bootstrap one.
 web_debugger: ?WebDebuggerRequest = null,
@@ -1018,7 +1029,12 @@ pub fn deinit(self: *App) void {
     for (self.surfaces.items) |surface| surface.deinit();
     self.surfaces.deinit(self.alloc);
 
+    self.drainManagedClis(false);
+    // A connection can still enter the managed epoch gate until Server
+    // joins its threads. Keep the registry allocated until then.
     if (self.poltergeist_server) |*srv| srv.deinit();
+    if (self.managed_cli_launches) |*launches| launches.deinit();
+    self.managed_cli_launches = null;
 
     // First, and joined before anything else is freed. Strictly each of
     // these borrows nothing from the app -- it copied what it needed and
@@ -1275,6 +1291,8 @@ pub fn tick(self: *App, rt_app: *apprt.App) !void {
     // person's own Agent CLIs gets one answer, and that answer is not freed
     // under anybody while the turn is using it (`ownClis`).
     self.ownClisRound();
+    if (self.managed_cli_end_due.swap(false, .acq_rel)) self.drainManagedClis(true);
+    if (self.managed_search_end_due.swap(false, .acq_rel)) self.drainManagedSearchEnds();
     if (self.web_debugger) |*request| self.tickWebDebugger(request.now(self));
 
     // Started here, on the first tick, because `self` has its address by
@@ -7557,6 +7575,288 @@ pub fn flushPoltergeistAlerts(self: *App, surface: *Surface) void {
     self.poltergeist_alerts.clearAndFree(self.alloc);
 }
 
+pub const ManagedCliTab = @import("poltergeist/ManagedCliTab.zig");
+
+/// Plans and native claim/receipt callbacks are main-thread only.
+pub fn isManagedCliTabThread() bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    const darwin = struct {
+        extern "c" fn pthread_main_np() c_int;
+    };
+    return darwin.pthread_main_np() == 1;
+}
+
+fn managedCliListener(self: *App) ?poltergeistpkg.Server.ListenerId {
+    const srv = if (self.poltergeist_server) |*server| server else return null;
+    return srv.managedListenerId();
+}
+
+/// Internal entry for a trusted planner with finalized direct CLI argv.
+/// The ordinary role launcher cannot supply a plan. A declined managed
+/// action never enters the ordinary new-tab, shell, or role-pending path.
+pub fn openManagedCliTab(
+    self: *App,
+    source_id: poltergeistpkg.Bus.Id,
+    argv: []const [:0]const u8,
+    cwd: []const u8,
+) !poltergeistpkg.Bus.Id {
+    if (!isManagedCliTabThread()) return error.ManagedTabUnavailable;
+    if (self.managed_cli_tab != null) return error.ManagedTabBusy;
+    const source = self.findSurfaceByID(source_id) orelse return error.UnknownTerminal;
+    if (self.isChatSurface(source_id)) return error.ManagedTabUnavailable;
+    const rt_app = self.poltergeist_rt_app orelse return error.NoRuntime;
+    const listener_id = self.managedCliListener() orelse return error.ManagedCliListenerUnavailable;
+    try termio.Exec.validateManagedDirect(argv);
+    if (std.mem.indexOfScalar(u8, cwd, 0) != null) return error.ManagedTabInvalidDirectory;
+    const directory = try poltergeistpkg.workdir.check(self.alloc, global.io(), cwd);
+    defer self.alloc.free(directory);
+
+    const deadline = self.poltergeistElapsedMs() +| 10_000;
+    var plan = try ManagedCliTab.init(self.alloc, listener_id, source_id, deadline, argv, directory);
+    defer plan.deinit();
+    self.managed_cli_tab = &plan;
+    defer self.managed_cli_tab = null;
+    errdefer if (plan.receipt()) |key| self.rollbackManagedCliTab(rt_app, plan.id, key);
+
+    const accepted = try rt_app.performAction(
+        .{ .surface = source },
+        .poltergeist_new_managed_tab,
+        .{ .plan_id = @intFromEnum(plan.id) },
+    );
+    if (!accepted) return error.ManagedTabRefused;
+    const key = plan.receipt() orelse return error.ManagedTabNotCreated;
+    const created = self.managedTabSurface(key) orelse return error.ManagedTabNotCreated;
+    if (!plan.canCommit(
+        self.managedCliListener(),
+        self.poltergeistElapsedMs(),
+        self.findSurfaceByID(plan.source) != null,
+        created.managed_cli_key,
+    )) return error.ManagedTabInvalidPlan;
+    if (self.poltergeist_rt_app != rt_app) return error.ManagedTabInvalidPlan;
+    if (!try rt_app.performAction(
+        .{ .surface = created },
+        .poltergeist_finish_managed_tab,
+        .{ .plan_id = @intFromEnum(plan.id), .commit = true },
+    )) return error.ManagedTabRefused;
+    // Native publication can run reentrant UI callbacks. Never touch the
+    // original pointer if it has already been destroyed during publication.
+    if (self.managedTabSurface(key)) |published| published.commitManagedTab();
+    return key.terminal_id;
+}
+
+fn managedTabSurface(self: *App, key: ManagedLaunch.Key) ?*Surface {
+    const surface = self.findSurfaceByID(key.terminal_id) orelse return null;
+    const actual = surface.managed_cli_key orelse return null;
+    return if (actual.eql(key)) surface else null;
+}
+
+fn rollbackManagedCliTab(self: *App, rt_app: *apprt.runtime.App, plan_id: ManagedCliTab.Id, key: ManagedLaunch.Key) void {
+    self.retireManagedCli(key);
+    const created = self.managedTabSurface(key) orelse return;
+    if (created.managed_tab_rollback.plan_id != @intFromEnum(plan_id)) return;
+    // Publish before dispatch so an exact Swift observer can finish even
+    // when the synchronous callback is refused or cannot be delivered.
+    created.managed_tab_rollback.cancel(global.io());
+    const acknowledged = rt_app.performAction(
+        .{ .surface = created },
+        .poltergeist_finish_managed_tab,
+        .{ .plan_id = @intFromEnum(plan_id), .commit = false },
+    ) catch |err| {
+        log.err("managed tab rollback callback failed err={}", .{err});
+        return;
+    };
+    if (!acknowledged) log.err("managed tab rollback was refused", .{});
+}
+
+pub fn claimManagedCliTab(self: *App, raw_id: u64) !ManagedCliTab.Claim {
+    if (!isManagedCliTabThread() or raw_id == 0) return error.ManagedTabInvalidPlan;
+    const plan = self.managed_cli_tab orelse return error.ManagedTabInvalidPlan;
+    const id: ManagedCliTab.Id = @enumFromInt(raw_id);
+    const claim = plan.claim(id, self.managedCliListener(), self.poltergeistElapsedMs()) orelse
+        return error.ManagedTabInvalidPlan;
+    errdefer plan.fail(id);
+    if (self.findSurfaceByID(plan.source) == null) return error.ManagedTabInvalidPlan;
+    return claim;
+}
+
+pub fn failManagedCliTab(self: *App, raw_id: u64) void {
+    if (!isManagedCliTabThread()) return;
+    if (self.managed_cli_tab) |plan| plan.fail(@enumFromInt(raw_id));
+}
+
+pub fn recordManagedCliTab(self: *App, raw_id: u64, surface: *Surface) !void {
+    if (!isManagedCliTabThread()) return error.ManagedTabInvalidPlan;
+    const plan = self.managed_cli_tab orelse return error.ManagedTabInvalidPlan;
+    const key = surface.managed_cli_key orelse return error.ManagedTabNotCreated;
+    if (surface.app != self or !self.hasSurface(surface) or
+        key.terminal_id != surface.id or key.listener_id != plan.claimedListener()) return error.ManagedTabNotCreated;
+    if (!plan.recordSurface(@enumFromInt(raw_id), key)) return error.ManagedTabInvalidPlan;
+    surface.managed_tab_rollback.plan_id = raw_id;
+}
+
+const ManagedLaunch = poltergeistpkg.WebDebuggerLaunch;
+
+/// Called only for a native surface explicitly created by a managed CLI
+/// launcher. A configured terminal command does not enter this path.
+pub fn beginManagedCli(self: *App, terminal_id: poltergeistpkg.Bus.Id) !ManagedLaunch.Key {
+    const listener_id = self.managedCliListener() orelse return error.ManagedCliListenerUnavailable;
+    if (self.managed_cli_tab) |plan| {
+        if (!plan.canStart(
+            listener_id,
+            self.poltergeistElapsedMs(),
+            self.findSurfaceByID(plan.source) != null,
+        )) return error.ManagedTabInvalidPlan;
+    }
+    self.managed_cli_mutex.lockUncancelable(global.io());
+    defer self.managed_cli_mutex.unlock(global.io());
+    if (self.managed_cli_launches == null) self.managed_cli_launches = .init(self.alloc);
+    return self.managed_cli_launches.?.begin(listener_id, terminal_id);
+}
+
+/// Called by the Exec thread before installing any waiter/reaper. No app
+/// callbacks or server authorization happen here.
+pub fn attachManagedCliProcess(self: *App, key: ManagedLaunch.Key, child: *?ManagedLaunch.ProcessRef) bool {
+    self.managed_cli_mutex.lockUncancelable(global.io());
+    defer self.managed_cli_mutex.unlock(global.io());
+    const launches = if (self.managed_cli_launches) |*registry| registry else return false;
+    return launches.attach(key, child);
+}
+
+/// Called by the IO thread. A sticky flag and a UI wake replace a
+/// blocking mailbox send during shutdown.
+pub fn markManagedCliEnded(self: *App, key: ManagedLaunch.Key) bool {
+    self.managed_cli_mutex.lockUncancelable(global.io());
+    defer self.managed_cli_mutex.unlock(global.io());
+    const launches = if (self.managed_cli_launches) |*registry| registry else return false;
+    if (!launches.markEnded(key)) return false;
+    self.managed_cli_end_due.store(true, .release);
+    return true;
+}
+
+fn drainManagedSearchEnds(self: *App) void {
+    if (comptime !@hasDecl(apprt.Surface, "core")) return;
+    // Reporting cleared counts can reenter the native UI and mutate the
+    // surface list. Reacquire the next candidate after each callback.
+    while (true) {
+        const ended = for (self.surfaces.items) |surface| {
+            const core = surface.core();
+            if (core.managedSearchEnded()) break core;
+        } else return;
+        ended.finishEndedManagedSearch();
+    }
+}
+
+/// The trusted verifier returns evidence and IDs to the App thread after
+/// independently proving the CLI session. It must never carry a Server
+/// pointer across threads or turns. Resolve the current inline Server on
+/// the App thread, where registration and listener teardown are serialized.
+/// The App predecessor and any inactive Server cursor are separate.
+pub fn registerManagedCliEpoch(
+    self: *App,
+    key: ManagedLaunch.Key,
+    expected: ?poltergeistpkg.Server.SessionEpoch,
+    server_previous: ?poltergeistpkg.Server.SessionEpoch,
+) !?ManagedEpochRegistration {
+    if (expected != null and expected != server_previous) return null;
+    const srv = if (self.poltergeist_server) |*server| server else return null;
+    {
+        self.managed_cli_mutex.lockUncancelable(global.io());
+        defer self.managed_cli_mutex.unlock(global.io());
+        const launches = if (self.managed_cli_launches) |*registry| registry else return null;
+        if (!launches.expectsVerifiedEpoch(key, expected)) return null;
+    }
+    const epoch = (try srv.registerVerifiedSession(key.listener_id, key.terminal_id, server_previous)) orelse return null;
+    return self.finishManagedCliEpoch(srv, key, expected, epoch);
+}
+
+pub const ManagedEpochRegistration = union(enum) {
+    associated: poltergeistpkg.Server.SessionEpoch,
+    /// If revocation produced a cursor, a new verification of this launch
+    /// can try again with expected=null and server_previous=cursor.
+    revoked: ?poltergeistpkg.Server.SessionEpoch,
+};
+
+fn finishManagedCliEpoch(
+    self: *App,
+    srv: *poltergeistpkg.Server,
+    key: ManagedLaunch.Key,
+    expected: ?poltergeistpkg.Server.SessionEpoch,
+    epoch: poltergeistpkg.Server.SessionEpoch,
+) ManagedEpochRegistration {
+    const cleared_previous: ?poltergeistpkg.Server.SessionEpoch = cleared: {
+        self.managed_cli_mutex.lockUncancelable(global.io());
+        defer self.managed_cli_mutex.unlock(global.io());
+        const launches = if (self.managed_cli_launches) |*registry| registry else break :cleared null;
+        if (launches.associateVerifiedEpoch(key, expected, epoch)) return .{ .associated = epoch };
+        const previous = expected orelse break :cleared null;
+        break :cleared if (launches.clearVerifiedEpoch(key, previous)) previous else null;
+    };
+    // Never enter Server while holding managed_cli_mutex. The server's
+    // synchronous admission gate takes those locks in the other order.
+    const cursor = srv.invalidateVerifiedSession(key.listener_id, key.terminal_id, epoch);
+    if (cleared_previous) |previous| self.closeManagedWebEpoch(key, previous);
+    return .{ .revoked = cursor };
+}
+
+fn managedCliEpochLive(
+    ctx: *anyopaque,
+    listener_id: poltergeistpkg.Server.ListenerId,
+    terminal_id: poltergeistpkg.Bus.Id,
+    epoch: poltergeistpkg.Server.SessionEpoch,
+) bool {
+    const self: *App = @ptrCast(@alignCast(ctx));
+    self.managed_cli_mutex.lockUncancelable(global.io());
+    defer self.managed_cli_mutex.unlock(global.io());
+    const launches = if (self.managed_cli_launches) |*registry| registry else return false;
+    return launches.verifiedEpochLive(listener_id, terminal_id, epoch);
+}
+
+/// The App thread consumes the original key, even during listener teardown.
+pub fn retireManagedCli(self: *App, key: ManagedLaunch.Key) void {
+    const retired = retired: {
+        self.managed_cli_mutex.lockUncancelable(global.io());
+        defer self.managed_cli_mutex.unlock(global.io());
+        const launches = if (self.managed_cli_launches) |*registry| registry else return;
+        break :retired launches.retireAssociated(key) orelse return;
+    };
+    const epoch = retired.verified_epoch orelse return;
+    if (self.poltergeist_server) |*srv| {
+        _ = srv.invalidateVerifiedSession(key.listener_id, key.terminal_id, epoch);
+    }
+    self.closeManagedWebEpoch(key, epoch);
+}
+
+fn closeManagedWebEpoch(self: *App, key: ManagedLaunch.Key, epoch: poltergeistpkg.Server.SessionEpoch) void {
+    const request = if (self.web_debugger) |*r| r else return;
+    if (request.selected) |candidate| {
+        if (managedCandidateMatches(candidate, key, epoch)) self.closeWebDebugger();
+        return;
+    }
+    for (request.candidates) |candidate| {
+        if (!managedCandidateMatches(candidate, key, epoch)) continue;
+        self.closeWebDebugger();
+        return;
+    }
+}
+
+fn managedCandidateMatches(candidate: WebDebuggerRequest.Candidate, key: ManagedLaunch.Key, epoch: poltergeistpkg.Server.SessionEpoch) bool {
+    return candidate.snapshot.terminal == key.terminal_id and
+        candidate.snapshot.session_generation == @intFromEnum(epoch);
+}
+
+fn drainManagedClis(self: *App, only_ended: bool) void {
+    while (true) {
+        const key = next: {
+            self.managed_cli_mutex.lockUncancelable(global.io());
+            defer self.managed_cli_mutex.unlock(global.io());
+            const launches = if (self.managed_cli_launches) |*registry| registry else return;
+            const next_key = if (only_ended) launches.firstEndedKey() else launches.firstKey();
+            break :next next_key orelse return;
+        };
+        self.retireManagedCli(key);
+    }
+}
+
 /// Open or close the agent socket to match the config.
 ///
 /// Turning it off tears the socket down rather than leaving it listening,
@@ -7564,6 +7864,7 @@ pub fn flushPoltergeistAlerts(self: *App, surface: *Surface) void {
 /// reach in any more.
 fn syncPoltergeistServer(self: *App, want: bool, max_agents: u16) !void {
     if (!want) {
+        self.drainManagedClis(false);
         self.closeWebDebugger();
         if (self.poltergeist_server) |*srv| {
             srv.deinit();
@@ -7609,6 +7910,7 @@ fn syncPoltergeistServer(self: *App, want: bool, max_agents: u16) !void {
         .func = submitPoltergeistRequest,
         .full = poltergeistAgentsFull,
         .agent_gone = poltergeistAgentGone,
+        .verified_session_gate = .{ .ctx = self, .live = managedCliEpochLive },
     }, max_agents);
     errdefer {
         self.poltergeist_server.?.deinit();
@@ -11260,6 +11562,7 @@ test "the worker pane passed over is the oldest in the tab, with its reason (#14
 /// for a terminal the runtime had not made yet, this is it, and an agent
 /// opened it (`Bus.Entry.opened_by_agent`, #989).
 pub fn claimAgentOpened(self: *App, surface: *Surface) void {
+    if (surface.managed_cli_key != null) return;
     const pending = self.poltergeist_agent_open orelse return;
     self.poltergeist_agent_open = null;
     defer if (pending.title) |t| self.alloc.free(t);
@@ -11960,7 +12263,8 @@ fn webDebuggerAccess(request: *const WebDebuggerRequest, candidate: WebDebuggerR
 fn poltergeistWebRead(ctx: *anyopaque, _: Allocator, caller_id: poltergeistpkg.Bus.Id) poltergeistpkg.WebDebugger.Read {
     const self: *App = @ptrCast(@alignCast(ctx));
     const rpc = self.poltergeist_dispatching orelse return .unauthorized;
-    if (rpc.settled.load(.acquire) or rpc.caller.terminalId() != caller_id) return .unauthorized;
+    if (rpc.settled.load(.acquire) or rpc.caller.terminalId() != caller_id or
+        !rpc.webSessionStillLive()) return .unauthorized;
     const generation = rpc.web_session_generation orelse return .unauthorized;
     const request = if (self.web_debugger) |*r| r else return .unauthorized;
     const candidate = request.selected orelse return .unauthorized;
@@ -11975,6 +12279,7 @@ fn poltergeistWebRead(ctx: *anyopaque, _: Allocator, caller_id: poltergeistpkg.B
         return .unauthorized;
     }
     if (!request.live(request.mailbox)) request.pairing.disconnect(request.host, now);
+    if (!rpc.webSessionStillLive()) return .unauthorized;
     return request.pairing.read(webDebuggerAccess(request, candidate), now);
 }
 
@@ -24689,4 +24994,137 @@ test "3928: App webRead checks the authenticated generation and exact consent li
     gate.generation += 1;
     try t.expect(!app.webDebuggerConfirm(snapshot.request_id, snapshot.candidates[0].candidate_id));
     try t.expect((try app.webDebuggerPending(arena.allocator())) == null);
+}
+
+test "3928: App drains only the managed launch that reports exit" {
+    const t = std.testing;
+    var app: App = undefined;
+    app.managed_cli_mutex = .init;
+    app.managed_cli_end_due = .init(false);
+    app.managed_cli_launches = .init(t.allocator);
+    defer app.managed_cli_launches.?.deinit();
+    const listener_id: poltergeistpkg.Server.ListenerId = @enumFromInt(1);
+    const old_key = try app.managed_cli_launches.?.begin(listener_id, 42);
+    const replacement = try app.managed_cli_launches.?.restart(old_key);
+
+    try t.expect(!app.markManagedCliEnded(old_key));
+    try t.expect(!app.managed_cli_end_due.load(.acquire));
+    // The replacement has only a reservation when IO startup fails.
+    try t.expect(app.markManagedCliEnded(replacement));
+    try t.expect(app.managed_cli_end_due.swap(false, .acq_rel));
+    app.drainManagedClis(true);
+    try t.expect(app.managed_cli_launches.?.firstKey() == null);
+
+    const active = try app.managed_cli_launches.?.begin(listener_id, 42);
+    app.drainManagedClis(true);
+    try t.expect(app.managed_cli_launches.?.firstKey().?.eql(active));
+    app.drainManagedClis(false);
+    try t.expect(app.managed_cli_launches.?.firstKey() == null);
+}
+
+test "3928: managed association lost to exit revokes only its freshly issued epoch" {
+    if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const listener_id: poltergeistpkg.Server.ListenerId = @enumFromInt(1);
+    var app: App = undefined;
+    app.alloc = t.allocator;
+    app.managed_cli_mutex = .init;
+    app.managed_cli_end_due = .init(false);
+    app.managed_cli_launches = null;
+    app.web_debugger = null;
+    defer if (app.managed_cli_launches) |*launches| launches.deinit();
+    app.poltergeist_server = .{
+        .alloc = t.allocator,
+        .io = t.io,
+        .submit = .{
+            .ctx = &app,
+            .func = undefined,
+            .verified_session_gate = .{ .ctx = &app, .live = managedCliEpochLive },
+        },
+        .path = undefined,
+        .listener = undefined,
+        .listener_id = listener_id,
+        .slots = &.{},
+    };
+    const srv = &app.poltergeist_server.?;
+    defer srv.verified_sessions.deinit(t.allocator);
+    const key = try app.beginManagedCli(42);
+    var first_child = ManagedLaunch.ProcessRef.capturePosix(@intCast(std.c.getpid()));
+    try t.expect(app.attachManagedCliProcess(key, &first_child));
+
+    const first = (try app.registerManagedCliEpoch(key, null, null)).?.associated;
+    try t.expect(managedCliEpochLive(&app, listener_id, 42, first));
+
+    // A newly issued Server epoch races the IO thread's ended mark before
+    // its association is committed on App. No tick has cleaned up yet.
+    const uncommitted = (try srv.registerVerifiedSession(listener_id, 42, first)).?;
+    try t.expect(app.markManagedCliEnded(key));
+    try t.expect(!managedCliEpochLive(&app, listener_id, 42, first));
+    const cursor = app.finishManagedCliEpoch(srv, key, first, uncommitted).revoked.?;
+    app.drainManagedClis(true);
+    try t.expect(app.managed_cli_launches.?.firstKey() == null);
+
+    const replacement = try app.beginManagedCli(42);
+    var second_child = ManagedLaunch.ProcessRef.capturePosix(@intCast(std.c.getpid()));
+    try t.expect(app.attachManagedCliProcess(replacement, &second_child));
+    const live_epoch = (try app.registerManagedCliEpoch(replacement, null, cursor)).?.associated;
+    try t.expect(app.finishManagedCliEpoch(srv, key, first, uncommitted).revoked == null);
+    try t.expect(managedCliEpochLive(&app, listener_id, 42, live_epoch));
+    try t.expect(srv.invalidateVerifiedSession(listener_id, 42, live_epoch) != null);
+}
+
+test "3928: a transient managed rotation failure can retry on the same launch" {
+    if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const listener_id: poltergeistpkg.Server.ListenerId = @enumFromInt(1);
+    var app: App = undefined;
+    app.alloc = t.allocator;
+    app.managed_cli_mutex = .init;
+    app.managed_cli_launches = null;
+    app.web_debugger = null;
+    defer if (app.managed_cli_launches) |*launches| launches.deinit();
+    app.poltergeist_server = .{
+        .alloc = t.allocator,
+        .io = t.io,
+        .submit = .{ .ctx = undefined, .func = undefined },
+        .path = undefined,
+        .listener = undefined,
+        .listener_id = listener_id,
+        .slots = &.{},
+    };
+    const srv = &app.poltergeist_server.?;
+    defer srv.verified_sessions.deinit(t.allocator);
+    const key = try app.beginManagedCli(42);
+    var child = ManagedLaunch.ProcessRef.capturePosix(@intCast(std.c.getpid()));
+    try t.expect(app.attachManagedCliProcess(key, &child));
+    const first = (try app.registerManagedCliEpoch(key, null, null)).?.associated;
+
+    const launches = &app.managed_cli_launches.?;
+    try t.expect(launches.expectsVerifiedEpoch(key, first));
+    const uncommitted = (try srv.registerVerifiedSession(listener_id, 42, first)).?;
+    // Force only the second OS identity check to see the wrong start time.
+    // The same launch and process remain registered during this interleave.
+    const saved_process = &launches.entries.getPtr(42).?.process.?;
+    const started = saved_process.posix.started;
+    saved_process.posix.started = started ^ 1;
+    try t.expect(launches.liveProcess(key) == null);
+    const cursor = app.finishManagedCliEpoch(srv, key, first, uncommitted).revoked.?;
+    saved_process.posix.started = started;
+
+    try t.expect(launches.expectsVerifiedEpoch(key, null));
+    try t.expect(!managedCliEpochLive(&app, listener_id, 42, first));
+    try t.expect(!managedCliEpochLive(&app, listener_id, 42, uncommitted));
+    try t.expect((try app.registerManagedCliEpoch(key, null, first)) == null);
+    try t.expect((try app.registerManagedCliEpoch(key, null, uncommitted)) == null);
+    const replacement = (try app.registerManagedCliEpoch(key, null, cursor)).?.associated;
+    try t.expect(launches.firstKey().?.eql(key));
+    try t.expect(managedCliEpochLive(&app, listener_id, 42, replacement));
+
+    try t.expect(app.finishManagedCliEpoch(srv, key, first, uncommitted).revoked == null);
+    try t.expect(managedCliEpochLive(&app, listener_id, 42, replacement));
+    try t.expect(!managedCliEpochLive(&app, listener_id, 42, first));
+}
+
+test {
+    _ = ManagedCliTab;
 }

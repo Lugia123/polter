@@ -6,6 +6,8 @@ const renderer = @import("../renderer.zig");
 const termio = @import("../termio.zig");
 const BlockingQueue = @import("../datastruct/main.zig").BlockingQueue;
 
+const ManagedRollback = @import("../poltergeist/ManagedCliTab.zig").Rollback;
+
 const log = std.log.scoped(.io_writer);
 
 /// A queue used for storing messages that is periodically drained.
@@ -31,6 +33,7 @@ pub const Mailbox = union(enum) {
     spsc: struct {
         queue: *Queue,
         wakeup: xev.Async,
+        managed: ?*const ManagedRollback = null,
     },
 
     /// Init the SPSC writer.
@@ -67,6 +70,18 @@ pub const Mailbox = union(enum) {
     ) void {
         switch (self.*) {
             .spsc => |*mb| send: {
+                if (mb.managed) |managed| {
+                    if (managed.closing.load(.acquire)) {
+                        msg.deinit();
+                        return;
+                    }
+                    if (!managed.committed.load(.acquire)) {
+                        const result = mb.queue.pushCoalescing(global.io(), msg, &.{ .resize, .change_config });
+                        if (result.displaced) |old| old.deinit();
+                        if (!result.accepted) msg.deinit();
+                        return;
+                    }
+                }
                 // Try to write to the queue with an instant timeout. This is the
                 // fast path because we can queue without a lock.
                 if (mb.queue.push(global.io(), msg, .{ .instant = {} }) > 0) break :send;
@@ -92,7 +107,14 @@ pub const Mailbox = union(enum) {
                 // here.
                 if (mutex) |m| m.unlock(global.io());
                 defer if (mutex) |m| m.lockUncancelable(global.io());
-                if (mb.queue.push(global.io(), msg, .{ .forever = {} }) == 0) msg.deinit();
+                if (mb.managed) |managed| {
+                    // No reader may wait on a full queue after the owning
+                    // loop seals the producers.
+                    while (!managed.closing.load(.acquire)) {
+                        if (mb.queue.push(global.io(), msg, .{ .ns = 10 * std.time.ns_per_ms }) != 0) return;
+                    }
+                    msg.deinit();
+                } else if (mb.queue.push(global.io(), msg, .{ .forever = {} }) == 0) msg.deinit();
             },
         }
     }
@@ -107,3 +129,20 @@ pub const Mailbox = union(enum) {
         }
     }
 };
+
+test "3928: a full provisional or sealed managed IO queue never waits" {
+    const t = std.testing;
+    var lifecycle: ManagedRollback = .{};
+    var mailbox = try Mailbox.initSPSC(t.allocator);
+    defer mailbox.deinit(t.allocator);
+    mailbox.spsc.managed = &lifecycle;
+    const queue = mailbox.spsc.queue;
+    for (0..64) |_| {
+        try t.expect(queue.push(t.io, .{ .focused = true }, .{ .instant = {} }) != 0);
+    }
+    mailbox.send(.{ .focused = false }, null);
+    lifecycle.cancel(t.io);
+    mailbox.send(.{ .focused = false }, null);
+    for (0..64) |_| try t.expect(queue.pop(t.io).?.focused);
+    try t.expect(queue.pop(t.io) == null);
+}

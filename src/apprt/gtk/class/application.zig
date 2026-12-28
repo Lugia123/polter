@@ -837,6 +837,8 @@ pub const Application = extern struct {
             // Moving panes by tool is macOS and Windows; the tool says
             // `Unsupported` here, from the out cell nobody wrote.
             .poltergeist_move_pane,
+            .poltergeist_new_managed_tab,
+            .poltergeist_finish_managed_tab,
 
             // Poltergeist's own UI is macOS-only so far, and the tab mark
             // is part of it. GTK keeps its tabs unmarked rather than

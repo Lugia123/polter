@@ -995,6 +995,20 @@ typedef struct {
   ghostty_action_new_tab_by_e by;
 } ghostty_action_new_tab_s;
 
+// macOS only. An opaque plan for synchronous main-thread consumption.
+// A host that cannot create the requested tab must refuse the action.
+typedef struct {
+  uint64_t plan_id;
+} ghostty_action_poltergeist_new_managed_tab_s;
+
+// Synchronous main-thread finalization. The action target is the precise
+// new surface. A refused commit leaves it pending for rollback. The host
+// owns the handle returned by ghostty_surface_new_managed_cli.
+typedef struct {
+  uint64_t plan_id;
+  bool commit;
+} ghostty_action_poltergeist_finish_managed_tab_s;
+
 // apprt.action.OpenConfig
 typedef enum {
   // Open the config in the OS default editor.
@@ -1580,6 +1594,8 @@ typedef enum {
   GHOSTTY_ACTION_POLTERGEIST_PANE,
   GHOSTTY_ACTION_POLTERGEIST_NEW_STACKED,
   GHOSTTY_ACTION_POLTERGEIST_MOVE_PANE,
+  GHOSTTY_ACTION_POLTERGEIST_NEW_MANAGED_TAB,
+  GHOSTTY_ACTION_POLTERGEIST_FINISH_MANAGED_TAB,
 } ghostty_action_tag_e;
 
 typedef union {
@@ -1639,6 +1655,8 @@ typedef union {
   ghostty_action_poltergeist_pane_s poltergeist_pane;
   ghostty_action_poltergeist_new_stacked_s poltergeist_new_stacked;
   ghostty_action_poltergeist_move_pane_s poltergeist_move_pane;
+  ghostty_action_poltergeist_new_managed_tab_s poltergeist_new_managed_tab;
+  ghostty_action_poltergeist_finish_managed_tab_s poltergeist_finish_managed_tab;
 } ghostty_action_u;
 
 typedef struct {
@@ -2008,6 +2026,16 @@ GHOSTTY_API bool ghostty_surface_set_scrollback_journal(ghostty_surface_t, const
 
 GHOSTTY_API ghostty_surface_t ghostty_surface_new(ghostty_app_t,
                                                      const ghostty_surface_config_s*);
+// macOS main thread only, during the managed-tab action. The options
+// describe a tab view, with no command, input, environment, cwd, restore, or
+// wait_after_command overrides. A failed claim returns NULL without fallback.
+GHOSTTY_API ghostty_surface_t ghostty_surface_new_managed_cli(
+    ghostty_app_t, const ghostty_surface_config_s*, uint64_t plan_id);
+// Main thread, with the host still owning the exact surface handle.
+// 0: no matching rollback. 1: detach UI and retain the handle.
+// 2: detach UI if needed and release the handle once on the main thread.
+GHOSTTY_API uint8_t ghostty_surface_managed_rollback_state(
+    ghostty_surface_t, uint64_t plan_id);
 // Why the last ghostty_surface_new on this app returned NULL, as text an apprt
 // can show a person: the error's name, then what the failing code knew (for
 // OpenGL on Windows, the driver that was there and the version it offered).

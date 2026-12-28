@@ -49,11 +49,12 @@ extension TerminalController {
         // Every terminal Polter has open, by handle, from one reading of
         // every tab -- the stacked ones included (`SplitTree` iterates
         // members). Two readings a moment apart could straddle a close.
-        let controllers = TerminalController.all
+        let controllers = TerminalController.all.filter { !$0.managedTabPending }
         var everywhere: [UInt: PolterArrangePlan.Placed<Ghostty.SurfaceView>] = [:]
         for controller in controllers {
             for view in controller.surfaceTree {
-                guard let handle = PoltergeistLayoutCell.surfaceHandle(for: view) else { continue }
+                guard !view.isManagedTabProvisional,
+                      let handle = PoltergeistLayoutCell.surfaceHandle(for: view) else { continue }
                 everywhere[handle] = .init(
                     view: view,
                     home: ObjectIdentifier(controller),

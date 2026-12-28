@@ -252,6 +252,11 @@ extension Ghostty {
         /// Note: eventually, all surface access will be through this, but presently its in a transition
         /// state so we're mixing this with direct surface access.
         private(set) var surfaceModel: Ghostty.Surface?
+        private(set) var isManagedTabProvisional = false
+
+        func finishManagedTabPublication() {
+            isManagedTabProvisional = false
+        }
 
         /// Returns the underlying C value for the surface. See "note" on surfaceModel.
         override var surface: ghostty_surface_t? {
@@ -348,8 +353,14 @@ extension Ghostty {
         // We need to support being a first responder so that we can get input events
         override var acceptsFirstResponder: Bool { return true }
 
-        init(_ app: ghostty_app_t, baseConfig: SurfaceConfiguration? = nil, uuid: UUID? = nil) {
+        init(
+            _ app: ghostty_app_t,
+            baseConfig: SurfaceConfiguration? = nil,
+            uuid: UUID? = nil,
+            managedPlanID: UInt64? = nil
+        ) {
             self.markedText = NSMutableAttributedString()
+            self.isManagedTabProvisional = managedPlanID != nil
 
             // Our initial config always is our application wide config.
             if let appDelegate = NSApplication.shared.delegate as? AppDelegate {
@@ -503,9 +514,25 @@ extension Ghostty {
             ) { [weak self] event in self?.localEventHandler(event) }
 
             // Setup our surface. This will also initialize all the terminal IO.
-            let surface_cfg = baseConfig ?? SurfaceConfiguration()
-            let surface = surface_cfg.withCValue(view: self) { surface_cfg_c in
-                ghostty_surface_new(app, &surface_cfg_c)
+            let surface: ghostty_surface_t?
+            if let planID = managedPlanID {
+                guard planID != 0, baseConfig == nil, uuid == nil else {
+                    self.error = Ghostty.Error.apiFailed
+                    return
+                }
+                var config = SurfaceConfiguration()
+                config.context = GHOSTTY_SURFACE_CONTEXT_TAB
+                surface = config.withCValue(view: self) { opts in
+                    ghostty_surface_new_managed_cli(app, &opts, planID)
+                }
+                if surface == nil, let reason = ghostty_app_last_error(app) {
+                    Ghostty.logger.warning("managed tab creation failed: \(String(cString: reason), privacy: .private)")
+                }
+            } else {
+                let config = baseConfig ?? SurfaceConfiguration()
+                surface = config.withCValue(view: self) { opts in
+                    ghostty_surface_new(app, &opts)
+                }
             }
             guard let surface = surface else {
                 self.error = Ghostty.Error.apiFailed
@@ -522,6 +549,12 @@ extension Ghostty {
 
         required init?(coder: NSCoder) {
             fatalError("init(coder:) is not supported for this view")
+        }
+
+        /// Dispose of the newly created terminal even if AppKit moved its
+        /// view during managed tab creation. Leave its current window alone.
+        func discardUncommittedManagedSurface() {
+            surfaceModel = nil
         }
 
         deinit {

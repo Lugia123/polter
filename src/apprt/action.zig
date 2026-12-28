@@ -508,6 +508,10 @@ pub const Action = union(Key) {
     /// process.
     poltergeist_move_pane: PoltergeistMovePane,
 
+    /// macOS native, synchronous creation for a one-use core plan.
+    poltergeist_new_managed_tab: PoltergeistNewManagedTab,
+    poltergeist_finish_managed_tab: PoltergeistFinishManagedTab,
+
     /// Sync with: ghostty_action_tag_e
     pub const Key = enum(c_int) {
         quit,
@@ -601,6 +605,8 @@ pub const Action = union(Key) {
         poltergeist_pane,
         poltergeist_new_stacked,
         poltergeist_move_pane,
+        poltergeist_new_managed_tab,
+        poltergeist_finish_managed_tab,
 
         test "ghostty.h Action.Key" {
             try lib.checkGhosttyHEnum(Key, "GHOSTTY_ACTION_");
@@ -3084,6 +3090,39 @@ pub const PoltergeistScreenshot = struct {
         try testing.expectEqual(@as(usize, 40), @sizeOf(Out));
     }
 };
+
+pub const PoltergeistNewManagedTab = extern struct {
+    plan_id: u64,
+
+    test "ghostty.h ghostty_action_poltergeist_new_managed_tab_s" {
+        try lib.checkGhosttyHStruct(@This(), "ghostty_action_poltergeist_new_managed_tab_s", .{});
+    }
+};
+
+pub const PoltergeistFinishManagedTab = extern struct {
+    plan_id: u64,
+    commit: bool,
+
+    test "ghostty.h ghostty_action_poltergeist_finish_managed_tab_s" {
+        try lib.checkGhosttyHStruct(@This(), "ghostty_action_poltergeist_finish_managed_tab_s", .{});
+    }
+};
+
+test "3928: managed tab actions append tags without growing ordinary tab ABI" {
+    if (@sizeOf(usize) == 8) {
+        try std.testing.expectEqual(@as(usize, 24), @sizeOf(NewTab.C));
+        try std.testing.expectEqual(@as(usize, 16), @offsetOf(NewTab.C, "by"));
+    }
+    try std.testing.expectEqual(@as(usize, 24), @sizeOf(Action.CValue));
+    try std.testing.expectEqual(
+        @intFromEnum(Action.Key.poltergeist_move_pane) + 1,
+        @intFromEnum(Action.Key.poltergeist_new_managed_tab),
+    );
+    try std.testing.expectEqual(
+        @intFromEnum(Action.Key.poltergeist_new_managed_tab) + 1,
+        @intFromEnum(Action.Key.poltergeist_finish_managed_tab),
+    );
+}
 
 pub const NewTab = struct {
     working_directory: [:0]const u8 = "",

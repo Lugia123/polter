@@ -12,6 +12,65 @@ protocol GhosttyAppDelegate: AnyObject {
 
 extension Ghostty {
     class App: ObservableObject {
+        struct ManagedTabTransaction {
+            let app: ghostty_app_t
+            let planID: UInt64
+            let surface: ghostty_surface_t
+            let canCommit: @MainActor () -> Bool
+            let publish: @MainActor () -> Bool
+            let detach: @MainActor () -> Bool
+            let release: @MainActor () -> Void
+        }
+
+        @MainActor private var pendingManagedTab: ManagedTabTransaction?
+        @MainActor private var managedTabCallbackInProgress = false
+        @MainActor private var managedTabRollbackTimer: Timer?
+        @MainActor private var managedTabRollbackStarted = false
+
+        @MainActor
+        func holdManagedTab(_ transaction: ManagedTabTransaction) {
+            pendingManagedTab = transaction
+            managedTabRollbackStarted = false
+            let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] timer in
+                let timerID = ObjectIdentifier(timer)
+                MainActor.assumeIsolated {
+                    guard let self, let observer = self.managedTabRollbackTimer,
+                          ObjectIdentifier(observer) == timerID,
+                          !self.managedTabCallbackInProgress, let pending = self.pendingManagedTab else { return }
+                    self.managedTabCallbackInProgress = true
+                    defer { self.managedTabCallbackInProgress = false }
+                    _ = self.advanceManagedTabRollback(pending)
+                }
+            }
+            managedTabRollbackTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+
+        @MainActor
+        private func clearManagedTab() {
+            managedTabRollbackTimer?.invalidate()
+            managedTabRollbackTimer = nil
+            pendingManagedTab = nil
+        }
+
+        @MainActor
+        private func advanceManagedTabRollback(_ pending: ManagedTabTransaction) -> Bool {
+            guard app == pending.app, let current = pendingManagedTab,
+                  current.app == pending.app, current.planID == pending.planID,
+                  current.surface == pending.surface else { return false }
+            let state = ghostty_surface_managed_rollback_state(pending.surface, pending.planID)
+            guard state == 1 || state == 2 else { return false }
+            managedTabRollbackStarted = true
+            guard pending.detach() else { return false }
+            if state == 2 {
+                // Invalidate observation before Swift releases its only
+                // handle, so no later timer can query a freed Surface.
+                clearManagedTab()
+                pending.release()
+            }
+            return true
+        }
+
         enum Readiness: String {
             case loading, error, ready
         }
@@ -681,6 +740,13 @@ extension Ghostty {
             case GHOSTTY_ACTION_NEW_TAB:
                 return newTab(app, target: target, action: action.action.new_tab)
 
+            case GHOSTTY_ACTION_POLTERGEIST_NEW_MANAGED_TAB:
+                return newManagedTab(app, target: target, planID: action.action.poltergeist_new_managed_tab.plan_id)
+
+            case GHOSTTY_ACTION_POLTERGEIST_FINISH_MANAGED_TAB:
+                let finish = action.action.poltergeist_finish_managed_tab
+                return finishManagedTab(app, target: target, planID: finish.plan_id, commit: finish.commit)
+
             case GHOSTTY_ACTION_NEW_SPLIT:
                 newSplit(app, target: target, v: action.action.new_split)
 
@@ -1207,6 +1273,52 @@ extension Ghostty {
             default:
                 assertionFailure()
                 return false
+            }
+        }
+
+        private static func newManagedTab(
+            _ app: ghostty_app_t,
+            target: ghostty_target_s,
+            planID: UInt64
+        ) -> Bool {
+            guard Thread.isMainThread, planID != 0, target.tag == GHOSTTY_TARGET_SURFACE,
+                  let surface = target.target.surface,
+                  ghostty_surface_app(surface) == app,
+                  let view = self.surfaceView(from: surface),
+                  let appState = self.appState(fromView: view) else { return false }
+
+            // The plan and the target are valid only for this synchronous action.
+            return MainActor.assumeIsolated {
+                guard let parent = view.homeWindow, appState.pendingManagedTab == nil,
+                      !appState.managedTabCallbackInProgress else { return false }
+                appState.managedTabCallbackInProgress = true
+                defer { appState.managedTabCallbackInProgress = false }
+                return TerminalController.newManagedTab(appState, beside: view, in: parent, planID: planID)
+            }
+        }
+
+        private static func finishManagedTab(
+            _ app: ghostty_app_t,
+            target: ghostty_target_s,
+            planID: UInt64,
+            commit: Bool
+        ) -> Bool {
+            guard Thread.isMainThread, planID != 0, target.tag == GHOSTTY_TARGET_SURFACE,
+                  let surface = target.target.surface, let userdata = ghostty_app_userdata(app) else { return false }
+            let appState = Unmanaged<App>.fromOpaque(userdata).takeUnretainedValue()
+            return MainActor.assumeIsolated {
+                // Match the opaque handle before dereferencing any Surface userdata.
+                guard !appState.managedTabCallbackInProgress, let pending = appState.pendingManagedTab,
+                      pending.app == app, pending.planID == planID, pending.surface == surface else { return false }
+                appState.managedTabCallbackInProgress = true
+                defer { appState.managedTabCallbackInProgress = false }
+                if commit {
+                    guard !appState.managedTabRollbackStarted, pending.canCommit(), pending.publish() else { return false }
+                    appState.clearManagedTab()
+                } else {
+                    return appState.advanceManagedTabRollback(pending)
+                }
+                return true
             }
         }
 
@@ -1803,7 +1915,8 @@ extension Ghostty {
 
                     // See gotoTab for notes on this check. A lone tab is already
                     // a window of its own, so there is nothing to move.
-                    guard (surfaceView.homeWindow?.tabGroup?.windows.count ?? 0) > 1 else { return false }
+                    guard !surfaceView.isManagedTabProvisional,
+                          (surfaceView.homeWindow?.tabGroup?.windows.count ?? 0) > 1 else { return false }
 
                     surfaceView.homeWindow?.moveTabToNewWindow(nil)
 

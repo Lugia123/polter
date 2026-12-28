@@ -162,6 +162,23 @@ pub const ListenerId = enum(u64) { _ };
 pub const ConnectionId = enum(u64) { _ };
 pub const SessionEpoch = enum(u64) { _ };
 
+/// Installed by the App to gate binding, read submission and reply send.
+pub const VerifiedSessionGate = struct {
+    ctx: *anyopaque,
+    live: *const fn (*anyopaque, ListenerId, Bus.Id, SessionEpoch) bool,
+
+    fn allows(self: VerifiedSessionGate, listener_id: ListenerId, terminal_id: Bus.Id, epoch: SessionEpoch) bool {
+        return self.live(self.ctx, listener_id, terminal_id, epoch);
+    }
+};
+
+const WebReadGate = struct {
+    gate: VerifiedSessionGate,
+    listener_id: ListenerId,
+    terminal_id: Bus.Id,
+    epoch: SessionEpoch,
+};
+
 const VerifiedSession = struct {
     epoch: SessionEpoch,
     active: bool = true,
@@ -273,6 +290,7 @@ pub const Pending = struct {
     /// Snapshot of the verified session on this specific flow at submission.
     /// Only present for Web Debugger reads with a currently valid binding.
     web_session_generation: ?u64 = null,
+    web_read_gate: ?WebReadGate = null,
 
     /// A close-on-exec duplicate pins the original socket through cancel.
     /// Published under slots_mutex; held until the last Pending reference.
@@ -305,6 +323,13 @@ pub const Pending = struct {
     /// connection thread would then return -- taking the stack frame with
     /// it -- while the app's mailbox still held a pointer to it.
     refs: std.atomic.Value(u8) = .init(1),
+
+    /// Recheck after dispatch moved to the App thread. The transport also
+    /// rechecks its slot gate before starting the reply.
+    pub fn webSessionStillLive(self: *const Pending) bool {
+        const check = self.web_read_gate orelse return true;
+        return check.gate.allows(check.listener_id, check.terminal_id, check.epoch);
+    }
 
     /// Take a reference before handing this to another thread.
     pub fn retain(self: *Pending) void {
@@ -378,6 +403,10 @@ pub const Submit = struct {
     /// the connection thread outside slots_mutex; copy the observation and
     /// do potentially blocking verification elsewhere.
     authenticated_flow: ?*const fn (ctx: *anyopaque, flow: AuthenticatedFlow) void = null,
+
+    /// Called with slots_mutex held. It may take the App launch mutex;
+    /// App code must release that mutex before touching Server.
+    verified_session_gate: ?VerifiedSessionGate = null,
 
     fn call(self: Submit, pending: *Pending) void {
         self.func(self.ctx, pending);
@@ -545,6 +574,13 @@ fn setListenerId(self: *Server, id: ?ListenerId) void {
     self.slots_mutex.lockUncancelable(self.io);
     defer self.slots_mutex.unlock(self.io);
     self.listener_id = id;
+}
+
+/// Snapshot for an App-managed direct launch on this listener instance.
+pub fn managedListenerId(self: *Server) ?ListenerId {
+    self.slots_mutex.lockUncancelable(self.io);
+    defer self.slots_mutex.unlock(self.io);
+    return self.listener_id;
 }
 
 pub fn stop(self: *Server) void {
@@ -1133,7 +1169,12 @@ fn invalidateWebReads(self: *Server, terminal_id: Bus.Id, epoch: SessionEpoch, c
 /// so a delayed first-registration callback cannot recreate the session.
 fn activeSessionEpoch(self: *const Server, terminal_id: Bus.Id) ?SessionEpoch {
     const session = self.verified_sessions.get(terminal_id) orelse return null;
-    return if (session.active) session.epoch else null;
+    if (!session.active) return null;
+    if (self.submit.verified_session_gate) |gate| {
+        const listener_id = self.listener_id orelse return null;
+        if (!gate.allows(listener_id, terminal_id, session.epoch)) return null;
+    }
+    return session.epoch;
 }
 
 const web_session_unauthorized: wire.Response = .{ .json = "{\"status\":\"unauthorized\"}" };
@@ -1154,6 +1195,12 @@ fn beginWebRead(self: *Server, index: usize, pending: *Pending) void {
     const slot = &self.slots[index];
     const epoch = self.currentWebEpoch(slot) orelse return;
     pending.web_session_generation = @intFromEnum(epoch);
+    if (self.submit.verified_session_gate) |gate| pending.web_read_gate = .{
+        .gate = gate,
+        .listener_id = self.listener_id.?,
+        .terminal_id = pending.caller.terminalId().?,
+        .epoch = epoch,
+    };
     slot.web_read = pending;
 }
 
@@ -2429,7 +2476,7 @@ test "3928: Web Debugger session binding is per authenticated connection" {
     var server: Server = .{
         .alloc = testing.allocator,
         .io = testing.io,
-        .submit = undefined,
+        .submit = .{ .ctx = undefined, .func = undefined },
         .path = undefined,
         .listener = undefined,
         .slots = &slots,
@@ -2472,7 +2519,7 @@ test "3928: rotation cancels queued reads and rejects stale verification callbac
     var server: Server = .{
         .alloc = testing.allocator,
         .io = testing.io,
-        .submit = undefined,
+        .submit = .{ .ctx = undefined, .func = undefined },
         .path = undefined,
         .listener = undefined,
         .slots = &slots,
@@ -2540,7 +2587,7 @@ test "3928: a retired connection still owns its slot until the reaper joins it" 
     var server: Server = .{
         .alloc = testing.allocator,
         .io = testing.io,
-        .submit = undefined,
+        .submit = .{ .ctx = undefined, .func = undefined },
         .path = undefined,
         .listener = undefined,
         .slots = &slots,
@@ -2570,7 +2617,7 @@ test "3928: a first verifier registration cannot cross a listener restart" {
     var server: Server = .{
         .alloc = testing.allocator,
         .io = testing.io,
-        .submit = undefined,
+        .submit = .{ .ctx = undefined, .func = undefined },
         .path = undefined,
         .listener = undefined,
         .slots = &.{},
@@ -2623,7 +2670,7 @@ test "3928: revoking a started Web write shuts down its backpressured socket onl
     var server: Server = .{
         .alloc = testing.allocator,
         .io = io,
-        .submit = undefined,
+        .submit = .{ .ctx = undefined, .func = undefined },
         .path = undefined,
         .listener = undefined,
         .slots = &slots,
@@ -2870,4 +2917,57 @@ test "3928: final Web send and revocation decide whether a pipelined MCP call di
         try testing.expect(fixture.revoked.load(.acquire));
         try testing.expectEqual(@as(usize, 1), fixture.web_calls.load(.acquire));
     }
+}
+
+test "3928: a marked-ended managed session cannot bind or read before retirement" {
+    const Gate = struct {
+        live: bool = true,
+
+        fn allows(ctx: *anyopaque, _: ListenerId, _: Bus.Id, _: SessionEpoch) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.live;
+        }
+    };
+    var gate: Gate = .{};
+    var slots: [2]Slot = @splat(.{});
+    var server: Server = .{
+        .alloc = testing.allocator,
+        .io = testing.io,
+        .submit = .{ .ctx = undefined, .func = undefined, .verified_session_gate = .{
+            .ctx = &gate,
+            .live = Gate.allows,
+        } },
+        .path = undefined,
+        .listener = undefined,
+        .slots = &slots,
+    };
+    defer server.verified_sessions.deinit(testing.allocator);
+    const listener_id = nextWebIdentity(ListenerId).?;
+    server.setListenerId(listener_id);
+    const caller: Bus.Caller = .{ .terminal = 42 };
+    const first = nextWebIdentity(ConnectionId).?;
+    const second = nextWebIdentity(ConnectionId).?;
+    slots[0] = .{ .caller = caller, .connection_id = first };
+    slots[1] = .{ .caller = caller, .connection_id = second };
+    const epoch = (try server.registerVerifiedSession(listener_id, 42, null)).?;
+    try testing.expect(server.bindVerifiedConnection(listener_id, first, 42, epoch));
+    var queued: Pending = .{
+        .alloc = testing.allocator,
+        .arena = .init(testing.allocator),
+        .caller = caller,
+        .request = .web_diagnose,
+    };
+    defer queued.arena.deinit();
+    server.beginWebRead(0, &queued);
+    try testing.expect(queued.web_session_generation != null);
+    try testing.expect(queued.webSessionStillLive());
+
+    gate.live = false;
+    try testing.expect(!server.bindVerifiedConnection(listener_id, second, 42, epoch));
+    try testing.expect(!queued.webSessionStillLive());
+    try server.endWebRead(0, &queued);
+    queued.web_session_generation = null;
+    queued.web_read_gate = null;
+    server.beginWebRead(0, &queued);
+    try testing.expect(queued.web_session_generation == null);
 }

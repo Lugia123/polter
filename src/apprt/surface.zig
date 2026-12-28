@@ -193,6 +193,13 @@ pub const Message = union(enum) {
     /// Selected search index change
     search_selected: ?usize,
 
+    /// Managed search results are valid only until the main thread ends
+    /// the search. Results already queued then must never restore counts.
+    managed_search_result: struct {
+        generation: u64,
+        value: union(enum) { total: ?usize, selected: ?usize },
+    },
+
     /// Renderer pushed a new frame, redraw this surface.
     redraw,
 

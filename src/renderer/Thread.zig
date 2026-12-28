@@ -360,6 +360,13 @@ fn threadMain_(self: *Thread) !void {
     // Setup our thread QoS
     self.setQosClass();
 
+    const surface = self.renderer.surface_mailbox.surface;
+    var stop_poll = if (surface.managed_cli_key != null) try @import("../poltergeist/ManagedCliTab.zig").StopPoll.init(
+        &surface.managed_tab_rollback.renderer_stop,
+    ) else null;
+    defer if (stop_poll) |*poll| poll.timer.deinit();
+    defer if (stop_poll != null) self.loop.stop();
+
     // Run our loop start/end callbacks if the renderer cares.
     const has_loop = @hasDecl(rendererpkg.Renderer, "loopEnter");
     if (has_loop) try self.renderer.loopEnter(self);
@@ -398,6 +405,12 @@ fn threadMain_(self: *Thread) !void {
     // Arm the animation timer in case the renderer already needs
     // animation wakes (e.g. custom shaders loaded at startup).
     self.armAnimationTimer();
+
+    if (stop_poll) |*poll| {
+        if (poll.requested.load(.acquire)) return;
+        poll.tick = .{ .userdata = self, .callback = pollManagedSearch };
+        poll.arm(&self.loop);
+    }
 
     // Run
     log.debug("starting renderer thread", .{});
@@ -720,6 +733,28 @@ fn drawNowCallback(
     return .rearm;
 }
 
+fn syncManagedSearch(self: *Thread) bool {
+    const surface = self.renderer.surface_mailbox.surface;
+    if (surface.managed_cli_key == null) return false;
+    const update = surface.managed_search_updates.take(global.io());
+    if (update.viewport == .set) {
+        if (self.renderer.search_matches) |*old| old.arena.deinit();
+        self.renderer.search_matches = update.viewport.set;
+        self.renderer.search_matches_dirty = true;
+    }
+    if (update.selected == .set) {
+        if (self.renderer.search_selected_match) |*old| old.arena.deinit();
+        self.renderer.search_selected_match = update.selected.set;
+        self.renderer.search_matches_dirty = true;
+    }
+    return update.viewport == .set or update.selected == .set;
+}
+
+fn pollManagedSearch(userdata: *anyopaque) void {
+    const self: *Thread = @ptrCast(@alignCast(userdata));
+    if (self.syncManagedSearch()) _ = renderCallback(self, undefined, undefined, {});
+}
+
 fn renderCallback(
     self_: ?*Thread,
     _: *xev.Loop,
@@ -738,6 +773,8 @@ fn renderCallback(
         log.warn("render callback fired without data set", .{});
         return .disarm;
     };
+
+    _ = t.syncManagedSearch();
 
     // If the display is now unrealized, release GPU resources now
     // we're on the render thread, and do not try to update and draw

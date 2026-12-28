@@ -241,6 +241,47 @@ pub fn BlockingQueue(
             return self.len;
         }
 
+        /// For a parked consumer, reserve one slot per coalesced tag.
+        /// Move a replaced value to the tail so ordering still reflects
+        /// its latest update. The caller owns any displaced value.
+        pub fn pushCoalescing(
+            self: *Self,
+            io: std.Io,
+            value: T,
+            comptime tags: []const std.meta.Tag(T),
+        ) struct { accepted: bool, displaced: ?T = null } {
+            comptime std.debug.assert(tags.len <= bounds);
+            self.mutex.lockUncancelable(io);
+            defer self.mutex.unlock(io);
+
+            const tag = std.meta.activeTag(value);
+            var displaced: ?T = null;
+            if (std.mem.indexOfScalar(std.meta.Tag(T), tags, tag) != null) {
+                var i: Size = 0;
+                while (i < self.len) : (i += 1) {
+                    const index = (self.read + i) % bounds;
+                    if (std.meta.activeTag(self.data[index]) != tag) continue;
+                    displaced = self.data[index];
+                    while (i + 1 < self.len) : (i += 1) {
+                        self.data[(self.read + i) % bounds] = self.data[(self.read + i + 1) % bounds];
+                    }
+                    self.write = (self.write + bounds - 1) % bounds;
+                    self.len -= 1;
+                    break;
+                }
+                // Reserved slots remain available even if a diagnostic
+                // capacity limit lowered the ordinary producer ceiling.
+                if (self.len == bounds) return .{ .accepted = false };
+            } else if (self.full() or self.len >= bounds - tags.len) {
+                return .{ .accepted = false };
+            }
+
+            self.data[self.write] = value;
+            self.write = (self.write + 1) % bounds;
+            self.len += 1;
+            return .{ .accepted = true, .displaced = displaced };
+        }
+
         /// Pop a value from the queue without blocking.
         pub fn pop(self: *Self, io: std.Io) ?T {
             self.mutex.lockUncancelable(io);
@@ -603,4 +644,32 @@ test "an unbounded push that is woken while the queue is still full goes on wait
     try testing.expect(!gave_up);
     try testing.expect(pusher.result.load(.acquire) != 0);
     try testing.expectEqual(@as(?u64, 2), q.pop(io));
+}
+
+test "3928: full provisional queue retains final resize and config in update order" {
+    const t = std.testing;
+    const Value = union(enum) { resize: u32, change_config: u32, other: u32 };
+    const Q = BlockingQueue(Value, 4);
+    const queue = try Q.create(t.allocator);
+    defer queue.destroy(t.allocator);
+    const tags: []const std.meta.Tag(Value) = &.{ .resize, .change_config };
+
+    try t.expect(queue.pushCoalescing(t.io, .{ .other = 1 }, tags).accepted);
+    try t.expect(queue.pushCoalescing(t.io, .{ .other = 2 }, tags).accepted);
+    try t.expect(!queue.pushCoalescing(t.io, .{ .other = 3 }, tags).accepted);
+    try t.expect(queue.pushCoalescing(t.io, .{ .resize = 10 }, tags).accepted);
+    try t.expect(queue.pushCoalescing(t.io, .{ .change_config = 20 }, tags).accepted);
+
+    const resize_update = queue.pushCoalescing(t.io, .{ .resize = 11 }, tags);
+    try t.expect(resize_update.accepted);
+    try t.expectEqual(@as(u32, 10), resize_update.displaced.?.resize);
+    const config_update = queue.pushCoalescing(t.io, .{ .change_config = 21 }, tags);
+    try t.expect(config_update.accepted);
+    try t.expectEqual(@as(u32, 20), config_update.displaced.?.change_config);
+
+    try t.expectEqual(@as(u32, 1), queue.pop(t.io).?.other);
+    try t.expectEqual(@as(u32, 2), queue.pop(t.io).?.other);
+    try t.expectEqual(@as(u32, 11), queue.pop(t.io).?.resize);
+    try t.expectEqual(@as(u32, 21), queue.pop(t.io).?.change_config);
+    try t.expect(queue.pop(t.io) == null);
 }
