@@ -152,6 +152,25 @@ pub fn disconnect(self: *WebDebuggerPairing, host: Host, now_ms: u64) void {
     }
 }
 
+/// Deadline for this connection and grant only. A replaced request cannot
+/// acquire the deadline or revoke the authorization of its replacement.
+pub fn deadline(self: *const WebDebuggerPairing, scope: Scope) ?u64 {
+    if (self.pending) |pending| {
+        if (sameScope(pending.scope, scope)) return pending.deadline_ms;
+    }
+    const active = self.active orelse return null;
+    if (!sameScope(active, scope)) return null;
+    return self.core.deadline(scope.binding);
+}
+
+/// Called on the serialized state owner with time from its monotonic clock.
+pub fn expireScope(self: *WebDebuggerPairing, scope: Scope, now_ms: u64) bool {
+    const at = self.deadline(scope) orelse return false;
+    if (now_ms < at) return false;
+    self.revoke(scope);
+    return true;
+}
+
 pub fn expire(self: *WebDebuggerPairing, now_ms: u64) void {
     if (self.pending) |*pending| {
         if (now_ms >= pending.deadline_ms) self.clearPending();
@@ -172,7 +191,7 @@ fn sameHost(a: Host, b: Host) bool {
     return a.instance == b.instance and a.connection == b.connection;
 }
 
-fn sameScope(a: Scope, b: Scope) bool {
+pub fn sameScope(a: Scope, b: Scope) bool {
     return sameHost(a.host, b.host) and a.binding.page.generation == b.binding.page.generation and
         a.binding.page.document == b.binding.page.document and a.binding.lease == b.binding.lease;
 }
@@ -227,14 +246,14 @@ test "WebDebuggerPairing expires tickets and invalidates pending consent on disc
     defer pairing.deinit();
 
     const ticket = (try pairing.issue(testing.io, test_host, test_access, 100)).?;
-    const deadline = 100 + ticket_ttl_ms;
-    try testing.expect(!try pairing.redeem(test_host, test_access, ticket, deadline, 20));
+    const ticket_deadline_ms = 100 + ticket_ttl_ms;
+    try testing.expect(!try pairing.redeem(test_host, test_access, ticket, ticket_deadline_ms, 20));
 
     var next = test_access;
     next.binding.page.generation += 1;
-    const next_ticket = (try pairing.issue(testing.io, test_host, next, deadline)).?;
-    pairing.disconnect(test_host, deadline + 1);
-    try testing.expect(!try pairing.redeem(test_host, next, next_ticket, deadline + 1, 20));
+    const next_ticket = (try pairing.issue(testing.io, test_host, next, ticket_deadline_ms)).?;
+    pairing.disconnect(test_host, ticket_deadline_ms + 1);
+    try testing.expect(!try pairing.redeem(test_host, next, next_ticket, ticket_deadline_ms + 1, 20));
 }
 
 test "WebDebuggerPairing rejects stale updates and revocations after reconnect" {
@@ -265,4 +284,30 @@ test "WebDebuggerPairing rejects stale updates and revocations after reconnect" 
     try testing.expectEqual(WebDebugger.Read{ .count = 3 }, pairing.read(next, 106));
     pairing.revoke(current);
     try testing.expect(!pairing.publish(current, 107, 2, 4));
+}
+
+test "3928: idle expiry clears only the matching lease before flow cancellation" {
+    const testing = std.testing;
+    var pairing = init(testing.allocator);
+    defer pairing.deinit();
+    const host: Host = .{ .instance = 1, .connection = 1 };
+    const scope: Scope = .{ .host = host, .binding = test_access.binding };
+    const ticket = (try pairing.issue(testing.io, host, test_access, 100)).?;
+    try testing.expect(try pairing.redeem(host, test_access, ticket, 110, WebDebugger.max_lease_ms));
+    const deadline_ms = 110 + WebDebugger.max_lease_ms;
+    try testing.expectEqual(@as(?u64, deadline_ms), pairing.deadline(scope));
+    try testing.expect(!pairing.expireScope(scope, 111));
+
+    var replacement = test_access;
+    replacement.binding.page.generation += 1;
+    const new_host: Host = .{ .instance = 1, .connection = 2 };
+    const new_scope: Scope = .{ .host = new_host, .binding = replacement.binding };
+    const new_ticket = (try pairing.issue(testing.io, new_host, replacement, 112)).?;
+    try testing.expect(try pairing.redeem(new_host, replacement, new_ticket, 113, WebDebugger.max_lease_ms));
+    try testing.expect(!pairing.expireScope(scope, deadline_ms));
+    try testing.expectEqual(WebDebugger.Read{ .count = 0 }, pairing.read(replacement, deadline_ms));
+
+    try testing.expect(pairing.expireScope(new_scope, 113 + WebDebugger.max_lease_ms));
+    try testing.expectEqual(@as(WebDebugger.Read, .unauthorized), pairing.read(replacement, 113 + WebDebugger.max_lease_ms));
+    try testing.expect(!pairing.expireScope(new_scope, 113 + WebDebugger.max_lease_ms));
 }

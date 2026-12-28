@@ -150,6 +150,14 @@ def bundle(plugin):
         or release.get("version") != version
     ):
         raise Refusal("invalid_bundle", "Plugin and Chrome manifests disagree")
+    if (
+        manifest.get("permissions") != ["activeTab", "scripting"]
+        or manifest.get("optional_permissions") != ["nativeMessaging"]
+        or any(key in manifest for key in (
+            "host_permissions", "optional_host_permissions", "content_scripts", "externally_connectable",
+        ))
+    ):
+        raise Refusal("invalid_bundle", "Chrome permissions do not match the bundled extension")
     action, background = manifest.get("action"), manifest.get("background")
     if (not isinstance(action, dict) or action.get("default_popup") != "popup.html"
             or not isinstance(background, dict) or background.get("service_worker") != "worker.js"):

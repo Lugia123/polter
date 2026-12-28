@@ -102,6 +102,9 @@ pub fn slotCount(max_connections: usize) usize {
 /// socket -- which is what unblocks a thread parked in read -- and then
 /// join the thread.
 const Slot = struct {
+    /// Owned from claim until the reaper joins the old thread. A retired
+    /// connection clears stream before it can set finished.
+    occupied: bool = false,
     thread: ?std.Thread = null,
     stream: ?transport.Conn = null,
 
@@ -132,6 +135,15 @@ const Slot = struct {
     /// with `caller`.
     round: u64 = 0,
 
+    /// A different lifetime from the terminal's shared agent round.
+    connection_id: ?ConnectionId = null,
+    /// Kept until the slot closes, even after rotation. A previously bound
+    /// stream cannot be reused as a newly verified session's stream.
+    session_epoch: ?SessionEpoch = null,
+    /// Only a Web Debugger read can be canceled on session invalidation.
+    web_read: ?*Pending = null,
+    web_sending: bool = false,
+
     /// What the connection said about the program that started it
     /// (`agent_cli.Sighting`), checked and written back compactly as
     /// `{"pid":…,"env":{…}}`; empty when it said nothing. **In the slot
@@ -145,6 +157,38 @@ const Slot = struct {
     /// reap it without blocking.
     finished: std.atomic.Value(bool) = .init(false),
 };
+
+pub const ListenerId = enum(u64) { _ };
+pub const ConnectionId = enum(u64) { _ };
+pub const SessionEpoch = enum(u64) { _ };
+
+const VerifiedSession = struct {
+    epoch: SessionEpoch,
+    active: bool = true,
+};
+
+/// Observation from the actual authenticated connection, not evidence of its
+/// CLI session. Only the trusted launch verifier can establish the relation.
+pub const AuthenticatedFlow = struct {
+    listener_id: ListenerId,
+    id: ConnectionId,
+    terminal_id: Bus.Id,
+    peer: ?transport.Peer,
+};
+
+// Old tickets and callbacks can survive a listener restart. IDs are never
+// recycled during the lifetime of the Polter process, including at overflow.
+var next_web_identity: std.atomic.Value(u64) = .init(1);
+
+fn nextWebIdentity(comptime T: type) ?T {
+    var next = next_web_identity.load(.monotonic);
+    while (next != 0) {
+        if (next_web_identity.cmpxchgWeak(next, next +% 1, .monotonic, .monotonic)) |actual| {
+            next = actual;
+        } else return @enumFromInt(next);
+    }
+    return null;
+}
 
 /// What a connection says it is, beside its token in `auth`.
 ///
@@ -226,6 +270,15 @@ pub const Pending = struct {
     caller: Bus.Caller,
     request: rpc.Request,
 
+    /// Snapshot of the verified session on this specific flow at submission.
+    /// Only present for Web Debugger reads with a currently valid binding.
+    web_session_generation: ?u64 = null,
+
+    /// A close-on-exec duplicate pins the original socket through cancel.
+    /// Published under slots_mutex; held until the last Pending reference.
+    web_send_fd: ?c_int = null,
+    web_send_cancelled: std.atomic.Value(bool) = .init(false),
+
     /// Owns everything the request points at, so it stays valid for as long
     /// as either side still holds a reference.
     arena: std.heap.ArenaAllocator,
@@ -277,6 +330,9 @@ pub const Pending = struct {
     /// Drop one reference. The last one out frees it.
     pub fn release(self: *Pending) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (comptime bounded_web_write) {
+            if (self.web_send_fd) |fd| _ = std.c.close(fd);
+        }
         const alloc = self.alloc;
         self.arena.deinit();
         alloc.destroy(self);
@@ -318,6 +374,11 @@ pub const Submit = struct {
     /// Optional so tests and any other embedder can leave it out.
     agent_gone: ?*const fn (ctx: *anyopaque) void = null,
 
+    /// Optional internal observer for a trusted launch verifier. Called on
+    /// the connection thread outside slots_mutex; copy the observation and
+    /// do potentially blocking verification elsewhere.
+    authenticated_flow: ?*const fn (ctx: *anyopaque, flow: AuthenticatedFlow) void = null,
+
     fn call(self: Submit, pending: *Pending) void {
         self.func(self.ctx, pending);
     }
@@ -334,6 +395,11 @@ pub const Submit = struct {
 alloc: Allocator,
 io: std.Io,
 submit: Submit,
+
+/// Tests can force the unavailable transport path without a Windows runner.
+web_write_supported: bool = bounded_web_write,
+after_web_write: if (builtin.is_test) ?*const fn (*anyopaque) void else void =
+    if (builtin.is_test) null else {},
 
 /// How to reach this server, owned here. A filesystem path on POSIX and a
 /// `\\.\pipe\` name on Windows; the string is passed around and handed to
@@ -379,6 +445,11 @@ running: std.atomic.Value(bool) = .init(false),
 /// using. Changing the setting takes effect the next time the socket opens.
 slots: []Slot,
 slots_mutex: std.Io.Mutex = .init,
+listener_id: ?ListenerId = null,
+
+/// Current verified sessions by terminal, serialized with the connection
+/// slots. Terminal authentication and agent hooks never update this map.
+verified_sessions: std.AutoHashMapUnmanaged(Bus.Id, VerifiedSession) = .empty,
 
 /// The last round handed out (`agentRound`), under `slots_mutex`. One
 /// count for every terminal, so a round is never anybody else's.
@@ -449,6 +520,7 @@ pub fn deinit(self: *Server) void {
     }
     self.tokens.deinit(self.alloc);
     self.inflight.deinit(self.alloc);
+    self.verified_sessions.deinit(self.alloc);
 
     self.closeListener();
     transport.unlink(self.io, self.path);
@@ -457,13 +529,26 @@ pub fn deinit(self: *Server) void {
     self.* = undefined;
 }
 
-pub fn start(self: *Server) std.Thread.SpawnError!void {
+pub fn start(self: *Server) (std.Thread.SpawnError || error{ListenerIdExhausted})!void {
     std.debug.assert(self.listen_thread == null);
+    const id = nextWebIdentity(ListenerId) orelse return error.ListenerIdExhausted;
+    self.setListenerId(id);
     self.running.store(true, .release);
+    errdefer {
+        self.running.store(false, .release);
+        self.setListenerId(null);
+    }
     self.listen_thread = try std.Thread.spawn(.{}, listenMain, .{self});
 }
 
+fn setListenerId(self: *Server, id: ?ListenerId) void {
+    self.slots_mutex.lockUncancelable(self.io);
+    defer self.slots_mutex.unlock(self.io);
+    self.listener_id = id;
+}
+
 pub fn stop(self: *Server) void {
+    self.setListenerId(null);
     self.running.store(false, .release);
 
     if (self.listen_thread) |t| {
@@ -787,12 +872,12 @@ fn reapFinished(self: *Server) void {
             self.slots[i].finished.load(.acquire);
         const thread = if (done) self.slots[i].thread else null;
 
-        // Cleared before the join so nothing else can find the socket the
-        // finishing thread has already closed.
-        if (done) self.slots[i] = .{};
         self.slots_mutex.unlock(self.io);
 
-        if (thread) |t| t.join();
+        if (thread) |t| {
+            t.join();
+            self.releaseSlot(i);
+        }
     }
 }
 
@@ -854,8 +939,8 @@ fn claimSlot(self: *Server, stream: transport.Conn) ?usize {
     defer self.slots_mutex.unlock(self.io);
 
     for (0..self.slots.len) |i| {
-        if (self.slots[i].stream == null) {
-            self.slots[i] = .{ .stream = stream };
+        if (!self.slots[i].occupied) {
+            self.slots[i] = .{ .occupied = true, .stream = stream };
             return i;
         }
     }
@@ -941,6 +1026,249 @@ fn roundFor(self: *Server, id: Bus.Id) u64 {
     return self.rounds;
 }
 
+/// Internal entry point for the trusted launch verifier after it has proved
+/// the CLI session. Null is only for a terminal with no entry. Rotation
+/// presents the live epoch; restarting after explicit invalidation presents
+/// the cursor returned by invalidateVerifiedSession. No RPC calls this.
+pub fn registerVerifiedSession(
+    self: *Server,
+    listener_id: ListenerId,
+    terminal_id: Bus.Id,
+    previous: ?SessionEpoch,
+) Allocator.Error!?SessionEpoch {
+    var cancels: WebSendCancels = .{};
+    defer cancels.run();
+    self.slots_mutex.lockUncancelable(self.io);
+    defer self.slots_mutex.unlock(self.io);
+    if (self.listener_id != listener_id) return null;
+    if (terminal_id == 0 or terminal_id == Bus.not_a_terminal) return null;
+    const current = self.verified_sessions.get(terminal_id);
+    const last_epoch: ?SessionEpoch = if (current) |session| session.epoch else null;
+    if (last_epoch != previous) return null;
+    const epoch = nextWebIdentity(SessionEpoch) orelse return null;
+    try self.verified_sessions.put(self.alloc, terminal_id, .{ .epoch = epoch });
+    if (previous) |old| self.invalidateWebReads(terminal_id, old, &cancels);
+    return epoch;
+}
+
+/// Internal entry point for an independently verified process/flow relation.
+/// The verifier must capture connection_id for the actual stream it proved,
+/// and keep that ID across deferred work. A slot number or caller ID alone
+/// can never be used to bind a stream.
+pub fn bindVerifiedConnection(
+    self: *Server,
+    listener_id: ListenerId,
+    connection_id: ConnectionId,
+    terminal_id: Bus.Id,
+    epoch: SessionEpoch,
+) bool {
+    self.slots_mutex.lockUncancelable(self.io);
+    defer self.slots_mutex.unlock(self.io);
+    if (self.listener_id != listener_id or self.activeSessionEpoch(terminal_id) != epoch) return false;
+    for (self.slots) |*slot| {
+        if (slot.connection_id != connection_id) continue;
+        const caller = slot.caller orelse return false;
+        if (slot.listens or caller.terminalId() != terminal_id) return false;
+        if (slot.session_epoch) |bound| return bound == epoch;
+        slot.session_epoch = epoch;
+        return true;
+    }
+    return false;
+}
+
+/// A verified session ended. Late callbacks for an older epoch do nothing.
+/// The returned inactive cursor is required to register a fresh session.
+pub fn invalidateVerifiedSession(
+    self: *Server,
+    listener_id: ListenerId,
+    terminal_id: Bus.Id,
+    epoch: SessionEpoch,
+) ?SessionEpoch {
+    var cancels: WebSendCancels = .{};
+    defer cancels.run();
+    self.slots_mutex.lockUncancelable(self.io);
+    defer self.slots_mutex.unlock(self.io);
+    if (self.listener_id != listener_id) return null;
+    const session = self.verified_sessions.getPtr(terminal_id) orelse return null;
+    if (!session.active or session.epoch != epoch) return null;
+    session.active = false;
+    self.invalidateWebReads(terminal_id, epoch, &cancels);
+    const cursor = nextWebIdentity(SessionEpoch) orelse return null;
+    session.epoch = cursor;
+    return cursor;
+}
+
+/// Capture original sockets under slots_mutex, then shut them down outside
+/// that lock. The duplicate pins the socket even after the slot is reaped.
+const WebSendCancels = struct {
+    pending: [limit_max_connections]*Pending = undefined,
+    len: usize = 0,
+
+    fn add(self: *WebSendCancels, request: *Pending) void {
+        request.web_send_cancelled.store(true, .release);
+        request.retain();
+        self.pending[self.len] = request;
+        self.len += 1;
+    }
+
+    fn run(self: *const WebSendCancels) void {
+        for (self.pending[0..self.len]) |request| {
+            if (request.web_send_fd) |fd| stopWebSocket(fd);
+            request.release();
+        }
+    }
+};
+
+fn invalidateWebReads(self: *Server, terminal_id: Bus.Id, epoch: SessionEpoch, cancels: *WebSendCancels) void {
+    for (self.slots) |*slot| {
+        const caller = slot.caller orelse continue;
+        if (caller.terminalId() != terminal_id or slot.session_epoch != epoch) continue;
+        const pending = slot.web_read orelse continue;
+        pending.complete(self.io, web_session_unauthorized);
+        if (slot.web_sending) cancels.add(pending);
+    }
+}
+
+/// Requires slots_mutex. Keep the most recent epoch even after invalidation
+/// so a delayed first-registration callback cannot recreate the session.
+fn activeSessionEpoch(self: *const Server, terminal_id: Bus.Id) ?SessionEpoch {
+    const session = self.verified_sessions.get(terminal_id) orelse return null;
+    return if (session.active) session.epoch else null;
+}
+
+const web_session_unauthorized: wire.Response = .{ .json = "{\"status\":\"unauthorized\"}" };
+
+/// Requires slots_mutex. The epoch in an invalidated slot is a tombstone,
+/// not authorization.
+fn currentWebEpoch(self: *const Server, slot: *const Slot) ?SessionEpoch {
+    if (self.listener_id == null or slot.connection_id == null) return null;
+    const epoch = slot.session_epoch orelse return null;
+    const caller = slot.caller orelse return null;
+    const terminal_id = caller.terminalId() orelse return null;
+    return if (self.activeSessionEpoch(terminal_id) == epoch) epoch else null;
+}
+
+fn beginWebRead(self: *Server, index: usize, pending: *Pending) void {
+    self.slots_mutex.lockUncancelable(self.io);
+    defer self.slots_mutex.unlock(self.io);
+    const slot = &self.slots[index];
+    const epoch = self.currentWebEpoch(slot) orelse return;
+    pending.web_session_generation = @intFromEnum(epoch);
+    slot.web_read = pending;
+}
+
+/// Register a cancellable send before any bytes can reach the socket.
+/// Invalidation either wins this gate or shuts down the pinned socket.
+fn beginWebSend(self: *Server, index: usize, pending: *Pending) bool {
+    self.slots_mutex.lockUncancelable(self.io);
+    defer self.slots_mutex.unlock(self.io);
+    const slot = &self.slots[index];
+    if (slot.web_read != pending or pending.web_send_fd == null) return false;
+    const epoch = self.currentWebEpoch(slot) orelse return false;
+    if (pending.web_session_generation != @intFromEnum(epoch)) return false;
+    slot.web_sending = true;
+    return true;
+}
+
+fn webResponseForSend(self: *Server, index: usize, pending: *Pending) ?wire.Response {
+    if (!self.beginWebSend(index, pending)) return web_session_unauthorized;
+    return pending.response;
+}
+
+/// The final write and revocation race for ownership of the slot entry.
+/// If cancellation marked it first, this connection must leave its
+/// receive loop even if the final send happened to succeed.
+fn endWebRead(self: *Server, index: usize, pending: *Pending) error{WebWriteCancelled}!void {
+    self.slots_mutex.lockUncancelable(self.io);
+    defer self.slots_mutex.unlock(self.io);
+    const slot = &self.slots[index];
+    std.debug.assert(slot.web_read == pending);
+    slot.web_read = null;
+    slot.web_sending = false;
+    if (pending.web_send_cancelled.load(.acquire)) return error.WebWriteCancelled;
+}
+
+// The Windows std.Io named-pipe writer has no bounded per-write cancellation
+// contract. Raw overlapped writes would also need a proven completion/reap
+// path. Send only a structured unsupported error on such transports.
+const bounded_web_write = switch (builtin.os.tag) {
+    .macos, .linux => true,
+    else => false,
+};
+const web_write_budget_ms = 250;
+const web_send_flags = if (bounded_web_write) std.c.MSG.DONTWAIT | std.c.MSG.NOSIGNAL else 0;
+
+fn stopWebSocket(fd: c_int) void {
+    if (comptime bounded_web_write) {
+        // AF_UNIX shutdown is sticky across duplicate descriptors. It
+        // wakes poll and prevents any later send, including a retry that
+        // had already passed a userspace cancellation check.
+        _ = std.c.shutdown(fd, std.c.SHUT.RDWR);
+    }
+}
+
+/// Darwin AF_UNIX can ignore MSG_DONTWAIT on send. Temporarily set and
+/// verify O_NONBLOCK on the original socket. The connection thread is its
+/// sole reader/writer, and its shutdown alias shares these flags. Restore
+/// them before returning to ordinary MCP; on failure close the flow.
+fn enterWebWriteMode(fd: c_int) error{WebWriteFailed}!?c_int {
+    if (comptime builtin.os.tag != .macos) return null;
+    const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+    const previous = std.c.fcntl(fd, std.c.F.GETFL);
+    if (previous < 0) return error.WebWriteFailed;
+    if (previous & nonblock != 0) return null;
+    if (std.c.fcntl(fd, std.c.F.SETFL, previous | nonblock) < 0) return error.WebWriteFailed;
+    const actual = std.c.fcntl(fd, std.c.F.GETFL);
+    if (actual < 0 or actual & nonblock == 0) return error.WebWriteFailed;
+    return previous;
+}
+
+fn restoreWebWriteMode(fd: c_int, previous: ?c_int) error{WebWriteFailed}!void {
+    if (comptime builtin.os.tag != .macos) return;
+    const flags = previous orelse return;
+    if (std.c.fcntl(fd, std.c.F.SETFL, flags) < 0) return error.WebWriteFailed;
+    if (std.c.fcntl(fd, std.c.F.GETFL) != flags) return error.WebWriteFailed;
+}
+
+/// No overlapped or blocking write survives this call. Backpressure waits
+/// only in poll against the original absolute deadline.
+fn writeWebBytes(
+    io: std.Io,
+    fd: c_int,
+    pending: *const Pending,
+    deadline: std.Io.Clock.Timestamp,
+    bytes: []const u8,
+) error{ WebWriteTimeout, WebWriteCancelled, WebWriteFailed }!void {
+    if (comptime !bounded_web_write) return error.WebWriteFailed;
+    errdefer stopWebSocket(fd);
+    const previous = try enterWebWriteMode(fd);
+    var remaining = bytes;
+    while (remaining.len != 0) {
+        if (pending.web_send_cancelled.load(.acquire)) return error.WebWriteCancelled;
+        const ns = deadline.durationFromNow(io).raw.nanoseconds;
+        if (ns <= 0) return error.WebWriteTimeout;
+        const written = std.c.send(fd, remaining.ptr, remaining.len, web_send_flags);
+        if (written > 0) {
+            remaining = remaining[@intCast(written)..];
+            continue;
+        }
+        if (written == 0) return error.WebWriteFailed;
+        switch (std.c.errno(written)) {
+            .INTR => continue,
+            .AGAIN => {},
+            else => return error.WebWriteFailed,
+        }
+
+        const left_ns = deadline.durationFromNow(io).raw.nanoseconds;
+        if (left_ns <= 0) return error.WebWriteTimeout;
+        const wait_ms: c_int = @intCast(@min(@divFloor(left_ns - 1, std.time.ns_per_ms) + 1, std.math.maxInt(c_int)));
+        var poll_fd: [1]std.c.pollfd = .{.{ .fd = fd, .events = std.c.POLL.OUT, .revents = 0 }};
+        const ready = std.c.poll(&poll_fd, 1, wait_ms);
+        if (ready < 0 and std.c.errno(ready) != .INTR) return error.WebWriteFailed;
+    }
+    try restoreWebWriteMode(fd, previous);
+}
+
 fn releaseSlot(self: *Server, index: usize) void {
     self.slots_mutex.lockUncancelable(self.io);
     defer self.slots_mutex.unlock(self.io);
@@ -978,6 +1306,7 @@ fn stopConnections(self: *Server) void {
     // Only now that every thread has finished is it safe to forget them.
     self.slots_mutex.lockUncancelable(self.io);
     for (0..self.slots.len) |i| self.slots[i] = .{};
+    self.verified_sessions.clearRetainingCapacity();
     self.slots_mutex.unlock(self.io);
 }
 
@@ -1015,6 +1344,8 @@ fn connectionMain(self: *Server, index: usize) void {
         self.slots[index].caller = null;
         self.slots[index].listens = false;
         self.slots[index].round = 0;
+        self.slots[index].connection_id = null;
+        self.slots[index].session_epoch = null;
         self.slots[index].sighting_len = 0;
         self.slots_mutex.unlock(self.io);
         // Outside the lock: the host's answer is to wake its own thread,
@@ -1033,20 +1364,24 @@ fn connectionMain(self: *Server, index: usize) void {
     // A connection says who it is once, before anything else.
     const shook = self.handshake(&reader, &writer) orelse return;
     const caller = shook.caller;
+    const connection_id = nextWebIdentity(ConnectionId) orelse return;
 
     // Recorded, not just held: `agentPresent` is answered off this.
-    {
+    const listener_id = authenticated: {
         self.slots_mutex.lockUncancelable(self.io);
         defer self.slots_mutex.unlock(self.io);
+        const listening = self.listener_id orelse return;
         self.slots[index].round = if (shook.kind.listens()) 0 else switch (caller) {
             .terminal => |tid| self.roundFor(tid),
             .plugin => 0,
         };
         self.slots[index].caller = caller;
+        self.slots[index].connection_id = connection_id;
         self.slots[index].listens = shook.kind.listens();
         self.slots[index].sighting_len = shook.sighting_len;
         @memcpy(self.slots[index].sighting[0..shook.sighting_len], shook.sighting[0..shook.sighting_len]);
-    }
+        break :authenticated listening;
+    };
     switch (caller) {
         .terminal => |tid| log.info("poltergeist: connection slot={d} for terminal={x} kind={t}", .{
             index, tid, shook.kind,
@@ -1057,6 +1392,16 @@ fn connectionMain(self: *Server, index: usize) void {
     // Who connected, read once: what lets a request's wait tell a client
     // that has gone from one that only stopped sending (`awaitAnswer`).
     const peer = transport.peerOf(stream);
+    if (self.submit.authenticated_flow) |observe| {
+        if (!shook.kind.listens()) {
+            if (caller.terminalId()) |terminal_id| observe(self.submit.ctx, .{
+                .listener_id = listener_id,
+                .id = connection_id,
+                .terminal_id = terminal_id,
+                .peer = peer,
+            });
+        }
+    }
 
     while (self.running.load(.acquire)) {
         // `takeDelimiter`, not `takeDelimiterExclusive`: the latter leaves
@@ -1064,7 +1409,7 @@ fn connectionMain(self: *Server, index: usize) void {
         // an empty slice without advancing and this loop spins forever.
         const line = (reader.interface.takeDelimiter('\n') catch return) orelse return;
         if (line.len == 0) continue;
-        self.serveOne(stream, peer, &writer, caller, line) catch return;
+        self.serveOne(index, stream, peer, &writer, caller, line) catch return;
     }
 }
 
@@ -1077,7 +1422,14 @@ fn handshake(
     const line = (reader.interface.takeDelimiter('\n') catch return null) orelse return null;
 
     const token = parseAuthToken(self.alloc, line) orelse {
-        self.refuse(writer, "BadHandshake", "first line must be an auth request");
+        if (isWebHostOpen(self.alloc, line)) {
+            // The normal listener has no verified bootstrap identity for a
+            // native host. Stop before allocating any consent request.
+            writer.interface.writeAll("{\"ok\":false}\n") catch return null;
+            writer.interface.flush() catch return null;
+        } else {
+            self.refuse(writer, "BadHandshake", "first line must be an auth request");
+        }
         return null;
     };
     defer self.alloc.free(token);
@@ -1244,6 +1596,16 @@ fn parseAuthKind(alloc: Allocator, line: []const u8) Kind {
     return std.meta.stringToEnum(Kind, word) orelse .agent;
 }
 
+/// This only selects the denial envelope. It confers no transport identity.
+fn isWebHostOpen(alloc: Allocator, line: []const u8) bool {
+    var arena: std.heap.ArenaAllocator = .init(alloc);
+    defer arena.deinit();
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), line, .{}) catch return false;
+    if (value != .object) return false;
+    const method = value.object.get("method") orelse return false;
+    return method == .string and std.mem.eql(u8, method.string, "web_host_open");
+}
+
 /// Pull `params.token` out of an `auth` request without going through the
 /// rpc surface, which deliberately has no idea tokens exist.
 fn parseAuthToken(alloc: Allocator, line: []const u8) ?[]const u8 {
@@ -1282,6 +1644,7 @@ fn parseAuthToken(alloc: Allocator, line: []const u8) ?[]const u8 {
 
 fn serveOne(
     self: *Server,
+    index: usize,
     stream: transport.Conn,
     peer: ?transport.Peer,
     writer: *transport.Writer,
@@ -1319,7 +1682,17 @@ fn serveOne(
         return;
     };
 
+    const web_read = pending.request == .web_status or pending.request == .web_diagnose;
+    if (web_read and (!bounded_web_write or !self.web_write_supported)) {
+        try wire.writeResponse(&writer.interface, .{ .failed = .{
+            .code = "WebDebuggerUnsupported",
+            .message = "Web Debugger reads are unavailable on this transport",
+        } });
+        try writer.interface.flush();
+        return;
+    }
     try self.trackInflight(pending);
+    if (web_read) self.beginWebRead(index, pending);
 
     pending.retain();
     self.submit.call(pending);
@@ -1330,7 +1703,8 @@ fn serveOne(
             return transport.peerGone(g.conn, g.peer);
         }
     }{ .conn = stream, .peer = peer };
-    if (awaitAnswer(self.io, pending, peer_check_ms, gone) == .peer_gone) {
+    const peer_gone = awaitAnswer(self.io, pending, peer_check_ms, gone) == .peer_gone;
+    if (peer_gone) {
         switch (caller) {
             .terminal => |tid| log.info("poltergeist: terminal={x} went away while its request was unanswered; its slot is let go", .{tid}),
             .plugin => |pl| log.info("poltergeist: plugin {s} went away while its request was unanswered; its slot is let go", .{pl.key}),
@@ -1338,6 +1712,38 @@ fn serveOne(
     }
     self.untrackInflight(pending);
 
+    var bound_web_read = pending.web_session_generation != null;
+    defer if (bound_web_read) self.endWebRead(index, pending) catch {};
+    if (web_read) {
+        if (peer_gone) return error.PeerGone;
+        if (comptime bounded_web_write) {
+            const deadline: std.Io.Clock.Timestamp = .fromNow(self.io, .{
+                .clock = .awake,
+                .raw = .fromMilliseconds(web_write_budget_ms),
+            });
+            const fd = stream.socket.handle;
+            errdefer stopWebSocket(fd);
+            if (bound_web_read) {
+                const duplicate = std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+                if (duplicate < 0) return error.WebWriteFailed;
+                pending.web_send_fd = duplicate;
+            }
+            const response = (if (bound_web_read) self.webResponseForSend(index, pending) else pending.response) orelse
+                web_session_unauthorized;
+            var buffer: [1024]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&buffer);
+            try wire.writeResponse(&out, response);
+            try writeWebBytes(self.io, fd, pending, deadline, out.buffered());
+            if (comptime builtin.is_test) {
+                if (self.after_web_write) |after| after(self.submit.ctx);
+            }
+            if (bound_web_read) {
+                bound_web_read = false;
+                try self.endWebRead(index, pending);
+            }
+            return;
+        }
+    }
     const response = pending.response orelse {
         self.refuse(writer, "NoResponse", "the terminal produced no answer");
         return;
@@ -2016,4 +2422,452 @@ test "1731: the slots running out is said once, however many are turned away, an
     const again = g.refused(62_000);
     try testing.expect(again.alert);
     try testing.expectEqual(@as(?u64, 1), again.log);
+}
+
+test "3928: Web Debugger session binding is per authenticated connection" {
+    var slots: [2]Slot = @splat(.{});
+    var server: Server = .{
+        .alloc = testing.allocator,
+        .io = testing.io,
+        .submit = undefined,
+        .path = undefined,
+        .listener = undefined,
+        .slots = &slots,
+    };
+    defer server.verified_sessions.deinit(testing.allocator);
+    const listener_id = nextWebIdentity(ListenerId).?;
+    server.setListenerId(listener_id);
+
+    const caller: Bus.Caller = .{ .terminal = 42 };
+    const first = nextWebIdentity(ConnectionId).?;
+    const second = nextWebIdentity(ConnectionId).?;
+    slots[0] = .{ .caller = caller, .round = 1, .connection_id = first };
+    slots[1] = .{ .caller = caller, .round = 1, .connection_id = second };
+    const epoch = (try server.registerVerifiedSession(listener_id, 42, null)).?;
+    try testing.expect(server.bindVerifiedConnection(listener_id, first, 42, epoch));
+
+    var queued: Pending = .{
+        .alloc = testing.allocator,
+        .arena = .init(testing.allocator),
+        .caller = caller,
+        .request = .web_diagnose,
+    };
+    defer queued.arena.deinit();
+    server.beginWebRead(1, &queued);
+    try testing.expectEqual(@as(?u64, null), queued.web_session_generation);
+    server.beginWebRead(0, &queued);
+    try testing.expectEqual(@as(?u64, @intFromEnum(epoch)), queued.web_session_generation);
+    try server.endWebRead(0, &queued);
+
+    server.releaseSlot(0);
+    const reused = nextWebIdentity(ConnectionId).?;
+    slots[0] = .{ .caller = caller, .round = 1, .connection_id = reused };
+    try testing.expect(!server.bindVerifiedConnection(listener_id, first, 42, epoch));
+    try testing.expectEqual(@as(?SessionEpoch, null), slots[0].session_epoch);
+    try testing.expect(server.bindVerifiedConnection(listener_id, reused, 42, epoch));
+}
+
+test "3928: rotation cancels queued reads and rejects stale verification callbacks" {
+    var slots: [3]Slot = @splat(.{});
+    var server: Server = .{
+        .alloc = testing.allocator,
+        .io = testing.io,
+        .submit = undefined,
+        .path = undefined,
+        .listener = undefined,
+        .slots = &slots,
+    };
+    defer server.verified_sessions.deinit(testing.allocator);
+    const listener_id = nextWebIdentity(ListenerId).?;
+    server.setListenerId(listener_id);
+
+    const caller: Bus.Caller = .{ .terminal = 42 };
+    const old_flow = nextWebIdentity(ConnectionId).?;
+    const new_flow = nextWebIdentity(ConnectionId).?;
+    const completed_flow = nextWebIdentity(ConnectionId).?;
+    slots[0] = .{ .caller = caller, .connection_id = old_flow };
+    slots[1] = .{ .caller = caller, .connection_id = new_flow };
+    slots[2] = .{ .caller = caller, .connection_id = completed_flow };
+    const old_epoch = (try server.registerVerifiedSession(listener_id, 42, null)).?;
+    try testing.expect(server.bindVerifiedConnection(listener_id, old_flow, 42, old_epoch));
+    var queued: Pending = .{
+        .alloc = testing.allocator,
+        .arena = .init(testing.allocator),
+        .caller = caller,
+        .request = .web_status,
+    };
+    defer queued.arena.deinit();
+    server.beginWebRead(0, &queued);
+    try testing.expect(server.bindVerifiedConnection(listener_id, completed_flow, 42, old_epoch));
+    var completed: Pending = .{
+        .alloc = testing.allocator,
+        .arena = .init(testing.allocator),
+        .caller = caller,
+        .request = .web_diagnose,
+    };
+    defer completed.arena.deinit();
+    server.beginWebRead(2, &completed);
+    const old_result: wire.Response = .{ .json = "{\"status\":\"active\",\"count\":17}" };
+    completed.complete(testing.io, old_result);
+
+    const new_epoch = (try server.registerVerifiedSession(listener_id, 42, old_epoch)).?;
+    try testing.expect(queued.settled.load(.acquire));
+    try testing.expectEqualStrings(web_session_unauthorized.json, queued.response.?.json);
+    const queued_response = server.webResponseForSend(0, &queued);
+    try server.endWebRead(0, &queued);
+    try testing.expectEqualStrings(web_session_unauthorized.json, queued_response.?.json);
+
+    const completed_response = server.webResponseForSend(2, &completed);
+    try server.endWebRead(2, &completed);
+    try testing.expectEqualStrings(old_result.json, completed.response.?.json);
+    try testing.expectEqualStrings(web_session_unauthorized.json, completed_response.?.json);
+    try testing.expect(!server.bindVerifiedConnection(listener_id, old_flow, 42, new_epoch));
+    try testing.expect(!server.bindVerifiedConnection(listener_id, new_flow, 42, old_epoch));
+    try testing.expect(server.bindVerifiedConnection(listener_id, new_flow, 42, new_epoch));
+
+    try testing.expect(server.invalidateVerifiedSession(listener_id, 42, old_epoch) == null);
+    try testing.expect(server.bindVerifiedConnection(listener_id, new_flow, 42, new_epoch));
+    const cursor = server.invalidateVerifiedSession(listener_id, 42, new_epoch).?;
+    try testing.expect(!server.bindVerifiedConnection(listener_id, new_flow, 42, new_epoch));
+    try testing.expect((try server.registerVerifiedSession(listener_id, 42, null)) == null);
+    try testing.expect((try server.registerVerifiedSession(listener_id, 42, old_epoch)) == null);
+    try testing.expect((try server.registerVerifiedSession(listener_id, 42, new_epoch)) == null);
+    try testing.expect((try server.registerVerifiedSession(listener_id, 42, cursor)) != null);
+}
+
+test "3928: a retired connection still owns its slot until the reaper joins it" {
+    var slots: [1]Slot = @splat(.{});
+    var server: Server = .{
+        .alloc = testing.allocator,
+        .io = testing.io,
+        .submit = undefined,
+        .path = undefined,
+        .listener = undefined,
+        .slots = &slots,
+    };
+    // No I/O is done. The stream is only a marker to exercise claimSlot.
+    try testing.expectEqual(@as(?usize, 0), server.claimSlot(undefined));
+    slots[0].stream = null;
+    slots[0].thread = try std.Thread.spawn(.{}, struct {
+        fn run() void {}
+    }.run, .{});
+    defer {
+        slots[0].finished.store(true, .release);
+        server.reapFinished();
+    }
+    // Drive the retiring thread's publication explicitly. It may have
+    // returned already, but the reaper cannot reclaim it until it sees it.
+    try testing.expectEqual(@as(?usize, null), server.claimSlot(undefined));
+    server.reapFinished();
+    try testing.expectEqual(@as(?usize, null), server.claimSlot(undefined));
+    slots[0].finished.store(true, .release);
+    try testing.expectEqual(@as(?usize, null), server.claimSlot(undefined));
+    server.reapFinished();
+    try testing.expectEqual(@as(?usize, 0), server.claimSlot(undefined));
+}
+
+test "3928: a first verifier registration cannot cross a listener restart" {
+    var server: Server = .{
+        .alloc = testing.allocator,
+        .io = testing.io,
+        .submit = undefined,
+        .path = undefined,
+        .listener = undefined,
+        .slots = &.{},
+    };
+    defer server.verified_sessions.deinit(testing.allocator);
+    const old_listener = nextWebIdentity(ListenerId).?;
+    server.setListenerId(old_listener);
+    server.setListenerId(null);
+    const new_listener = nextWebIdentity(ListenerId).?;
+    server.setListenerId(new_listener);
+
+    try testing.expect((try server.registerVerifiedSession(old_listener, 42, null)) == null);
+    try testing.expect((try server.registerVerifiedSession(new_listener, 42, null)) != null);
+}
+
+fn fillWebTestSocket(fd: c_int, prefix: []const u8) !void {
+    const previous = try enterWebWriteMode(fd);
+    if (prefix.len != 0) {
+        try testing.expectEqual(@as(isize, @intCast(prefix.len)), std.c.send(fd, prefix.ptr, prefix.len, web_send_flags));
+    }
+    const spaces: [4096]u8 = @splat(' ');
+    // If a full chunk cannot fit, exhaust any remaining room a short
+    // response could otherwise use before starting the deadline test.
+    for ([_][]const u8{ &spaces, " " }) |chunk| {
+        for (0..4096) |_| {
+            const written = std.c.send(fd, chunk.ptr, chunk.len, web_send_flags);
+            if (written > 0) continue;
+            try testing.expect(std.c.errno(written) == .AGAIN);
+            break;
+        } else return error.TestSocketNeverBackpressured;
+    }
+    try restoreWebWriteMode(fd, previous);
+}
+
+test "3928: revoking a started Web write shuts down its backpressured socket only" {
+    if (comptime !bounded_web_write) return error.SkipZigTest;
+    const io = testing.io;
+    var blocked_pair: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &blocked_pair));
+    defer for (blocked_pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    var other_pair: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &other_pair));
+    defer for (other_pair) |fd| {
+        _ = std.c.close(fd);
+    };
+
+    var slots: [2]Slot = @splat(.{});
+    var server: Server = .{
+        .alloc = testing.allocator,
+        .io = io,
+        .submit = undefined,
+        .path = undefined,
+        .listener = undefined,
+        .slots = &slots,
+    };
+    defer server.verified_sessions.deinit(testing.allocator);
+    const listener_id = nextWebIdentity(ListenerId).?;
+    server.setListenerId(listener_id);
+    const blocked_id = nextWebIdentity(ConnectionId).?;
+    const other_id = nextWebIdentity(ConnectionId).?;
+    const caller: Bus.Caller = .{ .terminal = 42 };
+    slots[0] = .{ .occupied = true, .caller = caller, .connection_id = blocked_id };
+    slots[1] = .{ .occupied = true, .caller = .{ .terminal = 43 }, .connection_id = other_id };
+    const epoch = (try server.registerVerifiedSession(listener_id, 42, null)).?;
+    const other_epoch = (try server.registerVerifiedSession(listener_id, 43, null)).?;
+    try testing.expect(server.bindVerifiedConnection(listener_id, blocked_id, 42, epoch));
+    try testing.expect(server.bindVerifiedConnection(listener_id, other_id, 43, other_epoch));
+
+    const fd = std.c.fcntl(blocked_pair[0], std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+    try testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    var pending: Pending = .{
+        .alloc = testing.allocator,
+        .arena = .init(testing.allocator),
+        .caller = caller,
+        .request = .web_diagnose,
+        .web_send_fd = fd,
+    };
+    defer pending.arena.deinit();
+    server.beginWebRead(0, &pending);
+    defer server.endWebRead(0, &pending) catch {};
+    pending.complete(io, .{ .json = "{\"status\":\"active\",\"count\":17}" });
+    try testing.expect(server.beginWebSend(0, &pending));
+
+    // Advance the real socket to a partially written frame with a peer that
+    // has read nothing, then exercise cancellation at this exact interleave.
+    try fillWebTestSocket(blocked_pair[0], "{\"ok\":true,\"result\":");
+
+    const began: std.Io.Timestamp = .now(io, .awake);
+    try testing.expect(server.invalidateVerifiedSession(listener_id, 42, epoch) != null);
+    try testing.expect(began.durationTo(.now(io, .awake)).toMilliseconds() < 2_000);
+
+    // The still-open alias must be unwritable in the kernel, independently of
+    // the userspace cancellation flag. Another connection remains writable.
+    const tail = "17}\n";
+    try testing.expect(std.c.send(blocked_pair[0], tail, tail.len, web_send_flags) < 0);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(web_write_budget_ms),
+    });
+    try testing.expectError(error.WebWriteCancelled, writeWebBytes(io, blocked_pair[0], &pending, deadline, tail));
+    try testing.expectEqual(@as(isize, tail.len), std.c.send(other_pair[0], tail, tail.len, web_send_flags));
+    var received: [tail.len]u8 = undefined;
+    try testing.expectEqual(@as(isize, tail.len), std.c.recv(other_pair[1], &received, received.len, std.c.MSG.DONTWAIT));
+    try testing.expectEqualStrings(tail, &received);
+    try testing.expect(server.bindVerifiedConnection(listener_id, other_id, 43, other_epoch));
+}
+
+test "3928: Web writes restore socket flags and time out with a full unread peer" {
+    if (comptime !bounded_web_write) return error.SkipZigTest;
+    const io = testing.io;
+    var sockets: [2]std.c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &sockets));
+    defer for (sockets) |fd| {
+        _ = std.c.close(fd);
+    };
+    const fd = sockets[0];
+    const alias = std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+    try testing.expect(alias >= 0);
+    defer _ = std.c.close(alias);
+    const original_flags = std.c.fcntl(fd, std.c.F.GETFL);
+    try testing.expect(original_flags >= 0);
+    var pending: Pending = .{
+        .alloc = testing.allocator,
+        .arena = .init(testing.allocator),
+        .caller = .{ .terminal = 42 },
+        .request = .web_diagnose,
+        .web_send_fd = alias,
+    };
+    defer pending.arena.deinit();
+
+    const first_deadline: std.Io.Clock.Timestamp = .fromNow(io, .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(web_write_budget_ms),
+    });
+    try writeWebBytes(io, fd, &pending, first_deadline, "first");
+    try testing.expectEqual(original_flags, std.c.fcntl(fd, std.c.F.GETFL));
+    try testing.expectEqual(original_flags, std.c.fcntl(alias, std.c.F.GETFL));
+
+    try fillWebTestSocket(fd, "");
+    try testing.expectEqual(original_flags, std.c.fcntl(fd, std.c.F.GETFL));
+    const began: std.Io.Timestamp = .now(io, .awake);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(web_write_budget_ms),
+    });
+    try testing.expectError(error.WebWriteTimeout, writeWebBytes(io, fd, &pending, deadline, "unsent"));
+    const elapsed = began.durationTo(.now(io, .awake)).toMilliseconds();
+    try testing.expect(elapsed >= web_write_budget_ms and elapsed < 2_000);
+    try testing.expect(std.c.send(alias, "late", 4, web_send_flags) < 0);
+}
+
+const WebReplyBoundaryFixture = struct {
+    const Mode = enum { unsupported, cancel_before_finish, cancel_after_finish };
+
+    mode: Mode,
+    server: Server,
+    ordinary_calls: std.atomic.Value(usize) = .init(0),
+    web_calls: std.atomic.Value(usize) = .init(0),
+    revoked: std.atomic.Value(bool) = .init(false),
+
+    // Set and consumed on the same connection thread.
+    observed: ?AuthenticatedFlow = null,
+    epoch: ?SessionEpoch = null,
+
+    fn init(self: *WebReplyBoundaryFixture, mode: Mode) !void {
+        const io = testing.io;
+        const alloc = testing.allocator;
+        const path = try defaultPath(alloc, io, "/tmp");
+        defer alloc.free(path);
+        self.* = .{
+            .mode = mode,
+            .server = try Server.init(alloc, io, path, .{
+                .ctx = self,
+                .func = submit,
+                .authenticated_flow = observe,
+            }, 2),
+        };
+        errdefer self.server.deinit();
+        self.server.web_write_supported = mode != .unsupported;
+        if (mode == .cancel_before_finish) self.server.after_web_write = revoke;
+        try self.server.start();
+    }
+
+    fn observe(ctx: *anyopaque, flow: AuthenticatedFlow) void {
+        const self: *WebReplyBoundaryFixture = @ptrCast(@alignCast(ctx));
+        if (self.mode == .unsupported) return;
+        const epoch = (self.server.registerVerifiedSession(flow.listener_id, flow.terminal_id, null) catch return) orelse return;
+        if (!self.server.bindVerifiedConnection(flow.listener_id, flow.id, flow.terminal_id, epoch)) return;
+        self.observed = flow;
+        self.epoch = epoch;
+    }
+
+    fn submit(ctx: *anyopaque, pending: *Pending) void {
+        const self: *WebReplyBoundaryFixture = @ptrCast(@alignCast(ctx));
+        defer pending.release();
+        switch (pending.request) {
+            .web_status, .web_diagnose => {
+                _ = self.web_calls.fetchAdd(1, .release);
+                pending.complete(self.server.io, if (pending.web_session_generation != null)
+                    .{ .json = "{\"status\":\"active\",\"count\":17}" }
+                else
+                    web_session_unauthorized);
+            },
+            else => {
+                _ = self.ordinary_calls.fetchAdd(1, .release);
+                if (self.mode == .cancel_after_finish) revoke(ctx);
+                pending.complete(self.server.io, .ok);
+            },
+        }
+    }
+
+    fn revoke(ctx: *anyopaque) void {
+        const self: *WebReplyBoundaryFixture = @ptrCast(@alignCast(ctx));
+        const flow = self.observed orelse return;
+        const epoch = self.epoch orelse return;
+        if (self.server.invalidateVerifiedSession(flow.listener_id, flow.terminal_id, epoch) != null)
+            self.revoked.store(true, .release);
+    }
+
+    fn connectAuthenticated(self: *WebReplyBoundaryFixture) !transport.Conn {
+        const io = self.server.io;
+        const token = try self.server.issueToken(42);
+        const stream = try connect(io, self.server.path);
+        errdefer stream.close(io);
+        var write_buf: [256]u8 = undefined;
+        var writer = stream.writer(io, &write_buf);
+        try writer.interface.print("{{\"method\":\"auth\",\"params\":{{\"token\":\"{s}\"}}}}\n", .{token});
+        try writer.interface.flush();
+        var read_buf: [128]u8 = undefined;
+        var reader = stream.reader(io, &read_buf);
+        const reply = (try reader.interface.takeDelimiter('\n')) orelse return error.EndOfStream;
+        try testing.expectEqualStrings("{\"ok\":true}", reply);
+        return stream;
+    }
+};
+
+test "3928: unsupported Web reads do not dispatch or close the same MCP connection" {
+    if (!transport.available) return error.SkipZigTest;
+    var fixture: WebReplyBoundaryFixture = undefined;
+    try fixture.init(.unsupported);
+    defer fixture.server.deinit();
+    const io = fixture.server.io;
+    const stream = try fixture.connectAuthenticated();
+    defer stream.close(io);
+    var write_buf: [256]u8 = undefined;
+    var writer = stream.writer(io, &write_buf);
+    try writer.interface.writeAll("{\"method\":\"web_status\"}\n{\"method\":\"web_diagnose\"}\n{\"method\":\"me\"}\n");
+    try writer.interface.flush();
+
+    var read_buf: [512]u8 = undefined;
+    var reader = stream.reader(io, &read_buf);
+    for (0..2) |_| {
+        const denied = (try reader.interface.takeDelimiter('\n')) orelse return error.EndOfStream;
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, denied, .{});
+        defer parsed.deinit();
+        try testing.expect(!parsed.value.object.get("ok").?.bool);
+        try testing.expectEqualStrings("WebDebuggerUnsupported", parsed.value.object.get("code").?.string);
+    }
+    try testing.expectEqualStrings("{\"ok\":true}", (try reader.interface.takeDelimiter('\n')) orelse return error.EndOfStream);
+    try testing.expectEqual(@as(usize, 0), fixture.web_calls.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), fixture.ordinary_calls.load(.acquire));
+}
+
+test "3928: final Web send and revocation decide whether a pipelined MCP call dispatches" {
+    if (comptime !bounded_web_write) return error.SkipZigTest;
+    for ([_]WebReplyBoundaryFixture.Mode{ .cancel_before_finish, .cancel_after_finish }) |mode| {
+        var fixture: WebReplyBoundaryFixture = undefined;
+        try fixture.init(mode);
+        defer fixture.server.deinit();
+        const io = fixture.server.io;
+        const stream = try fixture.connectAuthenticated();
+        defer stream.close(io);
+        var write_buf: [256]u8 = undefined;
+        var writer = stream.writer(io, &write_buf);
+        try writer.interface.writeAll("{\"method\":\"web_diagnose\"}\n{\"method\":\"me\"}\n");
+        try writer.interface.flush();
+
+        var read_buf: [512]u8 = undefined;
+        var reader = stream.reader(io, &read_buf);
+        if (mode == .cancel_before_finish) {
+            // A full Web frame may already have reached the peer, or socket
+            // shutdown may discard it. No ordinary response may follow.
+            while (reader.interface.takeDelimiter('\n') catch null) |line| {
+                try testing.expectEqualStrings("{\"ok\":true,\"result\":{\"status\":\"active\",\"count\":17}}", line);
+            }
+            try testing.expectEqual(@as(usize, 0), fixture.ordinary_calls.load(.acquire));
+        } else {
+            const count = (try reader.interface.takeDelimiter('\n')) orelse return error.EndOfStream;
+            try testing.expectEqualStrings("{\"ok\":true,\"result\":{\"status\":\"active\",\"count\":17}}", count);
+            const ordinary = (try reader.interface.takeDelimiter('\n')) orelse return error.EndOfStream;
+            try testing.expectEqualStrings("{\"ok\":true}", ordinary);
+            try testing.expectEqual(@as(usize, 1), fixture.ordinary_calls.load(.acquire));
+        }
+        try testing.expect(fixture.revoked.load(.acquire));
+        try testing.expectEqual(@as(usize, 1), fixture.web_calls.load(.acquire));
+    }
 }

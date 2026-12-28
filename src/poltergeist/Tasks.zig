@@ -208,6 +208,11 @@ pub const Dispatch = struct {
     /// strings. Nothing reads a dead mark -- `dispatchCovers` skips it and
     /// the record does not write it -- and `markDispatched` reuses it.
     live: bool = true,
+
+    /// In-process generation for consent. Restored dispatches have no
+    /// generation and cannot authorize a new Web Debugger lease.
+    generation: u64 = 0,
+    web_session: ?[32]u8 = null,
 };
 
 pub const Task = struct {
@@ -430,6 +435,7 @@ list: std.ArrayListUnmanaged(Task) = .empty,
 /// The next number to hand out. Never reused: a number that came back
 /// round would tie a worker's progress report to somebody else's work.
 next_id: TaskId = 1,
+next_dispatch_generation: u64 = 1,
 
 pub fn init(alloc: Allocator, config: Config) Tasks {
     return .{ .alloc = alloc, .config = config };
@@ -776,13 +782,38 @@ pub fn markDispatched(
     session: []const u8,
     at_ms: i64,
 ) Error!void {
+    return self.markDispatchedForSession(id, alias, by, session, null, at_ms);
+}
+
+pub fn markDispatchedForSession(
+    self: *Tasks,
+    id: TaskId,
+    alias: []const u8,
+    by: Id,
+    session: []const u8,
+    full_session: ?[]const u8,
+    at_ms: i64,
+) Error!void {
     const t = try self.find(id);
+    const web_session = if (full_session) |sid| sessionDigest(sid) else null;
     const kept_alias = try self.alloc.dupe(u8, alias);
     errdefer self.alloc.free(kept_alias);
     const kept_session = try self.alloc.dupe(u8, session);
     // Only a failure from here on is `realloc` growing the array; a
     // reused slot stores both and returns without an error.
     errdefer self.alloc.free(kept_session);
+
+    const generation = self.next_dispatch_generation;
+    if (generation != 0) self.next_dispatch_generation = std.math.add(u64, generation, 1) catch 0;
+
+    const mark: Dispatch = .{
+        .alias = kept_alias,
+        .id = by,
+        .session = kept_session,
+        .at_ms = at_ms,
+        .generation = generation,
+        .web_session = web_session,
+    };
 
     // One live mark per seat; a dead one is reused so churn does not grow
     // the array.
@@ -792,7 +823,7 @@ pub fn markDispatched(
             if (!std.mem.eql(u8, d.alias, alias)) continue;
             self.alloc.free(d.alias);
             self.alloc.free(d.session);
-            d.* = .{ .alias = kept_alias, .id = by, .session = kept_session, .at_ms = at_ms };
+            d.* = mark;
             return;
         }
         if (dead == null) dead = d;
@@ -800,13 +831,43 @@ pub fn markDispatched(
     if (dead) |d| {
         self.alloc.free(d.alias);
         self.alloc.free(d.session);
-        d.* = .{ .alias = kept_alias, .id = by, .session = kept_session, .at_ms = at_ms };
+        d.* = mark;
         return;
     }
 
     const grown = try self.alloc.realloc(t.dispatched, t.dispatched.len + 1);
     t.dispatched = grown;
-    grown[grown.len - 1] = .{ .alias = kept_alias, .id = by, .session = kept_session, .at_ms = at_ms };
+    grown[grown.len - 1] = mark;
+}
+
+/// Match the current holder and the exact recorded dispatch, with no
+/// terminal-only or resumed-session fallback. The caller separately checks
+/// full CLI session identity and its connection generation.
+pub fn webDispatchGeneration(t: Task, seat: []const u8, by: Id, session: []const u8, full_session: []const u8) ?u64 {
+    const digest = sessionDigest(full_session) orelse return null;
+    if (t.state != .open or session.len == 0 or by == nobody) return null;
+    if (t.members.len == 0) {
+        if (seat.len != 0 or t.owner != by or !std.mem.eql(u8, t.owner_session, session)) return null;
+    } else {
+        for (t.members) |m| {
+            if (m.slot == .filled and m.id == by and std.mem.eql(u8, m.alias, seat) and
+                std.mem.eql(u8, m.session, session)) break;
+        } else return null;
+    }
+
+    for (t.dispatched) |d| {
+        const recorded = d.web_session orelse continue;
+        if (d.live and d.generation != 0 and d.id == by and std.mem.eql(u8, &recorded, &digest) and
+            std.mem.eql(u8, d.alias, seat) and std.mem.eql(u8, d.session, session)) return d.generation;
+    }
+    return null;
+}
+
+fn sessionDigest(session: []const u8) ?[32]u8 {
+    if (session.len == 0) return null;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(session, &digest, .{});
+    return digest;
 }
 
 /// Whether a successful dispatch covers `by` **now** (task 3499).
@@ -2563,4 +2624,27 @@ test "worktree: 任务的树状态由 kind 给默认；已建的树不会被改�
     try tasks.setWorktree(id, .planned);
     try testing.expectEqual(WorktreeState.made, tasks.get(id).?.worktree);
     try testing.expectError(error.NoSuchTask, tasks.setWorktree(99, .none));
+}
+
+test "3928: Web Debugger dispatch generation is stable until the seat or dispatch changes" {
+    var t = testTasks();
+    defer t.deinit();
+    var buf: [180]u8 = undefined;
+    const id = try t.create("build", "ship", cjkBody(&buf, 60), "验收", .feature, worker_a, &.{});
+    try t.addSlot(id, "开发", "dev");
+    try t.join(id, "开发", "dev", worker_a, "codex s1", 10, true);
+    try t.markDispatched(id, "开发", worker_a, "", 20);
+    try testing.expect(webDispatchGeneration(t.get(id).?, "开发", worker_a, "codex s1", "s1-full") == null);
+
+    try t.markDispatchedForSession(id, "开发", worker_a, "codex s1", "s1-full", 20);
+    const generation = webDispatchGeneration(t.get(id).?, "开发", worker_a, "codex s1", "s1-full").?;
+    try testing.expectEqual(@as(?u64, generation), webDispatchGeneration(t.get(id).?, "开发", worker_a, "codex s1", "s1-full"));
+    try testing.expect(webDispatchGeneration(t.get(id).?, "开发", worker_a, "codex s1", "s1-replacement") == null);
+
+    try t.markDispatchedForSession(id, "开发", worker_a, "codex s1", "s1-full", 20);
+    try testing.expect(webDispatchGeneration(t.get(id).?, "开发", worker_a, "codex s1", "s1-full").? != generation);
+
+    try t.leave(id, "开发", 30);
+    try t.join(id, "开发", "dev", worker_b, "codex s1", 40, true);
+    try testing.expect(webDispatchGeneration(t.get(id).?, "开发", worker_b, "codex s1", "s1-full") == null);
 }

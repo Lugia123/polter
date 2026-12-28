@@ -54,13 +54,20 @@ class PageCount extends Event {
   }
 }
 
-function setup({ deferHandshake = false, senderDocument = "current-document", collectorStarts = true } = {}) {
+function setup({ deferHandshake = false, senderDocument = "current-document", collectorStarts = true, revalidatedDocument = "current-document" } = {}) {
   const tab = { id: 7, active: true, url };
   const window = new EventTarget();
   const onConnect = events();
   const onUpdated = events();
+  const onRemoved = events();
+  let monotonicNow = 0;
+  let wallNow = 100_000;
   const calls = [];
   const reports = [];
+  const nativeCalls = [];
+  const nativeFrames = [];
+  let nativePort;
+  let hostPort;
   const timers = new Map();
   let nextTimer = 0;
   const clock = {
@@ -98,14 +105,27 @@ function setup({ deferHandshake = false, senderDocument = "current-document", co
   });
   vm.runInNewContext(read("worker.js"), {
     ...clock,
+    performance: { now: () => monotonicNow },
+    Date: { now: () => wallNow },
     URL, crypto: { randomUUID: () => "test-token" },
     chrome: {
-      runtime: { onConnect, getURL: () => popupUrl },
+      runtime: {
+        onConnect,
+        getURL: () => popupUrl,
+        connectNative(name) {
+          nativeCalls.push(name);
+          [nativePort, hostPort] = ports(name);
+          hostPort.onMessage.addListener((frame) => nativeFrames.push(frame));
+          return nativePort;
+        },
+      },
+      permissions: { onRemoved },
       tabs: { get: async (id) => id === tab.id && tab, onUpdated, onRemoved: events(), onReplaced: events() },
       scripting: {
         async executeScript({ target, world, func, args }) {
           calls.push(structuredClone({ target, world }));
           assert.equal(target.tabId, tab.id);
+          if (!args) return [{ frameId: 0, documentId: revalidatedDocument, result: func() }];
           if (world === "MAIN") {
             assert.deepEqual(structuredClone(args), ["test-token"]);
             if (!collectorStarts) return [{ documentId: "current-document", result: false }];
@@ -122,7 +142,17 @@ function setup({ deferHandshake = false, senderDocument = "current-document", co
   popup.postMessage({ action: "view", tabId: tab.id });
 
   return {
-    tab, window, reports, calls, fireTimers,
+    tab, window, reports, calls, fireTimers, nativeCalls, nativeFrames,
+    elapse: (ms) => {
+      monotonicNow += ms;
+      wallNow += ms;
+    },
+    rewindWallClock: (ms) => { wallNow -= ms; },
+    removePermission: () => onRemoved.emit({ permissions: ["nativeMessaging"] }),
+    share: (documentId = "current-document") => popup.postMessage({ action: "share", documentId }),
+    stopSharing: () => popup.postMessage({ action: "stop-sharing" }),
+    reply: (ok) => nativePort.onMessage.emit({ ok }),
+    disconnectHost: () => hostPort.disconnect(),
     async completeHandshake() {
       onConnect.emit(relayPort);
       await new Promise(setImmediate);
@@ -143,9 +173,11 @@ function setup({ deferHandshake = false, senderDocument = "current-document", co
 test("manifest grants only temporary access and wires the production entry points", () => {
   const manifest = JSON.parse(read("manifest.json"));
   assert.equal(manifest.name, "Polter Web Debugger");
-  assert.equal(manifest.version, "0.1.0");
+  assert.equal(manifest.version, "0.2.0");
   assert.deepEqual(manifest.permissions, ["activeTab", "scripting"]);
+  assert.deepEqual(manifest.optional_permissions, ["nativeMessaging"]);
   assert.equal(manifest.host_permissions, undefined);
+  assert.equal(manifest.optional_host_permissions, undefined);
   assert.equal(manifest.content_scripts, undefined);
   assert.equal(manifest.action.default_popup, "popup.html");
   assert.equal(manifest.background.service_worker, "worker.js");
@@ -159,16 +191,18 @@ test("manual start collects only error counts, then stop removes the collector",
     { target: { tabId: 7 }, world: undefined },
     { target: { tabId: 7, documentIds: ["current-document"] }, world: "MAIN" },
   ]);
-  assert.deepEqual(app.reports.at(-1), { phase: "running", count: 0 });
+  assert.deepEqual(app.reports.at(-1), {
+    phase: "running", count: 0, documentId: "current-document", sharing: "idle",
+  });
 
   app.window.dispatchEvent(new Event("error"));
   app.fireTimers(250);
   assert.equal(app.reports.at(-1).count, 0);
   app.window.dispatchEvent(new PageError("error"));
   app.window.dispatchEvent(new PageError("unhandledrejection"));
-  assert.deepEqual(app.reports.at(-1), { phase: "running", count: 0 });
+  assert.equal(app.reports.at(-1).count, 0);
   app.fireTimers(250);
-  assert.deepEqual(app.reports.at(-1), { phase: "running", count: 2 });
+  assert.equal(app.reports.at(-1).count, 2);
 
   app.stop();
   assert.deepEqual(app.reports.at(-1), { phase: "stopped", count: 0 });
@@ -241,4 +275,136 @@ test("startup waits for matching relay and collector readiness, then expires wit
   await interrupted.completeHandshake();
   assert.equal(interrupted.reports.at(-1).phase, "ended");
   assert.equal(interrupted.calls.length, 1);
+});
+
+test("explicit sharing waits for approval and only sends cumulative counts since sharing", async () => {
+  const app = setup();
+  app.share();
+  await app.start();
+  app.share("replaced-document");
+  app.window.dispatchEvent(new PageError("error"));
+  app.fireTimers(250);
+  assert.deepEqual(app.nativeCalls, []);
+
+  app.share();
+  assert.deepEqual(app.nativeCalls, ["com.polter.web_debugger"]);
+  assert.deepEqual(app.nativeFrames, [{ type: "share", document: "current-document" }]);
+  assert.equal(app.reports.at(-1).sharing, "pending");
+  assert.equal(app.reports.at(-1).count, 1);
+
+  app.window.dispatchEvent(new PageError("unhandledrejection"));
+  assert.equal(app.nativeFrames.length, 1);
+  app.reply(true);
+  assert.equal(app.reports.at(-1).sharing, "pending");
+  await new Promise(setImmediate);
+  assert.equal(app.reports.at(-1).sharing, "active");
+  assert.equal(app.reports.at(-1).count, 2);
+  assert.deepEqual(app.nativeFrames.at(-1), { type: "publish", sequence: 1, count: 0 });
+
+  app.window.dispatchEvent(new PageError("error"));
+  app.fireTimers(250);
+  assert.equal(app.nativeFrames.length, 2);
+  app.reply(true);
+  assert.deepEqual(app.nativeFrames.at(-1), { type: "publish", sequence: 2, count: 1 });
+  assert.equal(app.reports.at(-1).count, 3);
+  app.stopSharing();
+  assert.deepEqual(app.nativeFrames.at(-1), { type: "stop" });
+  assert.equal(app.reports.at(-1).sharing, "stopped");
+  app.window.dispatchEvent(new PageError("error"));
+  app.fireTimers(250);
+  assert.equal(app.reports.at(-1).count, 4);
+  assert.equal(app.nativeFrames.length, 4);
+});
+
+test("denial, timeout, or a lost host leave local checking available", async () => {
+  for (const [end, sendsStop] of [
+    [(app) => app.reply(false), false],
+    [(app) => app.fireTimers(30_000), true],
+    [(app) => {
+      app.elapse(30_000);
+      app.rewindWallClock(60_000);
+      app.reply(true);
+    }, true],
+    [(app) => app.disconnectHost(), false],
+    [(app) => app.removePermission(), true],
+  ]) {
+    const app = setup();
+    await app.start();
+    app.share();
+    end(app);
+    app.reply(true);
+    app.window.dispatchEvent(new PageError("error"));
+    app.fireTimers(250);
+    assert.deepEqual(app.nativeFrames, [
+      { type: "share", document: "current-document" },
+      ...(sendsStop ? [{ type: "stop" }] : []),
+    ]);
+    assert.equal(app.reports.at(-1).phase, "running");
+    assert.equal(app.reports.at(-1).sharing, "unavailable");
+    assert.equal(app.reports.at(-1).count, 1);
+  }
+});
+
+test("navigation closes pending and active shares and ignores late replies", async () => {
+  for (const approved of [false, true]) {
+    const app = setup();
+    await app.start();
+    app.share();
+    if (approved) {
+      app.reply(true);
+      await new Promise(setImmediate);
+      assert.deepEqual(app.nativeFrames.at(-1), { type: "publish", sequence: 1, count: 0 });
+    }
+    app.navigate();
+    app.reply(true);
+    assert.deepEqual(app.nativeFrames.at(-1), { type: "stop" });
+    assert.equal(app.nativeFrames.length, approved ? 3 : 2);
+    assert.equal(app.reports.at(-1).phase, "ended");
+  }
+});
+
+test("approval from a replaced document never starts publication", async () => {
+  const app = setup({ revalidatedDocument: "another-document" });
+  await app.start();
+  app.share();
+  app.reply(true);
+  await new Promise(setImmediate);
+  assert.deepEqual(app.nativeFrames, [
+    { type: "share", document: "current-document" },
+    { type: "stop" },
+  ]);
+  assert.equal(app.reports.at(-1).sharing, "unavailable");
+});
+
+test("late replies, expiry and permission removal close the host while preserving local checks", async () => {
+  for (const end of [
+    (app) => {
+      app.window.dispatchEvent(new PageError("error"));
+      app.fireTimers(250);
+      app.elapse(5_000);
+      app.rewindWallClock(10_000);
+      app.reply(true);
+    },
+    (app) => app.fireTimers(5_000),
+    (app) => { app.reply(true); app.elapse(60_000); app.window.dispatchEvent(new PageError("error")); app.fireTimers(250); },
+    (app) => { app.reply(true); app.fireTimers(60_000); },
+    (app) => app.removePermission(),
+  ]) {
+    const app = setup();
+    await app.start();
+    app.share();
+    app.reply(true);
+    await new Promise(setImmediate);
+    end(app);
+    assert.deepEqual(app.nativeFrames, [
+      { type: "share", document: "current-document" },
+      { type: "publish", sequence: 1, count: 0 },
+      { type: "stop" },
+    ]);
+    const count = app.reports.at(-1).count;
+    app.window.dispatchEvent(new PageError("error"));
+    app.fireTimers(250);
+    assert.equal(app.reports.at(-1).count, count + 1);
+    assert.equal(app.reports.at(-1).sharing, "unavailable");
+  }
 });

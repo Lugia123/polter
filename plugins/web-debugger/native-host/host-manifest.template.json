@@ -1,0 +1,7 @@
+{
+  "name": "com.polter.web_debugger",
+  "description": "Polter Web Debugger count host (registration template)",
+  "path": "/ABSOLUTE/PATH/TO/polter-web-debugger-native-host",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://REPLACE_WITH_FIXED_WEB_DEBUGGER_EXTENSION_ID/"]
+}

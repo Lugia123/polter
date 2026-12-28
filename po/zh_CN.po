@@ -7712,3 +7712,35 @@ msgstr "写入这些改动？"
 #: windows/host/src/preview_page.rs
 msgid "Polter checks the file again before writing."
 msgstr "Polter 在写入前会再核对一次文件。"
+
+#: windows/host/src/control_room.rs
+msgid "Cancel Pending Share"
+msgstr "取消待开始的分享"
+
+#: windows/host/src/control_room.rs
+msgid "Stop Sharing Page Error Count"
+msgstr "停止分享页面错误总数"
+
+#: windows/host/src/control_room.rs
+msgid "Decline Page Error Count Share"
+msgstr "拒绝分享页面错误总数"
+
+#: windows/host/src/control_room.rs
+msgid "Session"
+msgstr "会话"
+
+#: windows/host/src/control_room.rs
+msgid "Task owner"
+msgstr "任务负责人"
+
+#: windows/host/src/control_room.rs
+msgid "Share only the current page’s error count with the selected task session."
+msgstr "仅向所选任务会话分享当前页面的错误总数。"
+
+#: windows/host/src/control_room.rs
+msgid "Share Error Count"
+msgstr "分享错误总数"
+
+#: windows/host/src/control_room.rs
+msgid "Review Page Error Count Share"
+msgstr "查看页面错误总数分享请求"

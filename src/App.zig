@@ -757,6 +757,13 @@ poltergeist_epoch: ?std.Io.Timestamp = null,
 /// `poltergeist-mcp` is on, so the default build opens nothing.
 poltergeist_server: ?poltergeistpkg.Server = null,
 
+/// App-thread state. Only a verified native-host connection can create a
+/// request. The normal IPC listener cannot bootstrap one.
+web_debugger: ?WebDebuggerRequest = null,
+web_debugger_wake: ?poltergeistpkg.ControlWake = null,
+web_debugger_source_fixture: if (builtin.is_test) ?WebDebuggerSourceFixture else void =
+    if (builtin.is_test) null else {},
+
 /// Surfaces this app opened to run the chat interface.
 ///
 /// A request arriving from one of these counts as coming from the person
@@ -958,6 +965,9 @@ pub fn deinit(self: *App) void {
 
     // The same for the control room's wake thread, which calls the apprt's
     // `wakeup`: gone before the surfaces, so it cannot fire into a close.
+    self.closeWebDebugger();
+    if (self.web_debugger_wake) |*w| w.stop();
+    self.web_debugger_wake = null;
     if (self.control_wake) |*w| w.stop();
     self.control_wake = null;
     if (self.notice_wake) |*w| w.stop();
@@ -1265,6 +1275,7 @@ pub fn tick(self: *App, rt_app: *apprt.App) !void {
     // person's own Agent CLIs gets one answer, and that answer is not freed
     // under anybody while the turn is using it (`ownClis`).
     self.ownClisRound();
+    if (self.web_debugger) |*request| self.tickWebDebugger(request.now(self));
 
     // Started here, on the first tick, because `self` has its address by
     // now and keeps it until `deinit` stops the thread.
@@ -7553,6 +7564,7 @@ pub fn flushPoltergeistAlerts(self: *App, surface: *Surface) void {
 /// reach in any more.
 fn syncPoltergeistServer(self: *App, want: bool, max_agents: u16) !void {
     if (!want) {
+        self.closeWebDebugger();
         if (self.poltergeist_server) |*srv| {
             srv.deinit();
             self.poltergeist_server = null;
@@ -11642,10 +11654,335 @@ pub fn removeChatSurface(self: *App, id: poltergeistpkg.Bus.Id) void {
     }
 }
 
+pub const WebDebuggerCandidate = struct {
+    candidate_id: u64,
+    task: poltergeistpkg.Tasks.TaskId,
+    seat: []const u8,
+    terminal: poltergeistpkg.Bus.Id,
+    session_generation: u64,
+    dispatch_generation: u64,
+};
+
+pub const WebDebuggerPending = struct {
+    request_id: u64,
+    candidates: []const WebDebuggerCandidate,
+};
+
+pub const WebDebuggerStatus = enum { pending, awaiting_redeem, active, invalid };
+
+const WebDebuggerSourceFixture = struct {
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    bases: []const poltergeistpkg.Plugin.Base,
+};
+
+const WebDebuggerRequest = struct {
+    const Pairing = poltergeistpkg.WebDebuggerPairing;
+    const Candidate = struct {
+        snapshot: WebDebuggerCandidate,
+        session: []const u8,
+    };
+
+    id: u64,
+    deadline_ms: u64,
+    host: Pairing.Host,
+    binding: poltergeistpkg.WebDebugger.Binding,
+    candidates: []const Candidate,
+    arena: std.heap.ArenaAllocator,
+    pairing: Pairing,
+    selected: ?Candidate = null,
+
+    // The verified connection owns its response mailbox. Enqueue copies the
+    // ticket synchronously and never waits on IO on the App thread.
+    mailbox: *anyopaque,
+    enqueue: *const fn (*anyopaque, Pairing.Ticket) bool,
+    cancel: *const fn (*anyopaque, Pairing.Scope) void,
+    live: *const fn (*anyopaque) bool,
+    sessionGeneration: *const fn (*anyopaque, poltergeistpkg.Bus.Id) ?u64,
+    clock: ?*const fn (*anyopaque) u64 = null,
+
+    fn now(self: *const WebDebuggerRequest, app: *App) u64 {
+        return if (self.clock) |clock| clock(self.mailbox) else app.poltergeistElapsedMs();
+    }
+
+    fn scope(self: *const WebDebuggerRequest) Pairing.Scope {
+        return .{ .host = self.host, .binding = self.binding };
+    }
+
+    fn deinit(self: *WebDebuggerRequest) void {
+        self.pairing.deinit();
+        self.arena.deinit();
+    }
+};
+
+/// App-thread UI entry point. The caller owns the candidate slice and seat
+/// strings. Candidate IDs are copied from the original request snapshot.
+pub fn webDebuggerPending(self: *App, alloc: Allocator) Allocator.Error!?WebDebuggerPending {
+    const request = if (self.web_debugger) |*r| r else return null;
+    if (self.webDebuggerStatus(request.id) != .pending) return null;
+    var candidates: std.ArrayList(WebDebuggerCandidate) = .empty;
+    errdefer {
+        for (candidates.items) |candidate| alloc.free(candidate.seat);
+        candidates.deinit(alloc);
+    }
+    for (request.candidates) |candidate| {
+        if (!self.webDebuggerCandidateCurrent(request, candidate)) continue;
+        try candidates.ensureUnusedCapacity(alloc, 1);
+        var snapshot = candidate.snapshot;
+        snapshot.seat = try alloc.dupe(u8, snapshot.seat);
+        candidates.appendAssumeCapacity(snapshot);
+    }
+    if (candidates.items.len == 0) return null;
+    return .{ .request_id = request.id, .candidates = try candidates.toOwnedSlice(alloc) };
+}
+
+pub fn webDebuggerStatus(self: *App, request_id: u64) WebDebuggerStatus {
+    const request = if (self.web_debugger) |*r| r else return .invalid;
+    if (request_id == 0 or request_id != request.id) return .invalid;
+    const now = request.now(self);
+    self.tickWebDebugger(now);
+    if (self.web_debugger == null) return .invalid;
+    if (request.selected) |candidate| {
+        if (!request.live(request.mailbox)) return .invalid;
+        if (request.pairing.read(webDebuggerAccess(request, candidate), request.now(self)) == .count) return .active;
+        return if (request.pairing.pending != null) .awaiting_redeem else .invalid;
+    }
+    return if (now < request.deadline_ms and request.live(request.mailbox)) .pending else .invalid;
+}
+
+pub fn webDebuggerConfirm(self: *App, request_id: u64, candidate_id: u64) bool {
+    if (candidate_id == 0 or self.webDebuggerStatus(request_id) != .pending) return false;
+    const request = &self.web_debugger.?;
+    for (request.candidates) |candidate| {
+        if (candidate.snapshot.candidate_id != candidate_id) continue;
+        if (!self.webDebuggerCandidateCurrent(request, candidate)) return false;
+        const now = request.now(self);
+        if (now >= request.deadline_ms or !request.live(request.mailbox)) return false;
+        var ticket = (request.pairing.issue(
+            global.io(),
+            request.host,
+            webDebuggerAccess(request, candidate),
+            now,
+        ) catch return false) orelse return false;
+        defer std.crypto.secureZero(u8, &ticket);
+        request.selected = candidate;
+        self.tickWebDebugger(now);
+        if (self.web_debugger == null) return false;
+        if (request.enqueue(request.mailbox, ticket)) return true;
+        self.closeWebDebugger();
+        return false;
+    }
+    return false;
+}
+
+pub fn webDebuggerRevoke(self: *App, request_id: u64) bool {
+    const request = if (self.web_debugger) |*r| r else return false;
+    if (request_id == 0 or request_id != request.id) return false;
+    self.closeWebDebugger();
+    return true;
+}
+
+/// The mailbox owns a reference to the verified connection until this
+/// notification. It must wake the connection owner, never wait for it.
+fn closeWebDebugger(self: *App) void {
+    var request = self.web_debugger orelse return;
+    self.web_debugger = null;
+    const scope = request.scope();
+    request.deinit();
+    if (self.web_debugger_wake) |*wake| wake.arm(null, 0);
+    request.cancel(request.mailbox, scope);
+}
+
+fn webDebuggerDue(ctx: *anyopaque) void {
+    const self: *App = @ptrCast(@alignCast(ctx));
+    if (self.poltergeist_stopping.load(.acquire)) return;
+    if (self.poltergeist_rt_app) |rt| rt.wakeup();
+}
+
+/// Only the App thread owns authorization. Timer callbacks merely wake it,
+/// so a wake from an older deadline cannot act on a newer one.
+fn tickWebDebugger(self: *App, now: u64) void {
+    const request = if (self.web_debugger) |*r| r else return;
+    const scope = request.scope();
+    const deadline = if (request.selected == null)
+        request.deadline_ms
+    else
+        request.pairing.deadline(scope) orelse {
+            self.closeWebDebugger();
+            return;
+        };
+
+    if (now >= deadline) {
+        _ = request.pairing.expireScope(scope, now);
+        self.closeWebDebugger();
+        return;
+    }
+    if (request.selected) |candidate| {
+        if (!self.webDebuggerCandidateCurrent(request, candidate)) {
+            self.closeWebDebugger();
+            return;
+        }
+    }
+    if (self.web_debugger_wake == null) {
+        if (self.poltergeist_rt_app == null) {
+            self.closeWebDebugger();
+            return;
+        }
+        self.web_debugger_wake = .{ .io = global.io(), .fire = webDebuggerDue, .ctx = self };
+        self.web_debugger_wake.?.start() catch {
+            self.web_debugger_wake = null;
+            self.closeWebDebugger();
+            return;
+        };
+    }
+    self.web_debugger_wake.?.arm(deadline, now);
+}
+
+/// App-thread entry point for a verified host's connection owner. The
+/// transport supplies the original scope, never values decoded from a frame.
+pub fn webDebuggerRedeem(
+    self: *App,
+    scope: poltergeistpkg.WebDebuggerPairing.Scope,
+    ticket: poltergeistpkg.WebDebuggerPairing.Ticket,
+) bool {
+    const request = if (self.web_debugger) |*r| r else return false;
+    if (!poltergeistpkg.WebDebuggerPairing.sameScope(request.scope(), scope)) return false;
+    if (self.webDebuggerStatus(request.id) != .awaiting_redeem) return false;
+    const candidate = request.selected orelse return false;
+    const now = request.now(self);
+    const redeemed = request.pairing.redeem(
+        scope.host,
+        webDebuggerAccess(request, candidate),
+        ticket,
+        now,
+        poltergeistpkg.WebDebugger.max_lease_ms,
+    ) catch false;
+    self.tickWebDebugger(now);
+    return redeemed and self.web_debugger != null;
+}
+
+/// EOF from the verified connection owner. A still-authorized reader can
+/// observe disconnection until the existing deadline, with the count erased.
+pub fn webDebuggerDisconnected(self: *App, scope: poltergeistpkg.WebDebuggerPairing.Scope) void {
+    const request = if (self.web_debugger) |*r| r else return;
+    if (!poltergeistpkg.WebDebuggerPairing.sameScope(request.scope(), scope)) return;
+    if (request.pairing.active == null) {
+        self.closeWebDebugger();
+        return;
+    }
+    const now = request.now(self);
+    request.pairing.disconnect(scope.host, now);
+    self.tickWebDebugger(now);
+}
+
+/// App-thread callback for a verified transport and its original scope.
+pub fn webDebuggerPublish(self: *App, scope: poltergeistpkg.WebDebuggerPairing.Scope, sequence: u64, count: u64) bool {
+    const request = if (self.web_debugger) |*r| r else return false;
+    if (!poltergeistpkg.WebDebuggerPairing.sameScope(request.scope(), scope)) return false;
+    const candidate = request.selected orelse return false;
+    if (!self.webDebuggerCandidateCurrent(request, candidate)) {
+        self.closeWebDebugger();
+        return false;
+    }
+    if (!request.live(request.mailbox)) return false;
+    const now = request.now(self);
+    if (request.pairing.expireScope(scope, now)) {
+        self.closeWebDebugger();
+        return false;
+    }
+    return request.pairing.publish(scope, now, sequence, count);
+}
+
+fn webDebuggerCandidateCurrent(
+    self: *App,
+    request: *const WebDebuggerRequest,
+    candidate: WebDebuggerRequest.Candidate,
+) bool {
+    const snapshot = candidate.snapshot;
+    const task = self.tasks.get(snapshot.task) orelse return false;
+    const session = self.poltergeist.agentOf(snapshot.terminal).session_id.get() orelse return false;
+    if (snapshot.session_generation == 0 or
+        request.sessionGeneration(request.mailbox, snapshot.terminal) != snapshot.session_generation or
+        !std.mem.eql(u8, candidate.session, session)) return false;
+    var buffer: [96]u8 = undefined;
+    const generation = poltergeistpkg.Tasks.webDispatchGeneration(
+        task,
+        snapshot.seat,
+        snapshot.terminal,
+        self.sessionText(snapshot.terminal, &buffer),
+        session,
+    ) orelse return false;
+    if (generation != snapshot.dispatch_generation) return false;
+
+    // Resolve disk precedence and enabled state again for every operation.
+    var arena: std.heap.ArenaAllocator = .init(self.alloc);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    if (comptime builtin.is_test) {
+        if (self.web_debugger_source_fixture) |fixture|
+            return self.webDebuggerPluginEnabled(alloc, fixture.io, fixture.env, fixture.bases);
+    }
+    const io = global.io();
+    var env = global.environMap() catch return false;
+    defer env.deinit();
+    return self.webDebuggerPluginEnabled(
+        alloc,
+        io,
+        &env,
+        poltergeistpkg.Plugin.searchBases(alloc, io, &env),
+    );
+}
+
+fn webDebuggerPluginEnabled(
+    self: *App,
+    alloc: Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    bases: []const poltergeistpkg.Plugin.Base,
+) bool {
+    const plugin = self.installedPluginForSave(alloc, io, env, bases, "web-debugger", true) catch return false;
+    return plugin.settings.enabled;
+}
+
+fn webDebuggerAccess(request: *const WebDebuggerRequest, candidate: WebDebuggerRequest.Candidate) poltergeistpkg.WebDebugger.Access {
+    const snapshot = candidate.snapshot;
+    return .{
+        .principal = .{
+            .task = snapshot.task,
+            .seat = if (snapshot.seat.len == 0) poltergeistpkg.WebDebugger.owner_seat else snapshot.seat,
+            .terminal = snapshot.terminal,
+            .session = candidate.session,
+        },
+        .binding = request.binding,
+    };
+}
+
+fn poltergeistWebRead(ctx: *anyopaque, _: Allocator, caller_id: poltergeistpkg.Bus.Id) poltergeistpkg.WebDebugger.Read {
+    const self: *App = @ptrCast(@alignCast(ctx));
+    const rpc = self.poltergeist_dispatching orelse return .unauthorized;
+    if (rpc.settled.load(.acquire) or rpc.caller.terminalId() != caller_id) return .unauthorized;
+    const generation = rpc.web_session_generation orelse return .unauthorized;
+    const request = if (self.web_debugger) |*r| r else return .unauthorized;
+    const candidate = request.selected orelse return .unauthorized;
+    if (candidate.snapshot.terminal != caller_id or candidate.snapshot.session_generation != generation) return .unauthorized;
+    if (!self.webDebuggerCandidateCurrent(request, candidate)) {
+        self.closeWebDebugger();
+        return .unauthorized;
+    }
+    const now = request.now(self);
+    if (request.pairing.expireScope(request.scope(), now)) {
+        self.closeWebDebugger();
+        return .unauthorized;
+    }
+    if (!request.live(request.mailbox)) request.pairing.disconnect(request.host, now);
+    return request.pairing.read(webDebuggerAccess(request, candidate), now);
+}
+
 fn poltergeistHost(self: *App) poltergeistpkg.rpc.Host {
     return .{
         .ctx = self,
         .vtable = &.{
+            .webRead = poltergeistWebRead,
             .readTerminal = poltergeistRead,
             .sendText = poltergeistSend,
             .parkAssign = poltergeistParkAssign,
@@ -12100,6 +12437,9 @@ pub fn configurePlugin(
     const path = try std.fmt.allocPrint(alloc, "{s}/{s}.json", .{ base, manifest.key });
     try next.write(alloc, io, path);
 
+    if (!next.enabled and std.mem.eql(u8, manifest.key, "web-debugger")) {
+        self.closeWebDebugger();
+    }
     self.reloadPlugins();
 
     // **A provisioning plugin is restarted when its settings change**, and
@@ -16392,7 +16732,14 @@ fn taskDispatch(
     // **The mark first, then the line**: every line carries the whole
     // task, so the `dispatched` line for a send that landed is also the
     // line that makes the mark survive a restart.
-    if (sent) try self.tasks.markDispatched(task, seat, target, session, self.taskWallMs());
+    if (sent) try self.tasks.markDispatchedForSession(
+        task,
+        seat,
+        target,
+        session,
+        self.poltergeist.agentOf(target).session_id.get(),
+        self.taskWallMs(),
+    );
     self.logDispatched(task, .{
         .seat = seat,
         .terminal = target,
@@ -24135,4 +24482,211 @@ test "3798: approval auto-answers require launch auth and awaiting signal, finge
     const reload = try codeOf(t.allocator, "\npub fn reloadPlugins(");
     defer t.allocator.free(reload);
     try t.expect(std.mem.indexOf(u8, reload, "approval_answers") == null);
+}
+
+test "3928: App webRead checks the authenticated generation and exact consent lifecycle" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const io = t.io;
+    const Pairing = poltergeistpkg.WebDebuggerPairing;
+    const Read = poltergeistpkg.WebDebugger.Read;
+    const terminal_id: poltergeistpkg.Bus.Id = 3928;
+    const Gate = struct {
+        app: *App,
+        now_ms: u64 = 100,
+        generation: u64 = 3,
+        online: bool = true,
+        closed: usize = 0,
+        closed_scope: ?Pairing.Scope = null,
+        cleared_before_close: bool = false,
+        ticket: ?Pairing.Ticket = null,
+
+        fn enqueue(ctx: *anyopaque, ticket: Pairing.Ticket) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.ticket = ticket;
+            return true;
+        }
+        fn cancel(ctx: *anyopaque, scope: Pairing.Scope) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.closed += 1;
+            self.closed_scope = scope;
+            self.cleared_before_close = self.app.web_debugger == null;
+        }
+        fn live(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.online;
+        }
+        fn sessionGeneration(ctx: *anyopaque, id: poltergeistpkg.Bus.Id) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return if (id == terminal_id) self.generation else null;
+        }
+        fn clock(ctx: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.now_ms;
+        }
+        fn open(self: *@This(), candidates: []const WebDebuggerRequest.Candidate, id: u64) Pairing.Scope {
+            self.online = true;
+            self.app.web_debugger = .{
+                .id = id,
+                .deadline_ms = self.now_ms + 30_000,
+                .host = .{ .instance = 1, .connection = id },
+                .binding = .{ .page = .{ .generation = id, .document = 9 }, .lease = 1 },
+                .candidates = candidates,
+                .arena = .init(alloc),
+                .pairing = .init(alloc),
+                .mailbox = self,
+                .enqueue = enqueue,
+                .cancel = cancel,
+                .live = live,
+                .sessionGeneration = sessionGeneration,
+                .clock = clock,
+            };
+            return self.app.web_debugger.?.scope();
+        }
+    };
+
+    var app: App = undefined;
+    app.alloc = alloc;
+    app.poltergeist = .init(alloc, .{});
+    defer app.poltergeist.deinit();
+    app.tasks = .init(alloc, .{});
+    defer app.tasks.deinit();
+    app.poltergeist_strays_said = false;
+    app.poltergeist_unrunnable_said = .{};
+    defer app.poltergeist_unrunnable_said.deinit(alloc);
+    app.web_debugger = null;
+    // The test drives deadline delivery itself rather than starting a
+    // wall-time wake thread.
+    app.web_debugger_wake = .{ .io = io, .fire = webDebuggerDue, .ctx = &app };
+    var gate: Gate = .{ .app = &app };
+    defer app.closeWebDebugger();
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+    const user_base = try std.fs.path.join(arena.allocator(), &.{ root, "polter", "plugins" });
+    const bundle_base = try std.fs.path.join(arena.allocator(), &.{ root, "bundle" });
+    const bases: []const poltergeistpkg.Plugin.Base = &.{
+        .{ .path = user_base, .bundled = false },
+        .{ .path = bundle_base, .bundled = true },
+    };
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("XDG_CONFIG_HOME", root);
+    try tmp.dir.createDirPath(io, "polter/plugins");
+    try tmp.dir.createDirPath(io, "bundle/web-debugger");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bundle/SHIPPED", .data = "web-debugger\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bundle/web-debugger/plugin.json",
+        .data = "{\"key\":\"web-debugger\",\"preview\":{\"extensions\":[\".test\"],\"page\":\"ui/index.html\",\"reads\":\"file\"}}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "polter/plugins/web-debugger.json", .data = "{\"enabled\":true}" });
+    app.web_debugger_source_fixture = .{ .io = io, .env = &env, .bases = bases };
+
+    var event: poltergeistpkg.agent_event.Event = .none;
+    event.event = .session_started;
+    event.cli = "codex";
+    event.session_id = "session-full";
+    _ = try app.poltergeist.agentEvent(terminal_id, event, 1);
+    const task = try app.tasks.create(
+        "build",
+        "debug",
+        "This dispatch explicitly shares an aggregate error count for the selected page.",
+        "read count",
+        .feature,
+        terminal_id,
+        &.{},
+    );
+    try app.tasks.addSlot(task, "developer", "dev");
+    var session_buf: [96]u8 = undefined;
+    const via = app.sessionText(terminal_id, &session_buf);
+    try app.tasks.join(task, "developer", "dev", terminal_id, via, 1, true);
+    try app.tasks.markDispatchedForSession(task, "developer", terminal_id, via, event.session_id, 1);
+    const dispatch_generation = poltergeistpkg.Tasks.webDispatchGeneration(
+        app.tasks.get(task).?,
+        "developer",
+        terminal_id,
+        via,
+        event.session_id.?,
+    ).?;
+    const candidate: WebDebuggerRequest.Candidate = .{
+        .snapshot = .{
+            .candidate_id = 8,
+            .task = task,
+            .seat = "developer",
+            .terminal = terminal_id,
+            .session_generation = gate.generation,
+            .dispatch_generation = dispatch_generation,
+        },
+        .session = event.session_id.?,
+    };
+    var pending: poltergeistpkg.Server.Pending = .{
+        .alloc = alloc,
+        .arena = .init(alloc),
+        .caller = .{ .terminal = terminal_id },
+        .request = .web_diagnose,
+    };
+    defer pending.arena.deinit();
+    app.poltergeist_dispatching = &pending;
+    const read = poltergeistWebRead;
+
+    const candidates = [_]WebDebuggerRequest.Candidate{candidate};
+    const old_scope = gate.open(&candidates, 1);
+    const first = (try app.webDebuggerPending(arena.allocator())).?;
+    const again = (try app.webDebuggerPending(arena.allocator())).?;
+    try t.expectEqual(first.candidates[0].candidate_id, again.candidates[0].candidate_id);
+    try t.expect(app.webDebuggerConfirm(1, again.candidates[0].candidate_id));
+    try t.expectEqual(WebDebuggerStatus.awaiting_redeem, app.webDebuggerStatus(1));
+    try t.expect(app.webDebuggerRedeem(old_scope, gate.ticket.?));
+    try t.expectEqual(@as(Read, .unauthorized), read(&app, alloc, terminal_id));
+    pending.web_session_generation = 2;
+    try t.expectEqual(@as(Read, .unauthorized), read(&app, alloc, terminal_id));
+    pending.web_session_generation = gate.generation;
+    try t.expectEqual(Read{ .count = 0 }, read(&app, alloc, terminal_id));
+    try t.expect(app.webDebuggerPublish(old_scope, 1, 7));
+    gate.online = false;
+    app.webDebuggerDisconnected(old_scope);
+    try t.expectEqual(@as(Read, .disconnected), read(&app, alloc, terminal_id));
+    try t.expect(app.webDebuggerRevoke(1));
+    try t.expect(gate.cleared_before_close);
+    try t.expect(!app.webDebuggerPublish(old_scope, 2, 8));
+    try t.expectEqual(@as(Read, .unauthorized), read(&app, alloc, terminal_id));
+
+    const new_scope = gate.open(&candidates, 2);
+    try t.expect(app.webDebuggerConfirm(2, candidate.snapshot.candidate_id));
+    try t.expect(app.webDebuggerRedeem(new_scope, gate.ticket.?));
+    try t.expect(!app.webDebuggerPublish(old_scope, 2, 8));
+    try t.expect(!app.webDebuggerRevoke(1));
+    app.webDebuggerDisconnected(old_scope);
+    try t.expectEqual(Read{ .count = 0 }, read(&app, alloc, terminal_id));
+    gate.now_ms += poltergeistpkg.WebDebugger.max_lease_ms;
+    app.tickWebDebugger(gate.now_ms);
+    try t.expectEqual(@as(usize, 2), gate.closed);
+    try t.expect(Pairing.sameScope(new_scope, gate.closed_scope.?));
+    try t.expectEqual(@as(Read, .unauthorized), read(&app, alloc, terminal_id));
+
+    const disable_scope = gate.open(&candidates, 3);
+    try t.expect(app.webDebuggerConfirm(3, candidate.snapshot.candidate_id));
+    try t.expect(app.webDebuggerRedeem(disable_scope, gate.ticket.?));
+    try tmp.dir.writeFile(io, .{ .sub_path = "polter/plugins/web-debugger.json", .data = "{\"enabled\":false}" });
+    pending.web_session_generation = gate.generation + 1;
+    try t.expectEqual(@as(Read, .unauthorized), read(&app, alloc, terminal_id));
+    try t.expectEqual(@as(usize, 2), gate.closed);
+    app.tickWebDebugger(gate.now_ms);
+    try t.expectEqual(@as(usize, 3), gate.closed);
+    try t.expect(Pairing.sameScope(disable_scope, gate.closed_scope.?));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "polter/plugins/web-debugger.json", .data = "{\"enabled\":true}" });
+    pending.web_session_generation = gate.generation;
+    try t.expectEqual(@as(Read, .unauthorized), read(&app, alloc, terminal_id));
+    try t.expectEqual(WebDebuggerStatus.invalid, app.webDebuggerStatus(3));
+    try t.expect(!app.webDebuggerPublish(disable_scope, 1, 7));
+
+    _ = gate.open(&candidates, 4);
+    const snapshot = (try app.webDebuggerPending(arena.allocator())).?;
+    gate.generation += 1;
+    try t.expect(!app.webDebuggerConfirm(snapshot.request_id, snapshot.candidates[0].candidate_id));
+    try t.expect((try app.webDebuggerPending(arena.allocator())) == null);
 }

@@ -10,6 +10,10 @@ const WebDebugger = @This();
 const std = @import("std");
 const Tasks = @import("Tasks.zig");
 
+/// The implicit task owner has no named squad seat. Encode it outside the
+/// set of native seat labels for count-lease identity.
+pub const owner_seat = "\x00";
+
 pub const max_lease_ms: u64 = 60_000;
 
 pub const Principal = struct {
@@ -146,6 +150,13 @@ pub fn revoke(self: *WebDebugger, binding: Binding) void {
 pub fn disconnect(self: *WebDebugger, page: Page, now_ms: u64) void {
     self.expire(now_ms);
     if (self.page.eql(page)) self.live = null;
+}
+
+/// Monotonic deadline of the exact grant, even if the page has disconnected.
+pub fn deadline(self: *const WebDebugger, binding: Binding) ?u64 {
+    if (!self.matches(binding)) return null;
+    const lease = self.lease orelse return null;
+    return lease.deadline_ms;
 }
 
 /// The owner may call this on a timer so idle expiration also clears state.

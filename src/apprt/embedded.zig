@@ -2218,6 +2218,70 @@ pub const CAPI = struct {
         return copyJsonOut(app.core_app.controlPage(req[0..len], room), buf, cap);
     }
 
+    // App-thread-only native consent. An older core has no trusted request.
+    export fn ghostty_app_web_debugger_pending(app: *App, buf: ?[*]u8, cap: usize) usize {
+        if (comptime @hasDecl(CoreApp, "webDebuggerPending") and
+            @hasDecl(CoreApp, "webDebuggerStatus") and
+            @hasDecl(CoreApp, "webDebuggerConfirm") and
+            @hasDecl(CoreApp, "webDebuggerRevoke"))
+        {
+            var arena = std.heap.ArenaAllocator.init(app.core_app.alloc);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            const pending = (app.core_app.webDebuggerPending(alloc) catch return 0) orelse return 0;
+            const Candidate = struct {
+                candidate_id: u64,
+                task: u64,
+                seat: []const u8,
+                terminal: u64,
+                session_generation: u64,
+                dispatch_generation: u64,
+            };
+            const candidates = alloc.alloc(Candidate, pending.candidates.len) catch return 0;
+            for (candidates, pending.candidates) |*dest, src| dest.* = .{
+                .candidate_id = src.candidate_id,
+                .task = src.task,
+                .seat = src.seat,
+                .terminal = src.terminal,
+                .session_generation = src.session_generation,
+                .dispatch_generation = src.dispatch_generation,
+            };
+            const json = std.json.Stringify.valueAlloc(alloc, .{
+                .request_id = pending.request_id,
+                .candidates = candidates,
+            }, .{}) catch return 0;
+            if (buf != null and cap <= json.len) return 0;
+            return copyJsonOut(json, buf, cap);
+        }
+        return 0;
+    }
+
+    export fn ghostty_app_web_debugger_status(app: *App, request_id: u64) u32 {
+        if (comptime @hasDecl(CoreApp, "webDebuggerStatus")) {
+            return switch (app.core_app.webDebuggerStatus(request_id)) {
+                .invalid => 0,
+                .pending => 1,
+                .awaiting_redeem => 2,
+                .active => 3,
+            };
+        }
+        return 0;
+    }
+
+    export fn ghostty_app_web_debugger_confirm(app: *App, request_id: u64, candidate_id: u64) bool {
+        if (comptime @hasDecl(CoreApp, "webDebuggerConfirm")) {
+            return app.core_app.webDebuggerConfirm(request_id, candidate_id);
+        }
+        return false;
+    }
+
+    export fn ghostty_app_web_debugger_revoke(app: *App, request_id: u64) bool {
+        if (comptime @hasDecl(CoreApp, "webDebuggerRevoke")) {
+            return app.core_app.webDebuggerRevoke(request_id);
+        }
+        return false;
+    }
+
     /// **The size probe is not a second execution** (task 3493). The one
     /// slot and the decision live in `poltergeist.files.Door`; a probe runs
     /// `filesExecute` once, and the matching buffer call copies the cached

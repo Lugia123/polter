@@ -1062,6 +1062,16 @@ pub fn waitForSlot(
 /// long after the refusal is gone.
 const tools = [_]Tool{
     .{
+        .name = "web_status",
+        .description = "Read the current Web Debugger sharing status for your dispatched CLI session.",
+        .schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+    },
+    .{
+        .name = "web_diagnose",
+        .description = "Read the shared page’s cumulative error count for your dispatched CLI session. An active count can be zero.",
+        .schema = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+    },
+    .{
         .name = "me",
         .description = "Which terminal this agent is running in, and whether it is supervising or supervised. **And where it stands with the groups, which is how you find out which group you are for**: `groups` is every group this terminal is in, `supervisor_of` the ones among them it is the supervisor of, and `started_for` the group the person started this terminal for from the control room. All three are always there: an empty list means none, and **`started_for: null` means nobody started you from a group** -- that is an answer, not something to ask again later. A name there is the group to read (group_list for its brief, group_read and task_list for the rest) before making or arranging anything; do not make a second group for the same work. When it is watched, `sampling` says whether anything is measuring it, with the same three values terminal_list documents: `starting` (not confirmed yet, not a fault), `running`, `failed`. `call_silent_ms` is how long since this terminal last called a Polter tool, as terminal_list documents it. If you are a supervisor and it passes `poltergeist-calls-silent-after`, your tab's flag goes hollow (⚑ → ⚐) so the person can see it -- your own notices are the one place that could not tell anyone you had stopped. `agent.context` is how full this session's context window is, as your CLI's status line said: `used_percent`, or `said: \"no_number_yet\"` with `used_percent: null` before the first answer -- not 0. No `context` means nothing reports it here; it does not mean empty. The supervising skill says what to do as it fills.",
         .schema =

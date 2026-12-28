@@ -13,6 +13,7 @@
 //! agent. See `dev-docs/poltergeist/mcp.md`.
 
 const std = @import("std");
+const WebDebugger = @import("WebDebugger.zig");
 
 const AgentEvent = @import("agent_event.zig");
 const Bus = @import("Bus.zig");
@@ -45,6 +46,8 @@ pub const Method = enum {
     /// Which terminal am I, what is my role, and is the user holding me
     /// to my work.
     me,
+    web_status,
+    web_diagnose,
 
     /// Every terminal that is open, with its quiescence duration and
     /// duty state. Durations and bookkeeping only -- never screen contents.
@@ -644,6 +647,8 @@ pub const ResourceOverview = struct {
 
 pub const Request = union(Method) {
     me,
+    web_status,
+    web_diagnose,
     terminal_list,
     notices,
     group_members: struct { group: []const u8 },
@@ -1449,6 +1454,8 @@ pub fn callableByPlugin(method: Method) bool {
 
         // About the caller: its identity, its standing, its box, its window.
         .me,
+        .web_status,
+        .web_diagnose,
         .notices,
         .stand_down,
         .become_supervisor,
@@ -1635,7 +1642,10 @@ fn userMay(caller: Bus.Caller, method: Method) bool {
 pub fn requiresSupervisor(method: Method) bool {
     return switch (method) {
         // Every terminal may ask about itself.
-        .me => false,
+        .me,
+        .web_status,
+        .web_diagnose,
+        => false,
 
         // A terminal's hooks reporting on that terminal. Whoever it is --
         // a worker most of all -- it is saying something about itself.
@@ -1925,6 +1935,8 @@ pub fn targetsTerminal(method: Method) bool {
         .hook_context,
         .file_guard,
         .me,
+        .web_status,
+        .web_diagnose,
         .terminal_list,
         .notices,
         .session_recall,
@@ -2079,6 +2091,8 @@ pub fn target(req: Request) ?Bus.Id {
         .hook_context,
         .file_guard,
         .me,
+        .web_status,
+        .web_diagnose,
         .terminal_list,
         .notices,
         .skill_read,
@@ -2215,6 +2229,8 @@ pub fn selfPermitted(req: Request) bool {
         .hook_context,
         .file_guard,
         .me,
+        .web_status,
+        .web_diagnose,
         .terminal_list,
         .notices,
         .session_recall,
@@ -2493,6 +2509,8 @@ pub fn promptReach(method: Method) enum {
         .file_guard,
         .terminal_turn,
         .me,
+        .web_status,
+        .web_diagnose,
         .terminal_list,
         .terminal_read,
         .terminal_highlight,
@@ -3146,6 +3164,8 @@ test "only what changes the arrangement needs the supervisor" {
     for (std.enums.values(Method)) |m| {
         const open = switch (m) {
             .me,
+            .web_status,
+            .web_diagnose,
             .skill_read,
 
             // Looking at the screen changes nothing about who minds whom.
@@ -7517,6 +7537,8 @@ pub const Host = struct {
     };
 
     pub const VTable = struct {
+        webRead: ?*const fn (*anyopaque, std.mem.Allocator, Bus.Id) WebDebugger.Read = null,
+
         /// The visible screen, or the last `lines` rows when non-zero.
         /// Returned memory belongs to the caller's allocator.
         readTerminal: *const fn (
@@ -10114,6 +10136,7 @@ pub fn arrived(bus: *Bus, host: Host, who: Bus.Caller, req: Request) void {
 /// running. Everything else comes from the agent's sidecar.
 pub fn showsAnAgent(req: Request) bool {
     return switch (req) {
+        .web_status, .web_diagnose => false,
         // Exhaustive, with no `else`: a kind added to `AgentEvent.Kind`
         // does not compile until somebody has said whether hearing it
         // means an agent is there.
@@ -10195,6 +10218,8 @@ pub fn isAgentCall(method: Method) bool {
         .terminal_turn,
 
         .me,
+        .web_status,
+        .web_diagnose,
         .terminal_list,
         .notices,
         .group_members,
@@ -10660,6 +10685,21 @@ fn dispatchOne(
     const caller: Bus.Id = who.terminalId() orelse Bus.not_a_terminal;
 
     switch (req) {
+        .web_status, .web_diagnose => {
+            const read = if (host.vtable.webRead) |readFn|
+                readFn(host.ctx, alloc, caller)
+            else
+                WebDebugger.Read.unauthorized;
+            return .{ .json = switch (read) {
+                .unauthorized => "{\"status\":\"unauthorized\"}",
+                .disconnected => "{\"status\":\"disconnected\"}",
+                .count => |count| try std.fmt.allocPrint(
+                    alloc,
+                    "{{\"status\":\"active\",\"count\":{d}}}",
+                    .{count},
+                ),
+            } };
+        },
         .me => {
             var info = describe(bus, host, caller);
             // Where it is working and what its tab says, from where

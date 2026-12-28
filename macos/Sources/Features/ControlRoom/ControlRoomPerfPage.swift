@@ -20,10 +20,13 @@ struct ControlRoomPageSource {
 
     var ask: (String) -> Result<String, Failure>
 
-    static let none = ControlRoomPageSource { _ in .failure(.notReady) }
+    var webDebugger: ControlRoomWebDebugger?
 
+    static let none = ControlRoomPageSource(ask: { _ in .failure(.notReady) })
+
+    @MainActor
     static func core(_ ghostty: Ghostty.App) -> ControlRoomPageSource {
-        ControlRoomPageSource { [weak ghostty] request in
+        ControlRoomPageSource(ask: { [weak ghostty] request in
             guard let app = ghostty?.app else { return .failure(.notReady) }
             let bytes = Array(request.utf8CString.dropLast())
             let need = bytes.withUnsafeBufferPointer { req in
@@ -41,7 +44,7 @@ struct ControlRoomPageSource {
                 return .failure(.unreadable("the answer is not UTF-8"))
             }
             return .success(text)
-        }
+        }, webDebugger: ghostty.webDebuggerConsent)
     }
 
     private static var said: Set<String> = []
@@ -700,5 +703,78 @@ private extension View {
     /// At `rect`'s top left, in its parent's top-left-aligned stack.
     func place(_ rect: CGRect) -> some View {
         offset(x: rect.minX, y: rect.minY)
+    }
+}
+
+/// Shared by the task pages for this app. Only the core can report an active share.
+@MainActor
+final class ControlRoomWebDebugger {
+    struct Pending: Decodable, Equatable {
+        struct Candidate: Decodable, Equatable, Identifiable {
+            let candidate_id: UInt64
+            let task: UInt64
+            let seat: String
+            let terminal: UInt64
+            let session_generation: UInt64
+            let dispatch_generation: UInt64
+
+            var id: UInt64 { candidate_id }
+            var label: String {
+                String(format: NSLocalizedString("#%1$@ · %2$@ · Terminal %3$@ · Session %4$@", comment: ""),
+                       String(task), seat.isEmpty ? NSLocalizedString("Task owner", comment: "") : seat,
+                       String(terminal), String(session_generation))
+            }
+        }
+
+        let request_id: UInt64
+        let candidates: [Candidate]
+    }
+
+    private weak var ghostty: Ghostty.App?
+    private var approval: (app: ghostty_app_t, request: UInt64)?
+    var approved: UInt64? { approval?.request }
+
+    init(_ ghostty: Ghostty.App) { self.ghostty = ghostty }
+
+    func pending() -> Pending? {
+        guard let app = ghostty?.app else { return nil }
+        let need = ghostty_app_web_debugger_pending(app, nil, 0)
+        guard need > 0, need <= 1_048_576 else { return nil }
+        var buffer = [CChar](repeating: 0, count: Int(need) + 1)
+        let wrote = buffer.withUnsafeMutableBufferPointer {
+            ghostty_app_web_debugger_pending(app, $0.baseAddress, UInt($0.count))
+        }
+        guard wrote > 0, wrote <= need else { return nil }
+        let data = Data(buffer.prefix(Int(wrote)).map { UInt8(bitPattern: $0) })
+        guard let pending = try? JSONDecoder().decode(Pending.self, from: data),
+              pending.request_id != 0, !pending.candidates.isEmpty,
+              pending.candidates.allSatisfy({ $0.id != 0 }),
+              ghostty_app_web_debugger_status(app, pending.request_id) == 1 else { return nil }
+        return pending
+    }
+
+    func status() -> UInt32 {
+        guard let app = ghostty?.app, let approval, approval.app == app else {
+            self.approval = nil
+            return 0
+        }
+        let status = ghostty_app_web_debugger_status(app, approval.request)
+        guard status == 2 || status == 3 else {
+            self.approval = nil
+            return 0
+        }
+        return status
+    }
+
+    func confirm(_ request: UInt64, candidate: UInt64) {
+        guard status() == 0, let app = ghostty?.app else { return }
+        if ghostty_app_web_debugger_confirm(app, request, candidate) {
+            approval = (app, request)
+        }
+    }
+
+    func revoke(_ request: UInt64) {
+        guard let app = ghostty?.app else { return }
+        _ = ghostty_app_web_debugger_revoke(app, request)
     }
 }

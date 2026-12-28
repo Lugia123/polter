@@ -102,6 +102,8 @@ pub fn parseRequestLeaky(aa: Allocator, bytes: []const u8) ParseError!rpc.Reques
 
     const value: rpc.Request = switch (method) {
         .me => .me,
+        .web_status => .web_status,
+        .web_diagnose => .web_diagnose,
         .persona_face => .persona_face,
         .terminal_capabilities => .{ .terminal_capabilities = .{
             .id = try requireId(params),
@@ -4362,4 +4364,13 @@ test "wire: a task_list answer always writes done_unclosed, zero included" {
     var w2: std.Io.Writer = .fixed(&buf2);
     try writeResponse(&w2, .{ .tasks = .{ .rows = &rows } });
     try testing.expect(std.mem.indexOf(u8, w2.buffered(), "\"done_unclosed\":0") != null);
+}
+
+test "3928: Web Debugger RPC accepts no asserted identity or consent" {
+    for ([_][]const u8{ "web_status", "web_diagnose" }) |method| {
+        const line = try std.fmt.allocPrint(testing.allocator, "{{\"method\":\"{s}\",\"params\":{{\"session\":\"spoofed\"}}}}", .{method});
+        defer testing.allocator.free(line);
+        try testing.expectError(error.BadParams, parse(line));
+    }
+    try testing.expectError(error.UnknownMethod, parse("{\"method\":\"web_host_redeem\"}"));
 }

@@ -25,6 +25,9 @@ extension Ghostty {
         /// Every cell's preview state across windows and tabs (task 2634, #2140 M2).
         @Published var previewStore: PreviewSlot.Store = .init()
 
+        /// Native Web Debugger consent survives closing the control room.
+        @MainActor lazy var webDebuggerConsent = ControlRoomWebDebugger(self)
+
         /// The global app configuration. This defines the app level configuration plus any behavior
         /// for new windows, tabs, etc. Note that when creating a new window, it may inherit some
         /// configuration (i.e. font size) from the previously focused window. This would override this.

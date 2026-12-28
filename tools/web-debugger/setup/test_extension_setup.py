@@ -53,7 +53,7 @@ class ExtensionSetupTests(unittest.TestCase):
 
     def test_incomplete_payload_does_not_replace_active_version(self):
         self.command("prepare", True)
-        self.release("0.2.0")
+        self.release("0.3.0")
         for filename in sorted(setup.PAYLOAD):
             with self.subTest(filename=filename):
                 path = self.payload / filename
@@ -62,7 +62,7 @@ class ExtensionSetupTests(unittest.TestCase):
                 try:
                     with self.assertRaisesRegex(setup.Refusal, "Missing bundled files"):
                         self.command("update", True)
-                    self.assertEqual(self.version(), "0.1.0")
+                    self.assertEqual(self.version(), "0.2.0")
                 finally:
                     path.write_bytes(contents)
         popup = self.payload / "popup.html"
@@ -73,19 +73,51 @@ class ExtensionSetupTests(unittest.TestCase):
 
     def test_refuses_unowned_files_before_overwriting(self):
         self.command("prepare", True)
-        self.release("0.2.0")
+        self.release("0.3.0")
         user_file = self.live / "my-notes.txt"
         user_file.write_text("keep", encoding="utf-8")
         with self.assertRaisesRegex(setup.Refusal, "differ from the install receipt"):
             self.command("update", True)
         self.assertEqual(user_file.read_text(encoding="utf-8"), "keep")
 
+    def test_refuses_broader_chrome_permissions(self):
+        path = self.payload / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        for change in (
+            {"permissions": ["activeTab", "scripting", "nativeMessaging"]},
+            {"optional_permissions": ["nativeMessaging", "tabs"]},
+            {"host_permissions": ["<all_urls>"]},
+            {"optional_host_permissions": ["<all_urls>"]},
+        ):
+            with self.subTest(change=change):
+                path.write_text(json.dumps(manifest | change), encoding="utf-8")
+                with self.assertRaisesRegex(setup.Refusal, "Chrome permissions"):
+                    self.command()
+
+    def test_upgrade_and_rollback_the_shipped_0_1_0_payload(self):
+        # This fixture preserves the bytes shipped in 346ba07d7.
+        fixture = Path(__file__).resolve().parent / "fixtures" / "extension-0.1.0"
+        shutil.copytree(fixture, self.live)
+        files = setup.inventory(self.live)
+        receipt = {"format": 1, "plugin": "web-debugger", "version": "0.1.0", "files": files}
+        (self.live / setup.RECEIPT).write_text(json.dumps(receipt), encoding="utf-8")
+        legacy_manifest = json.loads((self.live / "manifest.json").read_text(encoding="utf-8"))
+        self.assertNotIn("optional_permissions", legacy_manifest)
+        self.assertEqual(self.command()[0], "update_available")
+        self.assertEqual(self.command("update", True)[0], "updated")
+        self.assertEqual(self.version(), "0.2.0")
+        self.assertEqual(self.command()[0], "up_to_date")
+        self.assertEqual(self.command("rollback")[0], "rollback_available")
+        self.assertEqual(self.command("rollback", True)[0], "rolled_back")
+        self.assertEqual(setup.owned(self.live), receipt)
+        self.assertEqual(self.command()[0], "update_available")
+
     def test_publish_failure_keeps_earlier_backup_and_retries_update(self):
         self.command("prepare", True)
-        self.release("0.2.0")
-        self.command("update", True)
-        older = self.live.with_name(".backup-0.1.0")
         self.release("0.3.0")
+        self.command("update", True)
+        older = self.live.with_name(".backup-0.2.0")
+        self.release("0.4.0")
         original = setup.rename
 
         def fail_publish(source, target, **options):
@@ -96,30 +128,30 @@ class ExtensionSetupTests(unittest.TestCase):
         with patch.object(setup, "rename", side_effect=fail_publish):
             with self.assertRaisesRegex(OSError, "cannot publish"):
                 self.command("update", True)
-        self.assertEqual(self.version(older), "0.1.0")
-        self.assertEqual(self.version(), "0.2.0")
+        self.assertEqual(self.version(older), "0.2.0")
+        self.assertEqual(self.version(), "0.3.0")
         self.assertEqual(self.command("update")[0], "resume_available")
         self.assertEqual(self.command("update", True)[0], "updated")
-        self.assertEqual(self.version(), "0.3.0")
-        self.assertEqual(self.version(older), "0.1.0")
+        self.assertEqual(self.version(), "0.4.0")
+        self.assertEqual(self.version(older), "0.2.0")
 
     def test_rollback_retry_never_exchanges_the_newer_version_back(self):
         self.command("prepare", True)
-        self.release("0.2.0")
+        self.release("0.3.0")
         self.command("update", True)
         with patch.object(setup, "finish_transaction", side_effect=OSError("interrupted")):
             with self.assertRaisesRegex(OSError, "interrupted"):
                 self.command("rollback", True)
-        self.assertEqual(self.version(), "0.1.0")
+        self.assertEqual(self.version(), "0.2.0")
         self.assertEqual(self.command("rollback", True)[0], "rolled_back")
-        self.assertEqual(self.version(), "0.1.0")
+        self.assertEqual(self.version(), "0.2.0")
         with self.assertRaisesRegex(setup.Refusal, "No older extension"):
             self.command("rollback", True)
-        self.assertEqual(self.version(), "0.1.0")
+        self.assertEqual(self.version(), "0.2.0")
 
     def test_changes_to_live_during_copy_are_preserved(self):
         self.command("prepare", True)
-        self.release("0.2.0")
+        self.release("0.3.0")
         original = setup.shutil.copytree
         user_file = self.live / "changed-during-copy"
 
@@ -136,7 +168,7 @@ class ExtensionSetupTests(unittest.TestCase):
 
     def test_changes_to_live_during_move_are_reverified_and_preserved(self):
         self.command("prepare", True)
-        self.release("0.2.0")
+        self.release("0.3.0")
         original = setup.rename
 
         def change_during_move(source, target, **options):
@@ -149,8 +181,8 @@ class ExtensionSetupTests(unittest.TestCase):
             with self.assertRaisesRegex(setup.Refusal, "differ from the install receipt"):
                 self.command("update", True)
         self.assertEqual((self.live / "changed-during-move").read_text(encoding="utf-8"), "keep")
-        saved = self.live.with_name(".backup-0.1.0")
-        self.assertEqual(self.version(saved), "0.1.0")
+        saved = self.live.with_name(".backup-0.2.0")
+        self.assertEqual(self.version(saved), "0.2.0")
 
 
 if __name__ == "__main__":

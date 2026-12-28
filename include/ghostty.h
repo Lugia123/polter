@@ -1795,6 +1795,18 @@ GHOSTTY_API bool ghostty_app_control_act(ghostty_app_t, const char*, uintptr_t, 
 // length first. Zero bytes means the core has no answer yet: draw nothing.
 // App thread only.
 GHOSTTY_API uintptr_t ghostty_app_control_page(ghostty_app_t, const char*, uintptr_t, char*, uintptr_t);
+
+// Web Debugger consent for native UI only. Call on the app thread.
+// Pending copies a JSON snapshot using the control snapshot buffer rule.
+// Zero means no available request or insufficient buffer. Supply room for
+// a trailing NUL in addition to the reported size. A snapshot contains opaque
+// request and candidate IDs plus task, seat, terminal and session/dispatch
+// generations. Integers are JSON integer tokens and must be decoded as u64.
+GHOSTTY_API uintptr_t ghostty_app_web_debugger_pending(ghostty_app_t, char*, uintptr_t);
+// Status values: 0 invalid, 1 pending, 2 awaiting redemption, 3 sharing.
+GHOSTTY_API uint32_t ghostty_app_web_debugger_status(ghostty_app_t, uint64_t);
+GHOSTTY_API bool ghostty_app_web_debugger_confirm(ghostty_app_t, uint64_t, uint64_t);
+GHOSTTY_API bool ghostty_app_web_debugger_revoke(ghostty_app_t, uint64_t);
 // The five `files_*` requests, for a host and not for an agent: reading and
 // editing one file of a working directory through a capability ticket
 // (src/poltergeist/files/Tickets.zig, task 2573; the hosts' own door is

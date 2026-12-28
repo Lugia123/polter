@@ -1732,3 +1732,14 @@
 "Native Host: %@" = "Native Host：%@";
 "Last checked: %@" = "检测时间：%@";
 "Google Chrome registration profile folder: %@" = "Google Chrome 登记所在用户配置目录：%@";
+
+/* Web Debugger consent */
+"#%1$@ · %2$@ · Terminal %3$@ · Session %4$@" = "#%1$@ · %2$@ · 终端 %3$@ · 会话 %4$@";
+"Task owner" = "任务负责人";
+"Share only the current page’s error count with the selected task session." = "仅向所选任务会话分享当前页面的错误总数。";
+"Choose Task Session" = "选择任务会话";
+"Decline" = "拒绝";
+"Share Error Count" = "分享错误总数";
+"Sharing page error count" = "正在分享页面错误总数";
+"Waiting to start sharing" = "等待开始分享";
+"Stop Sharing" = "停止分享";

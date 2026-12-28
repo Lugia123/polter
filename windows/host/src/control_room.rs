@@ -46,7 +46,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use polter_control_room::act::{self, Dwell, SeenMarker};
@@ -85,6 +85,8 @@ const TIMER_UNDER: usize = 3;
 /// The performance page asks the core again (task 2015, Q8): every
 /// `period_ms` of its answer, two seconds, only while the page is in front.
 const TIMER_PERF: usize = 4;
+const TIMER_WEB_DEBUGGER: usize = 5;
+const ID_WEB_DEBUGGER: u16 = 0x7105;
 
 /// How many mask pixels a device pixel is drawn from, each way. GDI's
 /// shapes have hard edges; a shape drawn this much larger and averaged down
@@ -1009,6 +1011,9 @@ unsafe extern "system" fn filter_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     let parent = unsafe { GetParent(hwnd) }.unwrap_or_default();
     unsafe {
         if msg == WM_KEYDOWN {
+            if wp.0 as u16 == VK_TAB.0 && web_debugger_focus() {
+                return LRESULT(0);
+            }
             let said = match wp.0 as u16 {
                 k if k == VK_ESCAPE.0 => Some(0),
                 k if k == VK_RETURN.0 => Some(1),
@@ -1020,6 +1025,10 @@ unsafe extern "system" fn filter_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 let _ = PostMessageW(Some(parent), WM_ROOM_FILTER, WPARAM(said), LPARAM(0));
                 return LRESULT(0);
             }
+        }
+        // The translated character still targets this edit after focus moves.
+        if msg == WM_CHAR && wp.0 == 9 && web_debugger_button().is_some_and(|button| GetFocus() == button) {
+            return LRESULT(0);
         }
         // Otherwise the edit control beeps on Return and Escape.
         if msg == WM_CHAR && (wp.0 == 0x0D || wp.0 == 0x1B) {
@@ -1138,10 +1147,277 @@ fn tasks_group(hwnd: HWND) -> Option<String> {
     pages.then_some(group)
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum WebDebuggerAction {
+    Review { id: u64, candidates: Vec<(u64, String)> },
+    Cancel(u64),
+    Stop(u64),
+}
+
+impl WebDebuggerAction {
+    fn label(&self) -> String {
+        match self {
+            Self::Review { .. } => tr("Review Page Error Count Share"),
+            Self::Cancel(_) => tr("Cancel Pending Share"),
+            Self::Stop(_) => tr("Stop Sharing Page Error Count"),
+        }
+    }
+}
+
+thread_local! {
+    // The request outlives the panel and its button.
+    static WEB_DEBUGGER_APPROVED: Cell<Option<u64>> = const { Cell::new(None) };
+    static WEB_DEBUGGER_ACTION: RefCell<Option<WebDebuggerAction>> = const { RefCell::new(None) };
+    static WEB_DEBUGGER_BUTTON: Cell<Option<(isize, isize)>> = const { Cell::new(None) };
+    static WEB_DEBUGGER_TIMER: Cell<bool> = const { Cell::new(false) };
+}
+
+fn web_debugger_action() -> Option<WebDebuggerAction> {
+    let api = crate::api_opt()?;
+    let pending = api.app_web_debugger_pending?;
+    let status = api.app_web_debugger_status?;
+    api.app_web_debugger_confirm?;
+    api.app_web_debugger_revoke?;
+    let app = crate::app_opt();
+    if app.is_null() {
+        return None;
+    }
+    if let Some(id) = WEB_DEBUGGER_APPROVED.with(Cell::get) {
+        match unsafe { status(app, id) } {
+            2 => return Some(WebDebuggerAction::Cancel(id)),
+            3 => return Some(WebDebuggerAction::Stop(id)),
+            _ => WEB_DEBUGGER_APPROVED.with(|approved| approved.set(None)),
+        }
+    }
+    let need = unsafe { pending(app, std::ptr::null_mut(), 0) };
+    if need == 0 || need > 1_048_576 {
+        return None;
+    }
+    let mut buffer = vec![0u8; need + 1];
+    let wrote = unsafe { pending(app, buffer.as_mut_ptr(), buffer.len()) };
+    if wrote == 0 || wrote > need {
+        return None;
+    }
+    let Ok(snapshot) = serde_json::from_slice::<serde_json::Value>(&buffer[..wrote]) else { return None };
+    let Some(id) = snapshot["request_id"].as_u64().filter(|id| *id != 0) else { return None };
+    let Some(rows) = snapshot["candidates"].as_array() else { return None };
+    let mut candidates = Vec::new();
+    for row in rows {
+        let (Some(candidate), Some(task), Some(seat), Some(terminal), Some(session), Some(_dispatch)) = (
+            row["candidate_id"].as_u64().filter(|id| *id != 0),
+            row["task"].as_u64(), row["seat"].as_str(), row["terminal"].as_u64(),
+            row["session_generation"].as_u64(), row["dispatch_generation"].as_u64(),
+        ) else { return None };
+        let seat = if seat.is_empty() { tr("Task owner") } else { seat.to_owned() };
+        let label = format!("#{task} · {seat} · {} {terminal} · {} {session}", tr("Terminal"), tr("Session"));
+        candidates.push((candidate, label));
+    }
+    if candidates.is_empty() || unsafe { status(app, id) } != 1 {
+        return None;
+    }
+    Some(WebDebuggerAction::Review { id, candidates })
+}
+
+fn web_debugger_sync(hwnd: HWND, visible: bool) {
+    let action = if visible { web_debugger_action() } else { None };
+    let changed = WEB_DEBUGGER_ACTION.with(|current| {
+        let mut current = current.borrow_mut();
+        let changed = *current != action;
+        *current = action;
+        changed
+    });
+    if changed {
+        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+    }
+    if WEB_DEBUGGER_TIMER.with(Cell::get) != visible {
+        if visible {
+            let timer = unsafe { SetTimer(Some(hwnd), TIMER_WEB_DEBUGGER, 1000, None) };
+            WEB_DEBUGGER_TIMER.with(|running| running.set(timer != 0));
+        } else {
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_WEB_DEBUGGER) };
+            WEB_DEBUGGER_TIMER.with(|running| running.set(false));
+        }
+    }
+    if WEB_DEBUGGER_ACTION.with(|action| action.borrow().is_none()) {
+        web_debugger_place(hwnd, None);
+    }
+}
+
+fn web_debugger_button() -> Option<HWND> {
+    WEB_DEBUGGER_BUTTON.with(Cell::get).map(|(handle, _)| HWND(handle as *mut c_void))
+}
+
+fn web_debugger_focus() -> bool {
+    if let Some(button) = web_debugger_button().filter(|button| unsafe { IsWindowVisible(*button) }.as_bool()) {
+        let _ = unsafe { SetFocus(Some(button)) };
+        return true;
+    }
+    false
+}
+
+fn web_debugger_place(hwnd: HWND, rect: Option<RECT>) {
+    let label = WEB_DEBUGGER_ACTION.with(|action| action.borrow().as_ref().map(WebDebuggerAction::label));
+    let (Some(rect), Some(label)) = (rect, label) else {
+        if let Some(button) = web_debugger_button() {
+            unsafe {
+                if GetFocus() == button {
+                    let _ = SetFocus(Some(hwnd));
+                }
+                let _ = ShowWindow(button, SW_HIDE);
+            }
+        }
+        return;
+    };
+    unsafe {
+        let text = wide(&label);
+        let button = match web_debugger_button() {
+            Some(button) => button,
+            None => {
+                let instance: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)
+                    .map(Into::into).unwrap_or_default();
+                let Ok(button) = CreateWindowExW(
+                    WINDOW_EX_STYLE(0), w!("BUTTON"), PCWSTR(text.as_ptr()),
+                    WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                    rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top,
+                    Some(hwnd), Some(HMENU(ID_WEB_DEBUGGER as usize as *mut c_void)), Some(instance), None,
+                ) else { return };
+                let old = SetWindowLongPtrW(button, GWLP_WNDPROC, web_debugger_button_proc as *const () as isize);
+                if old == 0 {
+                    let _ = DestroyWindow(button);
+                    return;
+                }
+                WEB_DEBUGGER_BUTTON.with(|slot| slot.set(Some((button.0 as isize, old))));
+                SendMessageW(button, WM_SETFONT, Some(WPARAM(GetStockObject(DEFAULT_GUI_FONT).0 as usize)), None);
+                button
+            }
+        };
+        if GetWindowTextLengthW(button) != (text.len() - 1) as i32 || {
+            let mut current = vec![0; text.len()];
+            let _ = GetWindowTextW(button, &mut current);
+            current != text
+        } {
+            let _ = SetWindowTextW(button, PCWSTR(text.as_ptr()));
+        }
+        let mut current = RECT::default();
+        if GetWindowRect(button, &mut current).is_ok() {
+            let mut top = POINT { x: current.left, y: current.top };
+            let _ = ScreenToClient(hwnd, &mut top);
+            if top.x != rect.left || top.y != rect.top
+                || current.right - current.left != rect.right - rect.left
+                || current.bottom - current.top != rect.bottom - rect.top
+            {
+                let _ = MoveWindow(button, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, true);
+            }
+        }
+        let _ = ShowWindow(button, SW_SHOWNA);
+    }
+}
+
+unsafe extern "system" fn web_debugger_button_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let parent = GetParent(hwnd).unwrap_or_default();
+        if msg == WM_SETFOCUS {
+            crate::ime_focus(false);
+        }
+        if msg == WM_KEYDOWN {
+            if wp.0 as u16 == VK_TAB.0 || wp.0 as u16 == VK_ESCAPE.0 {
+                let _ = SetFocus(Some(parent));
+                return LRESULT(0);
+            }
+            if wp.0 as u16 == VK_RETURN.0 {
+                if lp.0 & (1 << 30) == 0 {
+                    SendMessageW(hwnd, BM_CLICK, None, None);
+                }
+                return LRESULT(0);
+            }
+        }
+        if msg == WM_CHAR && matches!(wp.0, 9 | 13 | 27) {
+            return LRESULT(0);
+        }
+        let old = WEB_DEBUGGER_BUTTON.with(Cell::get);
+        if msg == WM_NCDESTROY {
+            WEB_DEBUGGER_BUTTON.with(|slot| slot.set(None));
+        }
+        match old {
+            Some((_, old)) => CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(old), hwnd, msg, wp, lp),
+            None => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
+fn web_debugger_activate(hwnd: HWND, button: HWND) {
+    if tasks_group(hwnd).is_none() {
+        return;
+    }
+    let displayed = WEB_DEBUGGER_ACTION.with(|action| action.borrow().clone());
+    let Some(action) = displayed.filter(|shown| web_debugger_action().as_ref() == Some(shown)) else {
+        web_debugger_sync(hwnd, true);
+        return;
+    };
+    let Some(api) = crate::api_opt() else { return };
+    let (Some(status), Some(confirm), Some(revoke)) = (
+        api.app_web_debugger_status, api.app_web_debugger_confirm, api.app_web_debugger_revoke,
+    ) else { return };
+    let app = crate::app_opt();
+    if app.is_null() {
+        return;
+    }
+    match action {
+        WebDebuggerAction::Cancel(id) | WebDebuggerAction::Stop(id) => {
+            let _ = unsafe { revoke(app, id) };
+        }
+        WebDebuggerAction::Review { id, candidates } => {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(button, &mut rect) }.is_err() {
+                return;
+            }
+            let mut labels: Vec<_> = candidates.iter().map(|(_, label)| label.clone()).collect();
+            labels.push(tr("Decline Page Error Count Share"));
+            let picked = web_debugger_popup(hwnd, rect.left, rect.bottom, &labels);
+            if picked == labels.len() {
+                let _ = unsafe { revoke(app, id) };
+            } else if let Some((candidate, label)) = picked.checked_sub(1).and_then(|i| candidates.get(i)) {
+                if unsafe { status(app, id) } == 1 {
+                    let body = format!("{}\n\n{label}", tr("Share only the current page’s error count with the selected task session."));
+                    let answer = unsafe {
+                        MessageBoxW(Some(hwnd), PCWSTR(wide(&body).as_ptr()), PCWSTR(wide(&tr("Share Error Count")).as_ptr()),
+                                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION)
+                    };
+                    if answer == IDNO {
+                        let _ = unsafe { revoke(app, id) };
+                    } else if answer == IDYES && WEB_DEBUGGER_APPROVED.with(Cell::get).is_none()
+                        && unsafe { confirm(app, id, *candidate) }
+                    {
+                        WEB_DEBUGGER_APPROVED.with(|approved| approved.set(Some(id)));
+                    }
+                }
+            }
+        }
+    }
+    web_debugger_sync(hwnd, tasks_group(hwnd).is_some());
+}
+
+fn web_debugger_popup(hwnd: HWND, x: i32, y: i32, labels: &[String]) -> usize {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        for (index, label) in labels.iter().enumerate() {
+            let label = wide(&label.replace('&', "&&"));
+            let _ = AppendMenuW(menu, MF_STRING, index + 1, PCWSTR(label.as_ptr()));
+        }
+        let picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTBUTTON, x, y, None, hwnd, None);
+        let _ = DestroyMenu(menu);
+        picked.0 as usize
+    }
+}
+
 /// The page came in front, or another group's did: asked once. Out of
 /// sight, it is asked again the next time it comes back.
 fn tasks_sync(hwnd: HWND) {
-    let Some(group) = tasks_group(hwnd) else {
+    let group = tasks_group(hwnd);
+    if WEB_DEBUGGER_TIMER.with(Cell::get) != group.is_some() {
+        web_debugger_sync(hwnd, group.is_some());
+    }
+    let Some(group) = group else {
         TASKS_KEYS_COMING.with(|c| c.set(false));
         TASKS.with(|t| {
             if let Some(t) = t.borrow_mut().as_mut() {
@@ -1449,7 +1725,7 @@ fn tasks_wheel(hwnd: HWND, x: i32, y: i32, delta: i32) -> bool {
 
 /// The task page, inside `page` of the right side `at`, when it is the page
 /// in front and there is an answer to draw.
-unsafe fn paint_tasks(dc: HDC, at: Px, page: Rect, theme: &Theme) {
+unsafe fn paint_tasks(hwnd: HWND, dc: HDC, at: Px, mut page: Rect, theme: &Theme) {
     if selection().map(|g| page_of(&g)) != Some(Page::Tasks) {
         // Not in front: as `paint_perf` says.
         TASKS.with(|t| {
@@ -1458,6 +1734,16 @@ unsafe fn paint_tasks(dc: HDC, at: Px, page: Rect, theme: &Theme) {
             }
         });
         return;
+    }
+    const BUTTON_ROW: f64 = 34.0;
+    let action = WEB_DEBUGGER_ACTION.with(|action| action.borrow().is_some());
+    if action && page.w > 16.0 && page.h >= BUTTON_ROW {
+        let rect = at.rect(Rect { x: page.x + 8.0, y: page.y + 4.0, w: page.w - 16.0, h: 26.0 });
+        web_debugger_place(hwnd, Some(rect));
+        page.y += BUTTON_ROW;
+        page.h -= BUTTON_ROW;
+    } else {
+        web_debugger_place(hwnd, None);
     }
     let scale = at.scale;
     let measuring = RefCell::new(Fonts { dpi: (scale * 96.0).round() as i32, made: Vec::new() });
@@ -4764,6 +5050,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_COMMAND => {
             let (id, code) = ((wp.0 & 0xFFFF) as u16, ((wp.0 >> 16) & 0xFFFF) as u32);
             match (id, code) {
+                (ID_WEB_DEBUGGER, BN_CLICKED) => {
+                    let button = HWND(lp.0 as *mut c_void);
+                    if web_debugger_button() == Some(button) && unsafe { IsWindowVisible(button) }.as_bool() {
+                        web_debugger_activate(hwnd, button);
+                    }
+                }
                 (ID_NOTE_SAVE, BN_CLICKED) => save_note(hwnd),
                 (ID_NOTE_DISCARD, BN_CLICKED) => close_note(hwnd),
                 (ID_FILTER_FIELD, EN_CHANGE) => filter_changed(hwnd),
@@ -4965,6 +5257,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYDOWN => {
             let key = wp.0 as u16;
+            if key == VK_TAB.0 && tasks_group(hwnd).is_some() && web_debugger_focus() {
+                return LRESULT(0);
+            }
             // The task page's own keys, once the person has pressed on it.
             if tasks_key(hwnd, key) {
                 return LRESULT(0);
@@ -5086,6 +5381,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 TIMER_SEEN => seen_due(hwnd),
                 TIMER_PERF => perf_fetch(hwnd),
+                TIMER_WEB_DEBUGGER => web_debugger_sync(hwnd, tasks_group(hwnd).is_some()),
                 TIMER_UNDER => {
                     if !prune_under() {
                         let _ = unsafe { KillTimer(Some(hwnd), TIMER_UNDER) };
@@ -5102,6 +5398,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = KillTimer(Some(hwnd), TIMER_SEEN);
                 let _ = KillTimer(Some(hwnd), TIMER_PERF);
             }
+            let _ = unsafe { KillTimer(Some(hwnd), TIMER_WEB_DEBUGGER) };
+            WEB_DEBUGGER_TIMER.with(|running| running.set(false));
+            WEB_DEBUGGER_ACTION.with(|action| *action.borrow_mut() = None);
             PERF.with(|p| *p.borrow_mut() = None);
             // The working-directories page's own state and its preview go
             // with the panel; the preview slot closes its ticket.
@@ -5848,6 +6147,9 @@ fn paint(hwnd: HWND) {
             paint_items(mem, at, &note.items, &mut fonts, t);
         }
         // The right side.
+        if g.room.right.w <= 0.0 || page_rect.is_none() {
+            web_debugger_place(hwnd, None);
+        }
         if g.room.right.w > 0.0 {
             let at = Px { scale: g.scale, ox: (g.room.right.x * g.scale).round() as i32, oy: (g.room.right.y * g.scale).round() as i32 };
             // Somewhere else, and its last frame here was kept: the side's
@@ -5887,7 +6189,7 @@ fn paint(hwnd: HWND) {
             // The page in front, when it is one the panel draws (task 2015).
             if let Some(page) = page_rect {
                 paint_perf(mem, at, page, theme);
-                paint_tasks(mem, at, page, theme);
+                paint_tasks(hwnd, mem, at, page, theme);
                 paint_workdirs(hwnd, mem, at, page, theme);
             }
             // While the last session is looked for, its spinner turns

@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// The task page's answer for one group (task 2015, Q9; API.md §2.2):
@@ -244,6 +245,9 @@ struct ControlRoomTasksPage: View {
     @StateObject private var feed: ControlRoomTasksFeed
     @FocusState private var hasKeyboard: Bool
     @FocusState private var filterHasKeyboard: Bool
+    @State private var webPending: ControlRoomWebDebugger.Pending?
+    @State private var webStatus: UInt32 = 0
+    @State private var webChoice: ControlRoomWebDebugger.Pending.Candidate?
 
     @Environment(\.colorScheme) private var scheme
 
@@ -253,6 +257,62 @@ struct ControlRoomTasksPage: View {
         self.group = group
         self.model = model
         _feed = StateObject(wrappedValue: feed ?? ControlRoomTasksFeed(source: model.pageSource))
+    }
+
+    @MainActor
+    private func refreshWebDebugger() {
+        let web = feed.source.webDebugger
+        webStatus = web?.status() ?? 0
+        let pending = webStatus == 0 ? web?.pending() : nil
+        if pending != webPending {
+            webChoice = nil
+            webPending = pending
+        }
+    }
+
+    @MainActor
+    @ViewBuilder
+    private var webDebuggerControls: some View {
+        if let web = feed.source.webDebugger {
+            if let pending = webPending {
+                VStack(alignment: .leading) {
+                    Text("Share only the current page’s error count with the selected task session.")
+                    HStack {
+                        Menu("Choose Task Session") {
+                            ForEach(pending.candidates) { candidate in
+                                Button(candidate.label) { webChoice = candidate }
+                            }
+                        }
+                        Button("Decline", role: .cancel) {
+                            web.revoke(pending.request_id)
+                            refreshWebDebugger()
+                        }
+                    }
+                    if let candidate = webChoice {
+                        Text(candidate.label)
+                        Button("Share Error Count") {
+                            web.confirm(pending.request_id, candidate: candidate.id)
+                            webChoice = nil
+                            refreshWebDebugger()
+                        }
+                    }
+                }
+                .padding(.horizontal, CGFloat(Metrics.padX))
+            } else if let approved = web.approved, webStatus == 2 || webStatus == 3 {
+                HStack {
+                    if webStatus == 3 {
+                        Text("Sharing page error count")
+                    } else {
+                        Text("Waiting to start sharing")
+                    }
+                    Button("Stop Sharing") {
+                        web.revoke(approved)
+                        refreshWebDebugger()
+                    }
+                }
+                .padding(.horizontal, CGFloat(Metrics.padX))
+            }
+        }
     }
 
     /// What `scrollTo` finds a task's line by: **its `ForEach` identity,
@@ -282,6 +342,7 @@ struct ControlRoomTasksPage: View {
                             .padding(.horizontal, CGFloat(Metrics.padX))
                     }
                 }
+                webDebuggerControls
                 ScrollViewReader { scroller in
                     ControlRoomScrollFades(ground: theme.terminalBackground.color, fade: CGFloat(Metrics.edgeFade)) {
                         if let a = feed.answer {
@@ -374,7 +435,13 @@ struct ControlRoomTasksPage: View {
             return .handled
         }
         .onExitCommand { closeFilter() }
-        .onAppear { feed.show(group: group) }
+        .onAppear {
+            feed.show(group: group)
+            refreshWebDebugger()
+        }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            refreshWebDebugger()
+        }
         .onChange(of: group) { feed.show(group: $0) }
         // A task may have moved: asked again (API.md §2.2).
         .onReceive(model.$list.dropFirst()) { _ in feed.fetch() }

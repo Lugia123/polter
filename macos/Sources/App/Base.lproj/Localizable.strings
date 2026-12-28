@@ -1669,3 +1669,14 @@
 "Native Host: %@" = "Native Host: %@";
 "Last checked: %@" = "Last checked: %@";
 "Google Chrome registration profile folder: %@" = "Google Chrome registration profile folder: %@";
+
+/* Web Debugger consent */
+"#%1$@ · %2$@ · Terminal %3$@ · Session %4$@" = "#%1$@ · %2$@ · Terminal %3$@ · Session %4$@";
+"Task owner" = "Task owner";
+"Share only the current page’s error count with the selected task session." = "Share only the current page’s error count with the selected task session.";
+"Choose Task Session" = "Choose Task Session";
+"Decline" = "Decline";
+"Share Error Count" = "Share Error Count";
+"Sharing page error count" = "Sharing page error count";
+"Waiting to start sharing" = "Waiting to start sharing";
+"Stop Sharing" = "Stop Sharing";
