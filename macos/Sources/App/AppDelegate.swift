@@ -214,6 +214,7 @@ class AppDelegate: NSObject,
         super.init()
 
         ghostty.delegate = self
+        MainActor.assumeIsolated { ghostty.registerManagedTabHost() }
     }
 
     // MARK: - NSApplicationDelegate
@@ -686,6 +687,8 @@ class AppDelegate: NSObject,
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MainActor.assumeIsolated { ghostty.unregisterManagedTabHost() }
+
         // Whether the windows come back, for reading the project lines
         // that follow (task 1801).
         ProjectTrace.quitting()

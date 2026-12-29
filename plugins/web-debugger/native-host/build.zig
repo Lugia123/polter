@@ -8,6 +8,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    if (target.result.os.tag == .macos) {
+        host.link_libc = true;
+        host.addCSourceFile(.{ .file = b.path("../platform/macos/peer_signature.c") });
+        host.linkFramework("Security", .{});
+        host.linkFramework("CoreFoundation", .{});
+    }
     b.installArtifact(b.addExecutable(.{
         .name = "polter-web-debugger-native-host",
         .root_module = host,

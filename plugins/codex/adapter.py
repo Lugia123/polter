@@ -1130,6 +1130,115 @@ def explicit_restriction_note(cli, effective_extra):
     return None
 
 
+_MANAGED_JSON_LIMIT = 64 * 1024
+_MANAGED_HOOK_KEYS = (
+    "hooks.SessionStart=", "hooks.UserPromptSubmit=", "hooks.Stop=", "hooks.Interrupt=",
+    "hooks.PermissionRequest=", "hooks.PreToolUse=", "hooks.PostToolUse=", "hooks.state=",
+)
+
+
+def _managed_object(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise Refused("Duplicate field in managed Codex request.")
+        fields[key] = value
+    return fields
+
+
+def _managed_invalid_constant(_value):
+    raise Refused("Invalid constant in managed Codex request.")
+
+
+def _managed_fields(value, *keys):
+    return type(value) is dict and value.keys() == set(keys)
+
+
+def _managed_text(value):
+    if type(value) is not str or "\0" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
+def _managed_path(value):
+    # hooks.py embeds the verified executable path in TOML. Its ordinary
+    # encoder leaves DEL literal, which TOML rejects in a basic string.
+    return _managed_text(value) and value.startswith("/") and "\x7f" not in value
+
+
+def _managed_selection(value):
+    return (_managed_fields(value, "default", "except")
+            and value["default"] is True and value["except"] == [])
+
+
+def managed_launch(raw_request, *, polter_executable, reviewed_hook_args):
+    """Build a restricted argv in a trusted macOS preparation worker.
+
+    This function is deliberately absent from the CLI command table. The
+    worker loads reviewed adapter.py and hooks.py with a fixed interpreter
+    (isolated mode and no bytecode writes) and passes hooks.hook_args and the
+    verified Polter executable in process. Verify native Codex capabilities,
+    executable identity and effective configuration separately. This result
+    is launch data, never proof that those checks succeeded.
+    """
+    if sys.platform != "darwin":
+        raise Refused("Managed Codex preparation requires macOS.")
+    if (not _managed_path(polter_executable)
+            or any(part in ("", ".", "..") for part in polter_executable[1:].split("/"))
+            or not callable(reviewed_hook_args)):
+        raise Refused("Managed Codex preparation lacks verified hook inputs.")
+    try:
+        if type(raw_request) is str:
+            raw_request = raw_request.encode("utf-8")
+        if type(raw_request) is not bytes or len(raw_request) > _MANAGED_JSON_LIMIT:
+            raise Refused("Invalid size or type for managed Codex request.")
+        req = json.loads(raw_request.decode("utf-8"), object_pairs_hook=_managed_object,
+                         parse_constant=_managed_invalid_constant)
+    except (ValueError, RecursionError) as error:
+        raise Refused("Invalid managed Codex request JSON.") from error
+
+    if (not _managed_fields(req, "version", "cwd", "home", "polter", "params", "session", "role", "cli")
+            or type(req["version"]) is not int or req["version"] != CONTRACT_VERSION
+            or not _managed_path(req["cwd"]) or not _managed_path(req["home"])
+            or req["polter"] != polter_executable or req["params"] != {} or req["session"] is not None):
+        raise Refused("Unsupported managed Codex request.")
+    role, cli = req["role"], req["cli"]
+    if (not _managed_fields(role, "key", "name", "instructions")
+            or not _managed_text(role["key"]) or not _managed_text(role["name"])
+            or not _managed_text(role["instructions"]) or not role["instructions"]
+            or not _managed_fields(cli, "skills", "mcp", "model", "args", "options")
+            or not _managed_selection(cli["skills"]) or not _managed_selection(cli["mcp"])
+            or cli["model"] is not None or cli["args"] != [] or cli["options"] != {}):
+        raise Refused("Managed Codex requires frozen instructions and no launch overrides.")
+
+    try:
+        hooks = reviewed_hook_args(polter_executable, windows=False)
+    except Exception as error:
+        raise Refused("Reviewed Codex hooks could not be generated.") from error
+    if (type(hooks) is not list or len(hooks) != 2 * len(_MANAGED_HOOK_KEYS)
+            or not all(_managed_text(arg) for arg in hooks)
+            or any(flag != "-c" or not arg.startswith(key) or len(arg) == len(key)
+                   for flag, arg, key in zip(hooks[::2], hooks[1::2], _MANAGED_HOOK_KEYS))):
+        raise Refused("Reviewed Codex hooks have an unsupported argument shape.")
+
+    reply = {
+        "version": CONTRACT_VERSION,
+        "argv": [BINARY, "--no-daemon", "-c", "developer_instructions=" + toml_string(role["instructions"]), *hooks],
+        "env": {},
+        "summary": "0 skill(s) and 0 MCP server(s) switched off",
+        "notes": [],
+        "hooks": True,
+        "hooks_heard": "first_turn",
+    }
+    if len(json.dumps(reply, ensure_ascii=False).encode("utf-8")) > _MANAGED_JSON_LIMIT:
+        raise Refused("Managed Codex reply exceeds the preparation limit.")
+    return reply
+
+
 def launch(req):
     role = req.get("role") or {}
     cli = req.get("cli") or {}

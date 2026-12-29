@@ -2991,6 +2991,12 @@ pub const CAPI = struct {
         v.core_app.writeDownBeforeQuit();
     }
 
+    export fn ghostty_app_cancel_managed_tabs(v: ?*App) void {
+        if (!CoreApp.isManagedCliTabThread()) return;
+        const app = v orelse return;
+        app.core_app.shutdownManagedSeatJobs();
+    }
+
     export fn ghostty_app_free(v: *App) void {
         const core_app = v.core_app;
         v.terminate();
@@ -3165,6 +3171,12 @@ pub const CAPI = struct {
         opts: *const apprt.Surface.Options,
     ) !*Surface {
         return try app.newSurface(opts.*, null);
+    }
+
+    export fn ghostty_surface_confirm_managed_tab(surface: ?*Surface, plan_id: u64) bool {
+        if (!CoreApp.isManagedCliTabThread() or plan_id == 0) return false;
+        const live = surface orelse return false;
+        return live.app.core_app.confirmManagedCliTab(&live.core_surface, plan_id);
     }
 
     export fn ghostty_surface_managed_rollback_state(surface: *Surface, plan_id: u64) u8 {

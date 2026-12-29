@@ -1778,6 +1778,9 @@ GHOSTTY_API ghostty_app_t ghostty_app_new(const ghostty_runtime_config_s*,
                                              ghostty_config_t);
 GHOSTTY_API void ghostty_app_free(ghostty_app_t);
 GHOSTTY_API void ghostty_app_quitting(ghostty_app_t);
+// macOS main thread only. Synchronously cancels and disables managed tab
+// submissions for this App. The host retains ownership of the handle.
+GHOSTTY_API void ghostty_app_cancel_managed_tabs(ghostty_app_t app);
 // The personas the user has defined, for building a menu from. Same "write
 // what fits, return the real total" rule as above; `buf` may be NULL when
 // `cap` is 0. The strings belong to the core and are valid until the next
@@ -2031,6 +2034,11 @@ GHOSTTY_API ghostty_surface_t ghostty_surface_new(ghostty_app_t,
 // wait_after_command overrides. A failed claim returns NULL without fallback.
 GHOSTTY_API ghostty_surface_t ghostty_surface_new_managed_cli(
     ghostty_app_t, const ghostty_surface_config_s*, uint64_t plan_id);
+// Main-thread only, after publishing the exact provisional surface and
+// before returning from FINISH_MANAGED_TAB(commit=true). On false, keep
+// the host's pending transaction for rollback. Does not call the host.
+GHOSTTY_API bool ghostty_surface_confirm_managed_tab(
+    ghostty_surface_t, uint64_t plan_id);
 // Main thread, with the host still owning the exact surface handle.
 // 0: no matching rollback. 1: detach UI and retain the handle.
 // 2: detach UI if needed and release the handle once on the main thread.

@@ -10,6 +10,20 @@ const LaunchKey = @import("WebDebuggerLaunch.zig").Key;
 
 pub const Id = enum(u64) { _ };
 
+/// Only installed during the synchronous host finish action. A correct
+/// attempt consumes the gate even if subsequent scope checks fail.
+pub const Confirmation = struct {
+    plan_id: Id,
+    key: LaunchKey,
+    status: enum { waiting, rejected, accepted } = .waiting,
+
+    pub fn claim(self: *Confirmation, id: Id, key: LaunchKey) bool {
+        if (self.status != .waiting or self.plan_id != id or !self.key.eql(key)) return false;
+        self.status = .rejected;
+        return true;
+    }
+};
+
 /// Main owns plan_id. Workers publish completion after their last use of
 /// the Surface. Swift keeps the exact handle alive through state 2.
 pub const Rollback = struct {
@@ -304,4 +318,19 @@ test "3928: managed rollback opens the worker gate without permitting startup" {
     accepted.commit(t.io);
     try t.expect(accepted.waitForCommit(t.io));
     try t.expectEqual(@as(u8, 0), accepted.state(43));
+}
+
+test "3928: managed confirmation rejects a substituted receipt and consumes a failed matching call" {
+    const t = std.testing;
+    const listener: ListenerId = @enumFromInt(1);
+    const key = testKey(listener, 42);
+    const plan: Id = @enumFromInt(7);
+    var gate: Confirmation = .{ .plan_id = plan, .key = key };
+    var replacement = key;
+    replacement.launch_id = @enumFromInt(2);
+    try t.expect(!gate.claim(plan, replacement));
+    try t.expect(!gate.claim(@enumFromInt(8), key));
+    try t.expect(gate.claim(plan, key));
+    try t.expect(gate.status == .rejected);
+    try t.expect(!gate.claim(plan, key));
 }

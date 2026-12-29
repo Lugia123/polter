@@ -657,9 +657,11 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
                       controller.focusedSurface === view,
                       tabGroup.selectedWindow !== window, NSApp.keyWindow !== window,
                       NSApp.mainWindow !== window else { return false }
+                return true
+            },
+            finishPublication: {
                 view.finishManagedTabPublication()
                 controller.managedTabPending = false
-                return true
             },
             detach: { discardTab(view) },
             release: { view.discardUncommittedManagedSurface() }

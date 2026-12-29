@@ -871,6 +871,20 @@ fn initWithManagedCli(
         var env_transferred = false;
         errdefer if (!env_transferred) env.deinit();
 
+        const managed_seat = if (managed_argv != null) app.managed_seat_opening else null;
+        if (managed_seat) |request| {
+            const home = env.get("HOME") orelse return error.ManagedCliEnvironmentUnavailable;
+            const path = env.get("PATH") orelse return error.ManagedCliEnvironmentUnavailable;
+            if (!std.mem.eql(u8, home, request.scope.home) or
+                !std.mem.eql(u8, path, request.scope.search_path)) return error.ManagedCliEnvironmentUnavailable;
+            var overrides = config.env.iterator();
+            if (overrides.next() != null) return error.ManagedCliEnvironmentOverrideUnsupported;
+            var entries = env.iterator();
+            while (entries.next()) |entry| {
+                if (std.mem.startsWith(u8, entry.key_ptr.*, "DYLD_")) return error.ManagedCliEnvironmentOverrideUnsupported;
+            }
+        }
+
         // don't leak GHOSTTY_LOG to any subprocesses
         _ = env.orderedRemove("GHOSTTY_LOG");
 
@@ -935,9 +949,10 @@ fn initWithManagedCli(
                 try env.put("GHOSTTY_POLTER_SOCKET", srv.path);
                 try env.put("GHOSTTY_POLTER_TOKEN", token);
             } else |err| {
+                if (managed_seat != null) return err;
                 log.warn("poltergeist: could not issue a token err={}", .{err});
             }
-        }
+        } else if (managed_seat != null) return error.ManagedCliListenerUnavailable;
 
         // Same shape as the Poltergeist token above, for the same reason:
         // command-history capture (OSC 60) needs a value the shell can

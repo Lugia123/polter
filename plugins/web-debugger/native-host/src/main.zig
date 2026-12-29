@@ -3,6 +3,7 @@
 //! a verified Polter instance and a ticket bound to the live connection.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 const max_request_bytes = 256;
 const max_document_bytes = 128;
@@ -151,9 +152,31 @@ fn writeResponse(writer: *std.Io.Writer, ok: bool) !void {
     try writer.flush();
 }
 
-// Owned by the session once handed over by a trusted bootstrap. There is
-// deliberately no production constructor until platform mutual verification
-// can supply the actual stream. None of these handles come from Chrome.
+// Internal handoff from trusted native code only. The provider owns cleanup
+// on refusal/error and must honor the supplied approval deadline and job
+// cancellation. On success it transfers the original, exclusively owned
+// stream opened by this host and accepted by the user-selected App. The
+// authenticated rendezvous binds both endpoints to this connection generation.
+// No Chrome frame, argv, environment variable, or path supplies this stream.
+const SelectedConnection = struct {
+    stream: std.Io.net.Stream,
+
+    fn close(context: *anyopaque, io: std.Io) void {
+        const self: *SelectedConnection = @ptrCast(@alignCast(context));
+        self.stream.close(io);
+    }
+};
+
+const TrustedBootstrap = *const fn (std.Io, std.Io.Clock.Timestamp) anyerror!?SelectedConnection;
+
+const macos_peer = struct {
+    // Matches platform/macos/peer_signature.h.
+    const Role = enum(c_uint) { app, host };
+    const Signature = enum(c_uint) { rejected, matched, unconfigured };
+    extern "c" fn polter_web_debugger_check_peer_signature(c_int, Role) Signature;
+};
+
+// The session owns the verified stream after the handoff.
 const VerifiedIpc = struct {
     reader: *std.Io.Reader,
     writer: *std.Io.Writer,
@@ -198,11 +221,15 @@ const SessionWriter = struct {
     writer: *std.Io.Writer,
     mutex: std.Io.Mutex = .init,
 
-    fn send(self: *SessionWriter, request: IpcRequest) !void {
+    fn send(self: *SessionWriter, request: IpcRequest, approval_deadline: ?std.Io.Clock.Timestamp) !void {
         var message = request;
         defer std.crypto.secureZero(u8, std.mem.asBytes(&message));
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
+        if (approval_deadline) |deadline| {
+            if (std.Io.Clock.Timestamp.now(self.io, .awake).compare(.gte, deadline))
+                return error.ApprovalExpired;
+        }
         defer std.crypto.secureZero(u8, self.writer.buffer);
         try message.writeLine(self.writer);
         try self.writer.flush();
@@ -238,9 +265,9 @@ fn serveVerified(
     chrome_writer: *std.Io.Writer,
     ipc: VerifiedIpc,
     document: Document,
+    approval_deadline: std.Io.Clock.Timestamp,
 ) !void {
-    const deadline = sessionDeadline(io, 30);
-    return runSession(io, allocator, chrome_reader, chrome_writer, ipc, .opening, deadline, .{ .open = document });
+    return runSession(io, allocator, chrome_reader, chrome_writer, ipc, .opening, approval_deadline, .{ .open = document });
 }
 
 fn runSession(
@@ -267,7 +294,7 @@ fn runSession(
     try select.concurrent(.ipc, readIpcLine, .{ipc.reader});
     if (opening_request) |request| {
         try select.concurrent(.deadline, std.Io.Clock.Timestamp.wait, .{ approval_deadline, io });
-        try select.concurrent(.sent, SessionWriter.send, .{ &to_ipc, request });
+        try select.concurrent(.sent, SessionWriter.send, .{ &to_ipc, request, approval_deadline });
     }
 
     while (true) {
@@ -285,7 +312,7 @@ fn runSession(
                 if (phase != .active) return error.UnexpectedChromeRequest;
                 const operation = pairedOperation(request) orelse return error.UnexpectedChromeRequest;
                 phase = if (request == .stop) .stopping else .publishing;
-                try select.concurrent(.sent, SessionWriter.send, .{ &to_ipc, operation });
+                try select.concurrent(.sent, SessionWriter.send, .{ &to_ipc, operation, null });
                 try select.concurrent(.chrome, readRequest, .{ allocator, chrome_reader });
             },
             .ipc => |result| {
@@ -298,7 +325,9 @@ fn runSession(
                             var ticket = received;
                             defer std.crypto.secureZero(u8, &ticket);
                             phase = .redeeming;
-                            try select.concurrent(.sent, SessionWriter.send, .{ &to_ipc, IpcRequest{ .redeem = ticket } });
+                            try select.concurrent(.sent, SessionWriter.send, .{
+                                &to_ipc, IpcRequest{ .redeem = ticket }, approval_deadline,
+                            });
                         } else {
                             phase = .finishing;
                             try select.concurrent(.replied, SessionWriter.reply, .{ &to_chrome, false, true });
@@ -329,19 +358,60 @@ fn runSession(
     }
 }
 
-fn serveUnavailable(allocator: std.mem.Allocator, reader: *std.Io.Reader, writer: *std.Io.Writer) !bool {
-    _ = (try readRequest(allocator, reader)) orelse return true;
+fn denyChrome(writer: *std.Io.Writer) !bool {
     try writeResponse(writer, false);
     return false;
 }
 
+fn serveChrome(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    writer: *std.Io.Writer,
+    trusted_bootstrap: ?TrustedBootstrap,
+) !bool {
+    const approval_deadline = sessionDeadline(io, 30);
+    const request = (try readRequest(allocator, reader)) orelse return true;
+    if (request != .share) return denyChrome(writer);
+    const bootstrap = trusted_bootstrap orelse return denyChrome(writer);
+    if (comptime builtin.os.tag != .macos) return denyChrome(writer);
+
+    if (approval_deadline.untilNow(io).raw.nanoseconds >= 0) return denyChrome(writer);
+    var connection = (bootstrap(io, approval_deadline) catch return denyChrome(writer)) orelse
+        return denyChrome(writer);
+    if (approval_deadline.untilNow(io).raw.nanoseconds >= 0 or
+        macos_peer.polter_web_debugger_check_peer_signature(connection.stream.socket.handle, .app) != .matched or
+        approval_deadline.untilNow(io).raw.nanoseconds >= 0)
+    {
+        connection.stream.close(io);
+        return denyChrome(writer);
+    }
+
+    var input_buffer: [max_request_bytes + 1]u8 = undefined;
+    var output_buffer: [max_request_bytes]u8 = undefined;
+    var ipc_reader = connection.stream.reader(io, &input_buffer);
+    var ipc_writer = connection.stream.writer(io, &output_buffer);
+    // runSession owns the single close from this point, including errors.
+    try serveVerified(io, allocator, reader, writer, .{
+        .reader = &ipc_reader.interface,
+        .writer = &ipc_writer.interface,
+        .context = &connection,
+        .close = SelectedConnection.close,
+    }, request.share, approval_deadline);
+    return true;
+}
+
 pub fn main() u8 {
-    const io = std.Io.Threaded.global_single_threaded.io();
+    const allocator = std.heap.page_allocator;
+    var threaded: std.Io.Threaded = .init(allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
     var input_buffer: [256]u8 = undefined;
     var output_buffer: [32]u8 = undefined;
     var stdin = std.Io.File.stdin().readerStreaming(io, &input_buffer);
     var stdout = std.Io.File.stdout().writerStreaming(io, &output_buffer);
-    const ok = serveUnavailable(std.heap.page_allocator, &stdin.interface, &stdout.interface) catch return 1;
+    // The authenticated native bootstrap caller has not been delivered.
+    const ok = serveChrome(io, allocator, &stdin.interface, &stdout.interface, null) catch return 1;
     return if (ok) 0 else 1;
 }
 
@@ -355,7 +425,7 @@ test "Web Debugger host rejects an unpaired share and emits only a framed denial
     var reader: std.Io.Reader = .fixed(&frame);
     var storage: [32]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&storage);
-    try std.testing.expect(!try serveUnavailable(std.testing.allocator, &reader, &writer));
+    try std.testing.expect(!try serveChrome(std.testing.io, std.testing.allocator, &reader, &writer, null));
     const response = writer.buffered();
     const response_length: u32 = @bitCast(response[0..4].*);
     try std.testing.expectEqual(@as(usize, response_length), response.len - 4);
@@ -431,6 +501,51 @@ test "Web Debugger host accepts a ticket only in a successful open reply" {
     );
 }
 
+test "Web Debugger host sends neither open nor redeem after waiting past the approval deadline" {
+    const DelayedLock = struct {
+        sender: *SessionWriter,
+        elapsed: std.Io.Timestamp = .zero,
+
+        const vtable: std.Io.VTable = blk: {
+            var table = std.Io.failing.vtable.*;
+            table.now = now;
+            table.futexWait = wait;
+            table.futexWake = wake;
+            break :blk table;
+        };
+
+        fn now(context: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
+            std.debug.assert(clock == .awake);
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            return self.elapsed;
+        }
+
+        fn wait(context: ?*anyopaque, _: *const u32, _: u32, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            // Deterministically release the held lock at the deadline.
+            self.elapsed = .{ .nanoseconds = 1 };
+            self.sender.mutex.unlock(self.sender.io);
+        }
+
+        fn wake(_: ?*anyopaque, _: *const u32, _: u32) void {}
+    };
+
+    const share = try parseRequest(std.testing.allocator, "{\"type\":\"share\",\"document\":\"doc-123\"}");
+    const requests = [_]IpcRequest{ .{ .open = share.share }, .{ .redeem = @splat(0xa5) } };
+    const deadline: std.Io.Clock.Timestamp = .{ .clock = .awake, .raw = .{ .nanoseconds = 1 } };
+    for (requests) |request| {
+        var storage: [256]u8 = @splat(0);
+        var writer: std.Io.Writer = .fixed(&storage);
+        var sender: SessionWriter = .{ .io = undefined, .writer = &writer };
+        var lock: DelayedLock = .{ .sender = &sender };
+        sender.io = .{ .userdata = &lock, .vtable = &DelayedLock.vtable };
+        try std.testing.expect(sender.mutex.tryLock());
+        try std.testing.expectError(error.ApprovalExpired, sender.send(request, deadline));
+        try std.testing.expectEqual(deadline.raw.nanoseconds, lock.elapsed.nanoseconds);
+        try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
+    }
+}
+
 const ParkedTestReader = struct {
     event: std.Io.Event = .unset,
     reader: std.Io.Reader = .{
@@ -496,6 +611,7 @@ test "Web Debugger host cancels pending approval on Chrome stop or EOF" {
             &chrome_writer,
             .{ .reader = &pending_ipc.reader, .writer = &ipc_writer, .context = &close_count, .close = recordTestClose },
             share.share,
+            sessionDeadline(std.testing.io, 30),
         );
         try std.testing.expectEqual(@as(usize, 1), close_count);
         try std.testing.expectEqual(@as(usize, 0), chrome_writer.buffered().len);
@@ -520,6 +636,7 @@ test "Web Debugger host flushes the final Chrome reply when IPC closes after den
         &chrome_writer,
         .{ .reader = &ipc_reader, .writer = &ipc_writer, .context = &close_count, .close = recordTestClose },
         share.share,
+        sessionDeadline(std.testing.io, 30),
     );
     const reply = chrome_writer.buffered();
     try std.testing.expectEqual(@as(usize, 4 + "{\"ok\":false}".len), reply.len);

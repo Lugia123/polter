@@ -18,6 +18,7 @@ extension Ghostty {
             let surface: ghostty_surface_t
             let canCommit: @MainActor () -> Bool
             let publish: @MainActor () -> Bool
+            let finishPublication: @MainActor () -> Void
             let detach: @MainActor () -> Bool
             let release: @MainActor () -> Void
         }
@@ -26,6 +27,42 @@ extension Ghostty {
         @MainActor private var managedTabCallbackInProgress = false
         @MainActor private var managedTabRollbackTimer: Timer?
         @MainActor private var managedTabRollbackStarted = false
+        @MainActor private static weak var managedTabHost: App?
+        @MainActor private var managedTabHostClosed = false
+        @MainActor private var tickInProgress = false
+        @MainActor private var tickAgain = false
+
+        /// Installed by the native launch bridge as the Core's process-lifetime
+        /// main-queue notification. A hint never carries a handle or request.
+        static let managedTabWakeup: @convention(c) () -> Void = {
+            MainActor.assumeIsolated {
+                guard let host = App.managedTabHost,
+                      host.managedTabLaunchHandle != nil else { return }
+                host.appTick()
+            }
+        }
+
+        @MainActor
+        var managedTabLaunchHandle: ghostty_app_t? {
+            guard Self.managedTabHost === self, !managedTabHostClosed else { return nil }
+            return app
+        }
+
+        @MainActor
+        func registerManagedTabHost() {
+            guard app != nil, !managedTabHostClosed, Self.managedTabHost == nil else { return }
+            Self.managedTabHost = self
+        }
+
+        @MainActor
+        func unregisterManagedTabHost() {
+            guard !managedTabHostClosed else { return }
+            managedTabHostClosed = true
+            if Self.managedTabHost === self {
+                Self.managedTabHost = nil
+            }
+            if let app { ghostty_app_cancel_managed_tabs(app) }
+        }
 
         @MainActor
         func holdManagedTab(_ transaction: ManagedTabTransaction) {
@@ -36,9 +73,13 @@ extension Ghostty {
                 MainActor.assumeIsolated {
                     guard let self, let observer = self.managedTabRollbackTimer,
                           ObjectIdentifier(observer) == timerID,
-                          !self.managedTabCallbackInProgress, let pending = self.pendingManagedTab else { return }
+                          !self.tickInProgress, !self.managedTabCallbackInProgress,
+                          let pending = self.pendingManagedTab else { return }
                     self.managedTabCallbackInProgress = true
-                    defer { self.managedTabCallbackInProgress = false }
+                    defer {
+                        self.managedTabCallbackInProgress = false
+                        self.scheduleDeferredTick()
+                    }
                     _ = self.advanceManagedTabRollback(pending)
                 }
             }
@@ -96,12 +137,7 @@ extension Ghostty {
         private(set) var configPath: String?
         /// The ghostty app instance. We only have one of these for the entire app, although I guess
         /// in theory you can have multiple... I don't know why you would...
-        @Published var app: ghostty_app_t? {
-            didSet {
-                guard let old = oldValue else { return }
-                ghostty_app_free(old)
-            }
-        }
+        @Published private(set) var app: ghostty_app_t?
 
         /// True if we need to confirm before quitting.
         var needsConfirmQuit: Bool {
@@ -174,16 +210,39 @@ extension Ghostty {
         }
 
         deinit {
-            // This will force the didSet callbacks to run which free.
-            self.app = nil
             NotificationCenter.default.removeObserver(self)
+            guard let handle = app else { return }
+            // The native host owns the final reference on the main thread.
+            // An active tick holds the host through its outermost FFI return.
+            MainActor.assumeIsolated {
+                precondition(!tickInProgress && !managedTabCallbackInProgress && pendingManagedTab == nil)
+                unregisterManagedTabHost()
+                ghostty_app_free(handle)
+            }
         }
 
         // MARK: App Operations
 
+        @MainActor
         func appTick() {
-            guard let app = self.app else { return }
-            ghostty_app_tick(app)
+            guard let app else { return }
+            if tickInProgress || managedTabCallbackInProgress {
+                tickAgain = true
+                return
+            }
+            tickInProgress = true
+            defer {
+                tickInProgress = false
+                scheduleDeferredTick()
+            }
+            withExtendedLifetime(self) { ghostty_app_tick(app) }
+        }
+
+        @MainActor
+        private func scheduleDeferredTick() {
+            guard tickAgain else { return }
+            tickAgain = false
+            DispatchQueue.main.async { [weak self] in self?.appTick() }
         }
 
         /// `os_open` -- which is also what the default ⌘, binding sends --
@@ -1289,7 +1348,8 @@ extension Ghostty {
 
             // The plan and the target are valid only for this synchronous action.
             return MainActor.assumeIsolated {
-                guard let parent = view.homeWindow, appState.pendingManagedTab == nil,
+                guard appState.managedTabLaunchHandle == app, let parent = view.homeWindow,
+                      appState.pendingManagedTab == nil,
                       !appState.managedTabCallbackInProgress else { return false }
                 appState.managedTabCallbackInProgress = true
                 defer { appState.managedTabCallbackInProgress = false }
@@ -1313,7 +1373,14 @@ extension Ghostty {
                 appState.managedTabCallbackInProgress = true
                 defer { appState.managedTabCallbackInProgress = false }
                 if commit {
-                    guard !appState.managedTabRollbackStarted, pending.canCommit(), pending.publish() else { return false }
+                    // Publication may reenter AppKit and invalidate the
+                    // task or seat. Keep rollback ownership and the layout
+                    // guards through publication and Core's final check.
+                    guard appState.managedTabLaunchHandle == app,
+                          !appState.managedTabRollbackStarted, pending.canCommit(), pending.publish(),
+                          appState.managedTabLaunchHandle == app,
+                          ghostty_surface_confirm_managed_tab(pending.surface, pending.planID) else { return false }
+                    pending.finishPublication()
                     appState.clearManagedTab()
                 } else {
                     return appState.advanceManagedTabRollback(pending)

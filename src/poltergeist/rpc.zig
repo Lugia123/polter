@@ -9873,7 +9873,7 @@ fn createSquadTask(
 }
 
 /// What a seat of a squad is started as, or why it is not started.
-const SeatChoice = union(enum) {
+pub const SeatChoice = union(enum) {
     go: struct {
         role: []const u8,
         seat: MemberSeat,
@@ -9888,7 +9888,7 @@ const SeatChoice = union(enum) {
 /// `role_launch` with `task` and `member`: the seat, its role and what the
 /// squad changed in it -- and every refusal that comes before a terminal is
 /// opened.
-fn seatFor(
+pub fn seatFor(
     alloc: std.mem.Allocator,
     bus: *Bus,
     host: Host,
