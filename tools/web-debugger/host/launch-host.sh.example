@@ -1,0 +1,7 @@
+#!/bin/sh
+# Manual macOS launcher template. Replace all site-specific values in a copy.
+umask 077
+exec '/ABSOLUTE/PATH/TO/python3' -I -B '/ABSOLUTE/PATH/TO/host/native_host.py' \
+  --service-log '/ABSOLUTE/PATH/TO/fixture-service.jsonl' \
+  --extension-origin 'chrome-extension://REPLACE_WITH_EXTENSION_ID/' \
+  "$@" 2>>'/ABSOLUTE/PATH/TO/host-diagnostics.jsonl'

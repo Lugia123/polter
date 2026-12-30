@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// The task page's answer for one group (task 2015, Q9; API.md §2.2):
@@ -244,6 +245,9 @@ struct ControlRoomTasksPage: View {
     @StateObject private var feed: ControlRoomTasksFeed
     @FocusState private var hasKeyboard: Bool
     @FocusState private var filterHasKeyboard: Bool
+    @State private var webPending: ControlRoomWebDebugger.Pending?
+    @State private var webStatus: UInt32 = 0
+    @State private var webChoice: ControlRoomWebDebugger.Pending.Candidate?
 
     @Environment(\.colorScheme) private var scheme
 
@@ -253,6 +257,62 @@ struct ControlRoomTasksPage: View {
         self.group = group
         self.model = model
         _feed = StateObject(wrappedValue: feed ?? ControlRoomTasksFeed(source: model.pageSource))
+    }
+
+    @MainActor
+    private func refreshWebDebugger() {
+        let web = feed.source.webDebugger
+        webStatus = web?.status() ?? 0
+        let pending = webStatus == 0 ? web?.pending() : nil
+        if pending != webPending {
+            webChoice = nil
+            webPending = pending
+        }
+    }
+
+    @MainActor
+    @ViewBuilder
+    private var webDebuggerControls: some View {
+        if let web = feed.source.webDebugger {
+            if let pending = webPending {
+                VStack(alignment: .leading) {
+                    Text("Share only the current page’s error count with the selected task session.")
+                    HStack {
+                        Menu("Choose Task Session") {
+                            ForEach(pending.candidates) { candidate in
+                                Button(candidate.label) { webChoice = candidate }
+                            }
+                        }
+                        Button("Decline", role: .cancel) {
+                            web.revoke(pending.request_id)
+                            refreshWebDebugger()
+                        }
+                    }
+                    if let candidate = webChoice {
+                        Text(candidate.label)
+                        Button("Share Error Count") {
+                            web.confirm(pending.request_id, candidate: candidate.id)
+                            webChoice = nil
+                            refreshWebDebugger()
+                        }
+                    }
+                }
+                .padding(.horizontal, CGFloat(Metrics.padX))
+            } else if let approved = web.approved, webStatus == 2 || webStatus == 3 {
+                HStack {
+                    if webStatus == 3 {
+                        Text("Sharing page error count")
+                    } else {
+                        Text("Waiting to start sharing")
+                    }
+                    Button("Stop Sharing") {
+                        web.revoke(approved)
+                        refreshWebDebugger()
+                    }
+                }
+                .padding(.horizontal, CGFloat(Metrics.padX))
+            }
+        }
     }
 
     /// What `scrollTo` finds a task's line by: **its `ForEach` identity,
@@ -281,6 +341,19 @@ struct ControlRoomTasksPage: View {
                         filterBox(a.filter, width: width, theme: theme)
                             .padding(.horizontal, CGFloat(Metrics.padX))
                     }
+                }
+                if let selection = feed.source.webHostSelection {
+                    ControlRoomWebHostChoice(selection: selection)
+                        .padding(.horizontal, CGFloat(Metrics.padX))
+                }
+                webDebuggerControls
+                if let dom = feed.source.domDebugger {
+                    ControlRoomBrowserConsentControls(debugger: dom, executionControl: false)
+                        .padding(.horizontal, CGFloat(Metrics.padX))
+                }
+                if let attach = feed.source.attachDebugger {
+                    ControlRoomBrowserConsentControls(debugger: attach, executionControl: true)
+                        .padding(.horizontal, CGFloat(Metrics.padX))
                 }
                 ScrollViewReader { scroller in
                     ControlRoomScrollFades(ground: theme.terminalBackground.color, fade: CGFloat(Metrics.edgeFade)) {
@@ -374,7 +447,13 @@ struct ControlRoomTasksPage: View {
             return .handled
         }
         .onExitCommand { closeFilter() }
-        .onAppear { feed.show(group: group) }
+        .onAppear {
+            feed.show(group: group)
+            refreshWebDebugger()
+        }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            refreshWebDebugger()
+        }
         .onChange(of: group) { feed.show(group: $0) }
         // A task may have moved: asked again (API.md §2.2).
         .onReceive(model.$list.dropFirst()) { _ in feed.fetch() }
@@ -1448,4 +1527,132 @@ struct ControlRoomScrollFades<Content: View>: View {
 private struct ControlRoomScrollPlace: PreferenceKey {
     static var defaultValue: CGRect { .zero }
     static func reduce(value: inout CGRect, nextValue: () -> CGRect) { value = nextValue() }
+}
+
+@MainActor
+private struct ControlRoomWebHostChoice: View {
+    @ObservedObject var selection: ControlRoomWebHostSelection
+    @State private var offer: ControlRoomWebHostSelection.Offer?
+
+    var body: some View {
+        Group {
+            if selection.serviceStatus != .unavailable {
+                HStack {
+                    switch selection.serviceStatus {
+                    case .unavailable:
+                        EmptyView()
+                    case .disabled:
+                        Button("Turn On Chrome Integration") { selection.enable() }
+                    case .awaitingApproval:
+                        Button("Open Login Items Settings") { selection.openSystemSettings() }
+                        Button("Turn Off Chrome Integration for All Instances") { selection.disable() }
+                    case .enabled:
+                        Button("Turn Off Chrome Integration for All Instances") { selection.disable() }
+                    }
+                }
+                .disabled(selection.changing)
+            }
+            if selection.changeFailed {
+                Text("Chrome integration could not be changed.")
+            }
+            if let offer {
+                VStack(alignment: .leading) {
+                    switch offer.role {
+                    case .count:
+                        Text("Chrome is asking which Polter instance should receive its error-count sharing request.")
+                    case .dom:
+                        Text("Chrome is asking which Polter instance should receive its DOM summary request.")
+                    case .attach:
+                        Text("Chrome is asking which Polter instance should receive its browser debugging request.")
+                    }
+                    HStack {
+                        Button("Use This Polter Instance") {
+                            selection.choose(offer, accept: true)
+                            refresh()
+                        }
+                        Button("Decline", role: .cancel) {
+                            selection.choose(offer, accept: false)
+                            refresh()
+                        }
+                    }
+                }
+            }
+        }
+        .onAppear { refresh() }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in refresh() }
+    }
+
+    private func refresh() { offer = selection.pending() }
+}
+
+@MainActor
+private struct ControlRoomBrowserConsentControls: View {
+    let debugger: ControlRoomWebDebugger
+    let executionControl: Bool
+    @State private var pending: ControlRoomWebDebugger.Pending?
+    @State private var selected: ControlRoomWebDebugger.Pending.Candidate?
+    @State private var active = false
+
+    var body: some View {
+        Group {
+            if let pending {
+                VStack(alignment: .leading) {
+                    switch pending.scope {
+                    case .observe:
+                        Text("Allow the selected task session to inspect the current page and read browser diagnostics.")
+                    case .control:
+                        Text("Allow the selected task session to inspect the current page, manage breakpoints, and pause, step through, or resume its execution.")
+                    case .interact:
+                        Text("Allow the selected task session to request clicks and text entry on this page. Confirm each action on the selected control in Chrome.")
+                    case nil:
+                        Text("Allow the selected task session to count elements, links, and forms on the current page.")
+                    }
+                    HStack {
+                        Menu(executionControl ? "Choose Task Session for Debugging" : "Choose Task Session for DOM Summary") {
+                            ForEach(pending.candidates) { candidate in
+                                Button(candidate.label) { selected = candidate }
+                            }
+                        }
+                        Button(executionControl ? "Decline Debugging" : "Decline DOM Access", role: .cancel) {
+                            debugger.revoke(pending.request_id)
+                            refresh()
+                        }
+                    }
+                    if let selected {
+                        Text(selected.label)
+                        Button(approvalLabel(pending.scope)) {
+                            debugger.confirm(pending.request_id, candidate: selected.id)
+                            refresh()
+                        }
+                    }
+                }
+            } else if active, let request = debugger.approved {
+                HStack {
+                    Text(executionControl ? "Browser debugging authorized" : "DOM summary authorized")
+                    Button(executionControl ? "Stop Browser Debugging" : "Stop DOM Access") {
+                        debugger.revoke(request)
+                        refresh()
+                    }
+                }
+            }
+        }
+        .onAppear { refresh() }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in refresh() }
+    }
+
+    private func approvalLabel(_ scope: ControlRoomWebDebugger.Pending.Scope?) -> LocalizedStringKey {
+        switch scope {
+        case .observe: "Allow Read-Only Diagnostics"
+        case .control: "Allow Debugging and Execution Control"
+        case .interact: "Allow Interaction Requests"
+        case nil: "Allow DOM Summary"
+        }
+    }
+
+    private func refresh() {
+        active = debugger.status() == 3
+        let offered = active ? nil : debugger.pending()
+        if offered != pending { selected = nil }
+        pending = offered
+    }
 }

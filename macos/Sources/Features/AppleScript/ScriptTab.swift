@@ -141,6 +141,14 @@ final class ScriptTab: NSObject {
         }
 
         if let managedTerminalController = tabController as? TerminalController {
+            // Closing a lone tab is a whole-window close.
+            if (managedTerminalController.window?.tabGroup?.windows.count ?? 1) <= 1 {
+                if !managedTerminalController.closeWindowSynchronously() {
+                    command.scriptErrorNumber = errAEEventFailed
+                    command.scriptErrorString = "Window could not close synchronously."
+                }
+                return nil
+            }
             managedTerminalController.closeTabImmediately(registerRedo: false)
             return nil
         }

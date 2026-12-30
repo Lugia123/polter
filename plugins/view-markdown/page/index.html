@@ -111,11 +111,10 @@
   .layout { flex: 1 1 auto; display: flex; min-height: 0; }
   main { flex: 1 1 auto; min-width: 0; overflow: auto; }
 
-  /* The reading column: the host's size and line height, and a measure in
-     `ch` so it follows the face rather than a width the page invented. A
-     literal 1000 px would make a 440 px preview scroll sideways. */
+  /* Fill the reading pane as its window and sidebars change width. */
   article {
-    max-width: var(--pv-measure, 70ch);
+    width: 100%;
+    overflow-wrap: anywhere;
     padding: 14px 16px 28px;
     user-select: text;
   }
@@ -347,6 +346,7 @@
   <span class="pv-dirty" id="dirty" hidden></span>
   <button type="button" id="btnRender">Rendered</button>
   <button type="button" id="btnSource">Source</button>
+  <button type="button" id="btnToc" aria-pressed="true" hidden></button>
   <button type="button" id="btnEdit" hidden></button>
   <button type="button" id="btnSave" hidden></button>
   <button type="button" id="btnDone" hidden></button>
@@ -460,6 +460,7 @@
     empty: document.getElementById("empty"),
     btnRender: document.getElementById("btnRender"),
     btnSource: document.getElementById("btnSource"),
+    btnToc: document.getElementById("btnToc"),
     btnEdit: document.getElementById("btnEdit"),
     btnSave: document.getElementById("btnSave"),
     btnDone: document.getElementById("btnDone"),
@@ -475,6 +476,7 @@
   el.hint.title = say("imagesBlocked");
   el.btnRender.textContent = say("rendered");
   el.btnSource.textContent = say("source");
+  el.btnToc.textContent = say("contents");
   el.btnEdit.textContent = say("edit");
   el.btnSave.textContent = say("save");
   el.btnDone.textContent = say("done");
@@ -515,6 +517,7 @@
     } else {
       look = { dark: dark };
     }
+    if (typeof look.markdownOutlineVisible === "boolean") outlineVisible = look.markdownOutlineVisible;
     var root = document.documentElement;
     var tokens = PV.cssTokens(look);
     for (var key in tokens) {
@@ -529,6 +532,9 @@
   var scrolls = { render: 0, source: 0, edit: 0 };
   var headings = [];
   var tocCount = 0;
+  var outlineVisible = true;
+  try { outlineVisible = localStorage.getItem("markdownOutlineVisible") !== "false"; }
+  catch (e) { /* The host may disable page storage. */ }
   // **The page's document and its draft** (task 3493). `text` is what the
   // editor shows; `original` is what the core last confirmed. They are the
   // same object across the three views, which is what keeps a draft when
@@ -601,7 +607,11 @@
   }
 
   function showToc() {
-    var show = view === "render" && tocCount >= 2;
+    var available = view === "render" && tocCount >= 2;
+    var show = available && outlineVisible;
+    el.btnToc.hidden = !available;
+    el.btnToc.setAttribute("aria-pressed", String(outlineVisible));
+    el.btnToc.classList.toggle("on", outlineVisible);
     el.tocWide.hidden = !show;
     el.tocNarrow.hidden = !show;
   }
@@ -698,6 +708,19 @@
       });
     }
   }
+  el.btnToc.addEventListener("click", function () {
+    outlineVisible = !outlineVisible;
+    try { localStorage.setItem("markdownOutlineVisible", String(outlineVisible)); }
+    catch (e) { /* The native host can remember this choice instead. */ }
+    if (window.polter && typeof window.polter.look === "function") {
+      window.polter.look({ markdownOutlineVisible: outlineVisible }).catch(function () {});
+    }
+    showToc();
+    requestAnimationFrame(function () {
+      relayoutTables();
+      updateCurrent();
+    });
+  });
   el.btnRender.addEventListener("click", function () { setView("render"); });
   el.btnSource.addEventListener("click", function () { setView("source"); });
   el.btnEdit.addEventListener("click", function () {

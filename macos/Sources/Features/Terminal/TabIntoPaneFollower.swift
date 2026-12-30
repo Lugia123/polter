@@ -75,7 +75,11 @@ final class TabIntoPaneFollower {
             // behind, and what it had lent goes home (measured).
             refusal = TabIntoPane.refusal(tabHasLentTerminal: (dragged.windowController as? BaseTerminalController)?
                 .surfaceTree.contains { ControlRoomLender.shared.isLent($0) } ?? false)
-            target = paneUnder(NSEvent.mouseLocation)
+            target = paneUnder(NSEvent.mouseLocation).flatMap { offer in
+                guard let source = dragged.windowController as? BaseTerminalController,
+                      source.canGiveTerminals(to: offer.controller, beside: offer.pane) else { return nil }
+                return offer
+            }
             dragged.heldForTabDrop = TabIntoPane.holdsWindow(overPane: target != nil, refusal: refusal)
             let offer = target.map { TabIntoPaneOffer.Offer(pane: $0.pane.id, zone: $0.zone, refusal: refusal) }
             if TabIntoPaneOffer.shared.offer != offer {
@@ -144,10 +148,22 @@ final class TabIntoPaneFollower {
 }
 
 extension BaseTerminalController {
+    fileprivate func canGiveTerminals(to target: BaseTerminalController, beside pane: Ghostty.SurfaceView) -> Bool {
+        (self as? TerminalController)?.managedTabPending != true &&
+            (target as? TerminalController)?.managedTabPending != true &&
+            !surfaceTree.contains(where: { $0.isManagedTabProvisional }) &&
+            !target.surfaceTree.contains(where: { $0.isManagedTabProvisional }) &&
+            target.surfaceTree.contains(pane)
+    }
+
     /// Every terminal of this tab into one new pane beside `pane` in
     /// `target`, on the `zone` side: stacked in this tab's order, showing
     /// the one this tab had the keyboard on. This tab then closes.
     func giveTerminals(to target: BaseTerminalController, beside pane: Ghostty.SurfaceView, zone: TerminalSplitDropZone) {
+        guard canGiveTerminals(to: target, beside: pane) else {
+            (window as? TerminalWindow)?.heldForTabDrop = false
+            return
+        }
         let direction: SplitTree<Ghostty.SurfaceView>.NewDirection
         switch zone {
         case .top: direction = .up

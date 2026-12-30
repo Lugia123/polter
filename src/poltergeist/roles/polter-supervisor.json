@@ -16,5 +16,5 @@
     ]
   },
   "cli_mcp": { "default": false, "except": [] },
-  "polter": { "supervisor": true }
+  "polter": { "supervisor": true, "codex_mcp_auto_approve": true }
 }

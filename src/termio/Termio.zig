@@ -719,7 +719,10 @@ pub fn threadEnter(
 
     // Setup our backend
     try self.backend.threadEnter(self.alloc, self, data);
-    errdefer self.backend.threadExit(data);
+    errdefer {
+        if (self.surface_mailbox.surface.managed_cli_key != null) data.loop.stop();
+        self.backend.threadExit(data);
+    }
 
     // If we have inputs, then queue them all up.
     for (inputs orelse &.{}) |input| switch (input) {

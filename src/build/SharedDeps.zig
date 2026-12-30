@@ -657,6 +657,53 @@ pub fn add(
         });
     }
 
+    if (target.result.os.tag == .macos) {
+        try translate_c.addImportToModule(b, "web-host-control-c", step.root_module, .{
+            .source = .{ .file = b.path("plugins/web-debugger/native-host/control/mach_control.h") },
+            .target = target,
+            .optimize = optimize,
+        });
+        step.root_module.addConfigHeader(b.addConfigHeader(.{
+            .include_path = "polter_managed_cli_signing.h",
+        }, .{
+            .POLTER_WEB_DEBUGGER_SIDECAR_REQUIREMENT = self.config.macos_cli_sidecar_requirement,
+        }));
+        step.root_module.addCSourceFile(.{ .file = b.path("macos/ManagedCliEvidence.c"), .flags = &.{} });
+        const release_header = "polter-web-debugger-release.h";
+        if (self.config.macos_web_release_header) |path| {
+            if (!std.mem.eql(u8, std.fs.path.basename(path), release_header))
+                return error.InvalidMacWebReleaseHeader;
+            const approved = b.addWriteFiles().addCopyFile(.{ .cwd_relative = path }, release_header);
+            step.root_module.addIncludePath(approved.dirname());
+        } else {
+            step.root_module.addConfigHeader(b.addConfigHeader(.{
+                .include_path = release_header,
+            }, .{
+                .POLTER_WEB_DEBUGGER_APP_MACH_SERVICE = "",
+                .POLTER_WEB_DEBUGGER_HOST_MACH_SERVICE = "",
+                .POLTER_WEB_DEBUGGER_BROKER_REQUIREMENT = "",
+                .POLTER_WEB_DEBUGGER_APP_REQUIREMENT = "",
+                .POLTER_WEB_DEBUGGER_HOST_REQUIREMENT = "",
+                .POLTER_WEB_DEBUGGER_DEBUG_HOST_REQUIREMENT = "",
+                .POLTER_WEB_DEBUGGER_ATTACH_HOST_REQUIREMENT = "",
+                .POLTER_WEB_DEBUGGER_AGENT_PLIST_NAME = "",
+            }));
+        }
+        // Zig hashes forced includes before Clang's include-path search.
+        // Let the sources include the declared header through the normal resolver.
+        step.root_module.addCSourceFile(.{
+            .file = b.path("macos/WebHostControl.c"),
+            .flags = &.{},
+        });
+        step.root_module.addCSourceFile(.{
+            .file = b.path("plugins/web-debugger/native-host/control/mach_control.c"),
+            .flags = &.{ "-fblocks", "-DPOLTER_WEB_DEBUGGER_USE_RELEASE_HEADER" },
+        });
+        step.root_module.linkFramework("Security", .{});
+        step.root_module.linkFramework("CoreFoundation", .{});
+        step.root_module.linkSystemLibrary("bsm", dynamic_link_opts);
+    }
+
     // Other dependencies, mostly pure Zig
     // **The target has to be passed, unlike upstream.** `pkg/opengl`
     // translates the glad headers with translate-c, and a dependency given

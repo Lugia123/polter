@@ -5809,6 +5809,14 @@ fn load_api() -> Option<Api> {
                 }
                 p.map(|p| std::mem::transmute(p))
             },
+            app_web_debugger_pending: GetProcAddress(internal, s!("ghostty_app_web_debugger_pending"))
+                .map(|p| std::mem::transmute(p)),
+            app_web_debugger_status: GetProcAddress(internal, s!("ghostty_app_web_debugger_status"))
+                .map(|p| std::mem::transmute(p)),
+            app_web_debugger_confirm: GetProcAddress(internal, s!("ghostty_app_web_debugger_confirm"))
+                .map(|p| std::mem::transmute(p)),
+            app_web_debugger_revoke: GetProcAddress(internal, s!("ghostty_app_web_debugger_revoke"))
+                .map(|p| std::mem::transmute(p)),
             // Optional, like `app_control_page`: asked for by name, and a
             // core from before task 2628 simply has no preview.
             app_files: {

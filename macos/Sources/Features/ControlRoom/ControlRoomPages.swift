@@ -298,6 +298,7 @@ struct ControlRoomPageBody: View {
             ControlRoomChatPage(group: model.selection ?? "", model: model)
         case .workdirs:
             ControlRoomWorkdirsPage(group: model.selection ?? "", model: model)
+                .id(model.selection)
         case .supervisor:
             Look.theme(scheme).terminalBackground.color
                 .frame(maxWidth: .infinity, maxHeight: .infinity)

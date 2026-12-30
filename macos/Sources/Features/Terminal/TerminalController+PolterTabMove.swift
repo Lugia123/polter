@@ -14,6 +14,9 @@ extension TerminalController {
     /// refusal, a sentence -- or `{"code","message"}` for a code other than
     /// `Refused` (`PolterArrangePlan.Refusal.wire`).
     func polterMoveTab(to index: Int, into: TerminalController?) -> (applied: Bool, text: String) {
+        guard !managedTabPending, into?.managedTabPending != true else {
+            return (false, "a managed tab is still being created")
+        }
         guard let window else { return (false, "that tab has no window") }
 
         // The control room is showing one of these terminals: its pane here

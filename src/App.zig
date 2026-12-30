@@ -22,6 +22,7 @@ const log = std.log.scoped(.app);
 
 const poltergeistpkg = @import("poltergeist/main.zig");
 const scrollback = @import("termio/scrollback.zig");
+const termio = @import("termio.zig");
 
 /// Least time between telling one terminal it has messages. Agents talking
 /// to each other can produce a burst; being told once about all of it is
@@ -646,6 +647,17 @@ first_prompts: std.AutoHashMapUnmanaged(poltergeistpkg.Bus.Id, void) = .empty,
 /// `answerStartupQuestion`.
 startup_answers: poltergeistpkg.StartupAnswers = undefined,
 
+/// Runtime approval prompts declared by a CLI's plugin
+/// (`screen_says.auto_answers`) that Polter answers once per box fingerprint
+/// for a supervisor whose launch recorded effective `auto_approve`. Shares
+/// `StartupAnswers`'s claim/retry/gate bookkeeping and owns copies of
+/// fingerprints so plugin reloads never dangle or cause duplicate key presses.
+approval_answers: poltergeistpkg.StartupAnswers = undefined,
+/// Last known `session_id` hash per terminal holding an approval claim, so a
+/// session switch (`/clear` / restart) immediately drops the old session's
+/// claim while transient eligibility jitter never forgets an active box.
+approval_sessions: std.AutoHashMapUnmanaged(poltergeistpkg.Bus.Id, u64) = .empty,
+
 /// The agents in a project's supervisor's pane that have been taken as the
 /// group's supervisor, or refused and said so (task 1795): once per agent,
 /// not at every request it makes -- and a new agent in that pane again
@@ -746,6 +758,42 @@ poltergeist_epoch: ?std.Io.Timestamp = null,
 /// `poltergeist-mcp` is on, so the default build opens nothing.
 poltergeist_server: ?poltergeistpkg.Server = null,
 
+/// Installed on the App thread before the Mac listener starts, then read by
+/// its connection workers. The App owns a reference until they have joined.
+web_host_verifier: ?poltergeistpkg.Server.WebHostVerifier = null,
+web_host_verifier_gate: std.Io.Mutex = .init,
+mac_web_control_enabled: std.atomic.Value(bool) = .init(false),
+// Borrows the App's verifier reference until listener workers have joined.
+mac_web_control: ?*MacWebControl = null,
+retiring_mac_web_control: ?*MacWebControl = null,
+
+// The exec thread only attaches the pre-reap process reference. Registration
+// and all authorization/lifecycle decisions belong to the App thread.
+/// Points to the plan only during the synchronous managed-tab action.
+managed_cli_tab: ?*ManagedCliTab = null,
+managed_seat_preparing: ?*ManagedSeatLaunch.Request = null,
+managed_seat_job: ?*ManagedSeatJob = null,
+managed_seat_jobs_closed: bool = false,
+managed_seat_opening: ?*ManagedSeatLaunch.Request = null,
+managed_tab_confirmation: ?*ManagedTabConfirmation = null,
+
+managed_cli_launches: ?poltergeistpkg.WebDebuggerLaunch = null,
+managed_cli_mutex: std.Io.Mutex = .init,
+managed_cli_end_due: std.atomic.Value(bool) = .init(false),
+managed_cli_evidence: ?*ManagedCliEvidenceInbox = null,
+managed_cli_sessions: std.AutoHashMapUnmanaged(poltergeistpkg.Bus.Id, ManagedCliSession) = .empty,
+managed_search_end_due: std.atomic.Value(bool) = .init(false),
+
+/// App-thread state. Only a verified native-host connection can create a
+/// request. The normal IPC listener cannot bootstrap one.
+web_debugger: ?WebDebuggerRequest = null,
+dom_debugger: ?BrowserDebugConsent = null,
+attach_debugger: ?BrowserDebugConsent = null,
+web_debugger_next_open: u64 = 0,
+web_debugger_wake: ?poltergeistpkg.ControlWake = null,
+web_debugger_source_fixture: if (builtin.is_test) ?WebDebuggerSourceFixture else void =
+    if (builtin.is_test) null else {},
+
 /// Surfaces this app opened to run the chat interface.
 ///
 /// A request arriving from one of these counts as coming from the person
@@ -816,6 +864,7 @@ mailbox: Mailbox.Queue,
 /// then had its IO thread stopped until the app came back for it
 /// (`MailboxBurst`). Here a push never waits: see `PoltergeistRequests`.
 poltergeist_requests: PoltergeistRequests,
+verified_web_host_opens: VerifiedWebHostOpenQueue = .{},
 
 /// The set of font GroupCache instances shared by surfaces with the
 /// same font configuration.
@@ -904,6 +953,7 @@ pub fn init(
         .owed_tells = .{ .alloc = alloc },
         .start_lines = .{ .alloc = alloc },
         .startup_answers = .{ .alloc = alloc },
+        .approval_answers = .{ .alloc = alloc },
         .poltergeist_feed = .init(alloc, global.io()),
         .file_tickets = .init(alloc, global.io()),
         .chat = .init(alloc, .{}),
@@ -922,6 +972,11 @@ pub fn init(
 }
 
 pub fn deinit(self: *App) void {
+    self.stopMacWebControl();
+    self.closeVerifiedWebHostOpens();
+    self.closeBrowserDebugger(.dom);
+    self.closeBrowserDebugger(.attach);
+    self.shutdownManagedSeatJobs();
     // **Before anything else**: history workers are cancelled and joined
     // here, so no scan can still be reading when the logs close or this
     // App's memory goes (contract §3: no detached worker past `deinit`).
@@ -946,6 +1001,9 @@ pub fn deinit(self: *App) void {
 
     // The same for the control room's wake thread, which calls the apprt's
     // `wakeup`: gone before the surfaces, so it cannot fire into a close.
+    self.closeWebDebugger();
+    if (self.web_debugger_wake) |*w| w.stop();
+    self.web_debugger_wake = null;
     if (self.control_wake) |*w| w.stop();
     self.control_wake = null;
     if (self.notice_wake) |*w| w.stop();
@@ -996,7 +1054,19 @@ pub fn deinit(self: *App) void {
     for (self.surfaces.items) |surface| surface.deinit();
     self.surfaces.deinit(self.alloc);
 
+    self.drainManagedClis(false);
+    // A connection can still enter the managed epoch gate until Server
+    // joins its threads. Keep the registry allocated until then.
     if (self.poltergeist_server) |*srv| srv.deinit();
+    self.dropMacWebControl();
+    if (comptime builtin.os.tag == .macos) {
+        if (self.retiring_mac_web_control) |control| control.release();
+    }
+    if (self.web_host_verifier) |verifier| verifier.release(verifier.context);
+    if (self.managed_cli_evidence) |inbox| inbox.release();
+    self.managed_cli_sessions.deinit(self.alloc);
+    if (self.managed_cli_launches) |*launches| launches.deinit();
+    self.managed_cli_launches = null;
 
     // First, and joined before anything else is freed. Strictly each of
     // these borrows nothing from the app -- it copied what it needed and
@@ -1073,6 +1143,8 @@ pub fn deinit(self: *App) void {
     self.mention_retries.deinit();
     self.owed_tells.deinit();
     self.startup_answers.deinit();
+    self.approval_answers.deinit();
+    self.approval_sessions.deinit(self.alloc);
     self.start_lines.deinit();
     self.first_prompts.deinit(self.alloc);
     self.seat_judged.deinit(self.alloc);
@@ -1140,6 +1212,12 @@ pub const quit_child_wait_ms: u64 = 400;
 /// and their jobs on Windows (`reap.Tree`). Adapters have no input to end
 /// and are simply on the same list (`reap.Live`).
 pub fn writeDownBeforeQuit(self: *App) void {
+    self.stopMacWebControl();
+    self.closeVerifiedWebHostOpens();
+    self.closeBrowserDebugger(.dom);
+    self.closeBrowserDebugger(.attach);
+    self.closeWebDebugger();
+    self.shutdownManagedSeatJobs();
     // First, because it costs nothing to start now and the grace runs while
     // the terminals below are writing.
     for (self.poltergeist_residents.items) |archive| _ = archive.endForQuit();
@@ -1251,6 +1329,12 @@ pub fn tick(self: *App, rt_app: *apprt.App) !void {
     // person's own Agent CLIs gets one answer, and that answer is not freed
     // under anybody while the turn is using it (`ownClis`).
     self.ownClisRound();
+    if (self.managed_cli_end_due.swap(false, .acq_rel)) self.drainManagedClis(true);
+    self.drainManagedCliEvidence();
+    if (self.managed_search_end_due.swap(false, .acq_rel)) self.drainManagedSearchEnds();
+    self.expireManagedSeatPreparation();
+    self.finishManagedSeatJob();
+    if (self.web_debugger) |*request| self.tickWebDebugger(request.now(self));
 
     // Started here, on the first tick, because `self` has its address by
     // now and keeps it until `deinit` stops the thread.
@@ -1288,12 +1372,20 @@ pub fn tick(self: *App, rt_app: *apprt.App) !void {
     if (self.resources_due.swap(false, .acq_rel)) self.takeResourceReading();
     if (self.resource_stopped_due.swap(false, .acq_rel)) self.finishResourceStops();
 
-    // Drain our mailbox
-    try self.drainMailbox(rt_app);
+    // Drain our mailbox. An early return still owes the verified host
+    // queue a tick if this tick consumed its only hint.
+    try self.verified_web_host_opens.afterMailboxDrain(
+        global.io(),
+        self.drainMailbox(rt_app),
+        VerifiedWebHostWake.postRetryMain,
+    );
     // Then the agents' requests (task 1730): after the terminals' messages,
     // which keep terminals moving, and woken the same way
     // (`submitPoltergeistRequest`).
     self.drainPoltergeistRequests();
+    self.drainVerifiedWebHostOpens(VerifiedWebHostWake.postMain);
+    self.tickBrowserDebugger(.dom);
+    self.tickBrowserDebugger(.attach);
 
     // The rest of the tick is one item of its own: whatever it does after
     // the mailbox, a stall in it is named `tick`.
@@ -1344,6 +1436,10 @@ pub fn tick(self: *App, rt_app: *apprt.App) !void {
             // (task 2674) -- after the state above is worked out, so what
             // this answers is a question the loop already knows is up.
             self.answerStartupQuestions(self.poltergeistElapsedMs());
+            // Runtime approval prompts declared by a CLI's plugin
+            // (`screen_says.auto_answers`), answered only for opted-in
+            // supervisor terminals once per box.
+            self.answerApprovalPrompts(self.poltergeistElapsedMs());
             // And the first prompt of a CLI that waited on the person.
             self.payFirstPrompts();
             // A fresh assignment whose clear was never confirmed.
@@ -4258,7 +4354,7 @@ fn poltergeistAgentHeard(
         .awaiting_input,
         => .only_a_change,
         // Not an agent speaking: the launcher's own two, and a file.
-        .hooks_expected, .launch_failed, .launched_for_group, .launched_with, .allowance_written, .context_reported => return,
+        .hooks_expected, .launch_failed, .launched_for_group, .launched_with, .launched_auto_approve, .allowance_written, .context_reported => return,
         // Said after every tool call, and about the turn rather than the
         // session: what this keeps (who, which session) the events above
         // have already said, and walking the groups on each tool call
@@ -6092,12 +6188,17 @@ const Installed = struct {
     /// directory, and a second derivation of "where does this plugin live"
     /// is a second answer to a question that has one.
     dir: []const u8,
+    /// The scan's verdict from the search base and its SHIPPED list.
+    origin: poltergeistpkg.Plugin.Shipped.Verdict,
+
     /// Its directory, when it is in the bundle's plugin directory and that
     /// directory's `SHIPPED` does not name it (task 1683): left over from
     /// another release. Null for a shipped plugin, for one in the user's
     /// own directory, and for any in a bundle with no list to hold it to.
     /// It is loaded all the same; `plugin_list` says so.
-    stray: ?[]const u8,
+    fn strayPath(self: Installed) ?[]const u8 {
+        return if (self.origin == .stray) self.dir else null;
+    }
 };
 
 /// Every plugin in the search path, nearest first.
@@ -6115,6 +6216,19 @@ fn scanPlugins(
     environ_map: *const std.process.Environ.Map,
     keep_disabled: bool,
 ) []const Installed {
+    const bases = poltergeistpkg.Plugin.searchBases(arena, io, environ_map);
+    return self.scanPluginsIn(arena, io, environ_map, bases, keep_disabled, false) catch unreachable;
+}
+
+fn scanPluginsIn(
+    self: *App,
+    arena: Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    bases: []const poltergeistpkg.Plugin.Base,
+    keep_disabled: bool,
+    comptime verify_source: bool,
+) ![]const Installed {
     var found: std.ArrayListUnmanaged(Installed) = .empty;
 
     // Two dedupes, and they are not the same one twice. `dirs` is what makes
@@ -6130,9 +6244,12 @@ fn scanPlugins(
     // each storing every message -- see `dev-docs/poltergeist/plugins.md`.
     var keys: std.StringHashMapUnmanaged([]const u8) = .empty;
 
-    for (poltergeistpkg.Plugin.searchBases(arena, io, environ_map)) |b| {
+    for (bases) |b| {
         const base = b.path;
-        var dir = std.Io.Dir.cwd().openDir(io, base, .{ .iterate = true }) catch continue;
+        var dir = std.Io.Dir.cwd().openDir(io, base, .{ .iterate = true }) catch |err| {
+            if (verify_source and err != error.FileNotFound) return err;
+            continue;
+        };
         defer dir.close(io);
 
         // What this release says it put here, read once per directory: only
@@ -6144,7 +6261,7 @@ fn scanPlugins(
             .unknown;
 
         var it = dir.iterate();
-        while (it.next(io) catch null) |entry| {
+        while (it.next(io) catch |err| if (verify_source) return err else null) |entry| {
             if (entry.kind != .directory) continue;
 
             // A leading underscore means "this directory is not a plugin".
@@ -6156,26 +6273,38 @@ fn scanPlugins(
 
             if (dirs.contains(entry.name)) continue;
 
-            const name = arena.dupe(u8, entry.name) catch continue;
-            dirs.put(arena, name, {}) catch {};
+            const name = arena.dupe(u8, entry.name) catch |err| {
+                if (verify_source) return err;
+                continue;
+            };
+            dirs.put(arena, name, {}) catch |err| {
+                if (verify_source) return err;
+            };
 
-            const path = std.fmt.allocPrint(arena, "{s}/{s}", .{ base, name }) catch continue;
+            const path = std.fmt.allocPrint(arena, "{s}/{s}", .{ base, name }) catch |err| {
+                if (verify_source) return err;
+                continue;
+            };
 
             // Not one this release shipped: said, once per process, and
             // loaded all the same -- refusing it would be a behaviour change
             // the person did not ask for, and the line says how to undo it.
-            const stray: ?[]const u8 = switch (shipped.of(b.bundled, name)) {
-                .stray => path,
-                .user, .unknown, .shipped => null,
-            };
-            if (stray != null and !self.poltergeist_strays_said) log.warn(
+            const origin = shipped.of(b.bundled, name);
+            if (origin == .stray and !self.poltergeist_strays_said) log.warn(
                 "plugin {s} in the bundled plugins directory is not part of this " ++
                     "release (probably left over from an older one unpacked over it); " ++
                     "delete {s}",
                 .{ name, path },
             );
 
-            const manifest = poltergeistpkg.Plugin.load(arena, io, path) catch |err| {
+            const manifest = (if (verify_source)
+                poltergeistpkg.Plugin.loadCheckingSource(arena, io, path)
+            else
+                poltergeistpkg.Plugin.load(arena, io, path)) catch |err| {
+                if (verify_source) switch (err) {
+                    error.NoManifest, error.BadManifest, error.BadKey => {},
+                    else => return err,
+                };
                 log.warn("poltergeist: plugin {s} would not load err={}", .{ name, err });
                 continue;
             };
@@ -6189,7 +6318,9 @@ fn scanPlugins(
                 );
                 continue;
             }
-            keys.put(arena, manifest.key, path) catch {};
+            keys.put(arena, manifest.key, path) catch |err| {
+                if (verify_source) return err;
+            };
 
             const settings = self.pluginSettings(arena, io, environ_map, manifest.key);
             if (!keep_disabled and !settings.enabled) {
@@ -6255,9 +6386,12 @@ fn scanPlugins(
             found.append(arena, .{
                 .manifest = manifest,
                 .settings = settings,
-                .stray = stray,
+                .origin = origin,
                 .dir = path,
-            }) catch continue;
+            }) catch |err| {
+                if (verify_source) return err;
+                continue;
+            };
         }
     }
 
@@ -7490,18 +7624,1549 @@ pub fn flushPoltergeistAlerts(self: *App, surface: *Surface) void {
     self.poltergeist_alerts.clearAndFree(self.alloc);
 }
 
+pub const ManagedCliTab = @import("poltergeist/ManagedCliTab.zig");
+pub const ManagedSeatLaunch = poltergeistpkg.ManagedSeatLaunch;
+
+/// Internal provider. Only trusted native code can choose one. It must
+/// return the same Request, allocate result bytes in the supplied arena,
+/// and honor its cancellation/deadline through child and I/O cleanup.
+/// The provider can outlive App teardown and must not borrow App, runtime,
+/// or global I/O state. The job's single-threaded I/O has no concurrency
+/// or syscall cancellation. Supply the child environment explicitly and
+/// use deadline-aware, cancellable transport and child cleanup. Do not
+/// rely on process-wide signal handlers to unblock or protect writes.
+pub const ManagedSeatPrepareFn = *const fn (
+    *const ManagedSeatLaunch.Request,
+    Allocator,
+    std.Io,
+) anyerror!ManagedSeatLaunch.Result;
+
+pub const ManagedSeatAsyncHooks = struct {
+    prepare: ManagedSeatPrepareFn,
+    /// Process-lifetime code, called on the macOS main queue. Schedule a
+    /// tick through the host's own live registration. No captured App,
+    /// runtime, or userdata. A late notification is only a tick hint.
+    notify_main: *const fn () callconv(.c) void,
+};
+
+/// The caller owns the returned Request reference and may cancel it on
+/// the App thread. The App and the worker hold their own references.
+pub fn startManagedSeatTabAsync(
+    self: *App,
+    source: poltergeistpkg.Bus.Id,
+    task: u64,
+    member: []const u8,
+    cli: []const u8,
+    cwd: []const u8,
+    trusted_hooks: ?ManagedSeatAsyncHooks,
+) !*ManagedSeatLaunch.Request {
+    const hooks = trusted_hooks orelse return error.ManagedSeatPreparerUnavailable;
+    if (!self.managedTabSubmissionOpen()) return error.ManagedTabUnavailable;
+    if (self.managed_seat_job != null) return error.ManagedTabBusy;
+    if (self.poltergeist_rt_app == null) return error.NoRuntime;
+
+    const request = try self.prepareManagedSeatTab(source, task, member, cli, cwd);
+    errdefer request.release();
+    errdefer _ = self.cancelManagedSeatTab(request);
+
+    const job = try std.heap.page_allocator.create(ManagedSeatJob);
+    errdefer std.heap.page_allocator.destroy(job);
+    const wake = try std.heap.page_allocator.create(ManagedSeatWake);
+    errdefer std.heap.page_allocator.destroy(wake);
+    wake.* = .{ .notify_main = hooks.notify_main };
+    job.* = .{
+        .request = request,
+        .prepare = hooks.prepare,
+        .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
+        .io_impl = .init_single_threaded,
+        .wake = wake,
+    };
+    errdefer job.arena.deinit();
+    errdefer job.io_impl.deinit();
+    (try std.Thread.spawn(.{}, ManagedSeatJob.run, .{job})).detach();
+    self.managed_seat_job = job;
+    return request.retain();
+}
+
+const ManagedSeatWake = struct {
+    // App and the worker's queued trampoline each own one reference.
+    refs: std.atomic.Value(usize) = .init(2),
+    armed: std.atomic.Value(bool) = .init(true),
+    notify_main: *const fn () callconv(.c) void,
+
+    fn release(self: *ManagedSeatWake) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) std.heap.page_allocator.destroy(self);
+    }
+
+    fn unlink(self: *ManagedSeatWake) void {
+        self.armed.store(false, .release);
+        self.release();
+    }
+
+    fn deliver(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *ManagedSeatWake = @ptrCast(@alignCast(ctx.?));
+        defer self.release();
+        if (self.armed.load(.acquire)) self.notify_main();
+    }
+};
+
+const ManagedSeatJob = struct {
+    const Outcome = anyerror!ManagedSeatLaunch.Result;
+
+    request: *ManagedSeatLaunch.Request,
+    prepare: ManagedSeatPrepareFn,
+    arena: std.heap.ArenaAllocator,
+    io_impl: std.Io.Threaded,
+    wake: *ManagedSeatWake,
+    state: std.atomic.Value(State) = .init(.running),
+    result: Outcome = error.ManagedSeatPreparationPending,
+
+    const State = enum(u8) { running, ready, retired };
+
+    fn publishReady(state: *std.atomic.Value(State)) bool {
+        return state.cmpxchgStrong(.running, .ready, .acq_rel, .acquire) == null;
+    }
+
+    fn retire(state: *std.atomic.Value(State)) bool {
+        return state.swap(.retired, .acq_rel) == .ready;
+    }
+
+    fn run(self: *ManagedSeatJob) void {
+        const wake = self.wake;
+        const io = self.io_impl.io();
+        self.result = if (self.request.shouldCancel(io))
+            error.ManagedPreparationCancelled
+        else
+            self.prepare(self.request, self.arena.allocator(), io);
+        self.io_impl.deinit();
+
+        // If shutdown won, the worker owns cleanup. Otherwise the App can
+        // free the job immediately after publication. Only the ticket survives.
+        if (!publishReady(&self.state)) {
+            self.destroy();
+            wake.release();
+            return;
+        }
+        if (comptime builtin.os.tag == .macos) {
+            const dispatch = @import("macos").dispatch.c;
+            dispatch.dispatch_async_f(dispatch.dispatch_get_main_queue(), wake, &ManagedSeatWake.deliver);
+        } else unreachable;
+    }
+
+    fn completion(self: *const ManagedSeatJob, current: ?*ManagedSeatLaunch.Request, io: std.Io) ?Outcome {
+        if (current != self.request or self.state.load(.acquire) != .ready) return null;
+        if (self.request.shouldCancel(io)) return error.ManagedPreparationCancelled;
+        const result = self.result catch |err| return err;
+        if (result.request != self.request) return error.ManagedPreparationStale;
+        return result;
+    }
+
+    fn destroy(self: *ManagedSeatJob) void {
+        self.arena.deinit();
+        self.request.release();
+        std.heap.page_allocator.destroy(self);
+    }
+};
+
+fn finishManagedSeatJob(self: *App) void {
+    const job = self.managed_seat_job orelse return;
+    if (!self.managedTabSubmissionOpen() or job.state.load(.acquire) != .ready) return;
+    // Clear ownership before finishManagedSeatTab can reenter native UI.
+    self.managed_seat_job = null;
+    job.wake.unlink();
+    defer job.destroy();
+    const completion = job.completion(self.managed_seat_preparing, global.io()) orelse return;
+    const result = completion catch |err| {
+        _ = self.cancelManagedSeatTab(job.request);
+        log.info("managed seat preparation rejected err={}", .{err});
+        return;
+    };
+    const terminal_id = self.finishManagedSeatTab(result) catch |err| {
+        _ = self.cancelManagedSeatTab(job.request);
+        log.info("managed seat preparation could not open its tab err={}", .{err});
+        return;
+    };
+    log.info("managed seat tab published terminal={x}", .{terminal_id});
+}
+
+fn managedTabSubmissionOpen(self: *const App) bool {
+    return !self.managed_seat_jobs_closed and isManagedCliTabThread();
+}
+
+fn closeManagedSeatSubmissions(self: *App) void {
+    self.managed_seat_jobs_closed = true;
+    if (self.managed_seat_opening) |request| {
+        self.managed_seat_opening = null;
+        // finishManagedSeatTab still owns the opening reference and rollback.
+        request.cancelled.store(true, .release);
+    }
+}
+
+/// Host-side managed cancellation. Call on the App thread.
+pub fn shutdownManagedSeatJobs(self: *App) void {
+    self.closeManagedSeatSubmissions();
+    if (self.managed_cli_evidence) |inbox| inbox.close();
+    if (self.managed_seat_job) |job| {
+        self.managed_seat_job = null;
+        job.wake.unlink();
+        job.request.cancelled.store(true, .release);
+        if (ManagedSeatJob.retire(&job.state)) job.destroy();
+    }
+    self.dropManagedSeatPreparation();
+}
+
+/// In-process transport only. The source is the supervisor terminal selected
+/// by trusted UI. The cwd has already passed the caller's task/worktree
+/// policy. There is no corresponding request on the ordinary MCP wire.
+pub fn prepareManagedSeatTab(
+    self: *App,
+    source: poltergeistpkg.Bus.Id,
+    task: u64,
+    member: []const u8,
+    cli: []const u8,
+    cwd: []const u8,
+) !*ManagedSeatLaunch.Request {
+    if (!self.managedTabSubmissionOpen()) return error.ManagedTabUnavailable;
+    if (!std.mem.eql(u8, cli, ManagedSeatLaunch.cli)) return error.ManagedCliUnsupported;
+    self.expireManagedSeatPreparation();
+    if (self.managed_seat_preparing != null or self.managed_seat_opening != null)
+        return error.ManagedTabBusy;
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    const scoped = try self.snapshotManagedSeat(arena.allocator(), source, task, member, cli, cwd);
+    const request = try ManagedSeatLaunch.Request.create(scoped.scope);
+    self.managed_seat_preparing = request;
+    return request.retain();
+}
+
+/// Cancel by exact request while the caller still holds its worker reference.
+pub fn cancelManagedSeatTab(self: *App, request: *ManagedSeatLaunch.Request) bool {
+    if (!isManagedCliTabThread() or self.managed_seat_preparing != request) return false;
+    self.dropManagedSeatPreparation();
+    return true;
+}
+
+fn dropManagedSeatPreparation(self: *App) void {
+    const request = self.managed_seat_preparing orelse return;
+    self.managed_seat_preparing = null;
+    request.cancelled.store(true, .release);
+    request.release();
+}
+
+fn expireManagedSeatPreparation(self: *App) void {
+    const request = self.managed_seat_preparing orelse return;
+    if (self.poltergeistElapsedMs() >= request.scope.deadline_ms or
+        self.managedCliListener() != request.scope.listener or
+        self.findSurfaceByID(request.scope.source) == null)
+    {
+        self.dropManagedSeatPreparation();
+    }
+}
+
+const ManagedSeatSnapshot = struct {
+    scope: ManagedSeatLaunch.Request.Scope,
+    choice: LaunchChoice,
+    effective: poltergeistpkg.persona.Effective,
+};
+
+fn snapshotManagedSeat(
+    self: *App,
+    arena: Allocator,
+    source: poltergeistpkg.Bus.Id,
+    task: u64,
+    member: []const u8,
+    cli: []const u8,
+    cwd: []const u8,
+) !ManagedSeatSnapshot {
+    if (self.findSurfaceByID(source) == null or self.isChatSurface(source))
+        return error.UnknownTerminal;
+    const listener = self.managedCliListener() orelse return error.ManagedCliListenerUnavailable;
+    const resolved = switch (try poltergeistpkg.rpc.seatFor(
+        arena,
+        &self.poltergeist,
+        self.poltergeistHost(),
+        source,
+        task,
+        member,
+        "",
+        null,
+    )) {
+        .go => |seat| seat,
+        .stop => return error.ManagedSeatUnavailable,
+    };
+    const choice = try self.resolveLaunchSeat(arena, resolved.role, cli, source, self.ownClis(), resolved.seat.over);
+    if (!std.mem.eql(u8, choice.cli, ManagedSeatLaunch.cli) or choice.launcher != null)
+        return error.ManagedCliUnsupported;
+    if (cwd.len == 0 or std.mem.indexOfScalar(u8, cwd, 0) != null) return error.ManagedTabInvalidDirectory;
+    const directory = try poltergeistpkg.workdir.check(arena, global.io(), cwd);
+
+    const io = global.io();
+    var env = try global.environMap();
+    defer env.deinit();
+    const home = env.get("HOME") orelse return error.ManagedCliEnvironmentUnavailable;
+    const path = env.get("PATH") orelse return error.ManagedCliEnvironmentUnavailable;
+    if (!std.fs.path.isAbsolutePosix(home) or path.len == 0) return error.ManagedCliEnvironmentUnavailable;
+    const bases = poltergeistpkg.Plugin.searchBases(arena, io, &env);
+    if (bases.len == 0 or bases[0].bundled) return error.ManagedAdapterUnavailable;
+    const adapter = for (try self.scanPluginsIn(arena, io, &env, bases, true, true)) |installed| {
+        if (!std.mem.eql(u8, installed.manifest.key, choice.cli)) continue;
+        const a = installed.manifest.agent_cli orelse return error.ManagedAdapterUnavailable;
+        if (installed.origin != .shipped or !installed.settings.enabled or !a.runnable or
+            !std.mem.eql(u8, std.fs.path.basename(installed.dir), ManagedSeatLaunch.cli) or
+            !std.mem.eql(u8, a.bin, ManagedSeatLaunch.cli))
+            return error.ManagedAdapterUnavailable;
+        break a.adapter;
+    } else return error.ManagedAdapterUnavailable;
+
+    const effective = try effectiveOf(arena, choice, resolved.seat);
+    const role = choice.resolved orelse return error.ManagedSeatUnavailable;
+    var persona = role.persona;
+    persona.polter.codex_mcp_auto_approve = false;
+    persona.instructions = try poltergeistpkg.persona.launchInstructionsFor(arena, persona, resolved.group, effective.brief);
+    const instruction_arg = try ManagedSeatLaunch.developerInstructionsArg(arena, persona.instructions orelse
+        return error.ManagedInvalidInstructions);
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = exe_buf[0..try std.process.executablePath(io, &exe_buf)];
+    var request: std.Io.Writer.Allocating = .init(arena);
+    try poltergeistpkg.agent_cli.writeLaunchRequest(
+        &request.writer,
+        persona,
+        role.choice,
+        directory,
+        home,
+        exe,
+        null,
+        poltergeistpkg.agent_cli.launchParams(arena, io, &env, choice.cli),
+    );
+    return .{
+        .scope = .{
+            .source = source,
+            .task = task,
+            .member = member,
+            .group = try arena.dupe(u8, resolved.group),
+            .role = choice.key,
+            .cwd = directory,
+            .home = try arena.dupe(u8, home),
+            .search_path = try arena.dupe(u8, path),
+            .adapter = adapter,
+            .adapter_request = request.written(),
+            .developer_instructions_arg = instruction_arg,
+            .listener = listener,
+            .deadline_ms = self.poltergeistElapsedMs() +| ManagedSeatLaunch.timeout_ms,
+        },
+        .choice = choice,
+        .effective = effective,
+    };
+}
+
+fn recheckManagedSeat(self: *App, arena: Allocator, request: *const ManagedSeatLaunch.Request) !ManagedSeatSnapshot {
+    const scope = request.scope;
+    if (self.managed_seat_jobs_closed or request.cancelled.load(.acquire) or
+        self.poltergeistElapsedMs() >= scope.deadline_ms)
+        return error.ManagedPreparationExpired;
+    const current = try self.snapshotManagedSeat(arena, scope.source, scope.task, scope.member, ManagedSeatLaunch.cli, scope.cwd);
+    if (!scope.eql(current.scope)) return error.ManagedPreparationChanged;
+    return current;
+}
+
+/// Consumes the matching App-side request on any result. The caller keeps
+/// the worker reference and result bytes alive until this returns. The
+/// returned terminal is a UI receipt, never exec or session evidence.
+fn finishManagedSeatTab(self: *App, result: ManagedSeatLaunch.Result) !poltergeistpkg.Bus.Id {
+    if (!self.managedTabSubmissionOpen() or self.managed_seat_opening != null) return error.ManagedPreparationStale;
+    const request = ManagedSeatLaunch.Request.take(&self.managed_seat_preparing, result.request) orelse
+        return error.ManagedPreparationStale;
+    defer request.release();
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const snapshot = try self.recheckManagedSeat(a, request);
+    const argv = try result.argv(a);
+
+    self.managed_seat_opening = request;
+    defer self.managed_seat_opening = null;
+    const terminal_id = try self.openManagedCliTab(snapshot.scope.source, argv, snapshot.scope.cwd);
+    return terminal_id;
+}
+
+/// Plans and native claim/receipt callbacks are main-thread only.
+pub fn isManagedCliTabThread() bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    const darwin = struct {
+        extern "c" fn pthread_main_np() c_int;
+    };
+    return darwin.pthread_main_np() == 1;
+}
+
+fn managedCliListener(self: *App) ?poltergeistpkg.Server.ListenerId {
+    const srv = if (self.poltergeist_server) |*server| server else return null;
+    return srv.managedListenerId();
+}
+
+/// Internal entry for a trusted planner with finalized direct CLI argv.
+/// The ordinary role launcher cannot supply a plan. A declined managed
+/// action never enters the ordinary new-tab, shell, or role-pending path.
+fn openManagedCliTab(
+    self: *App,
+    source_id: poltergeistpkg.Bus.Id,
+    argv: []const [:0]const u8,
+    cwd: []const u8,
+) !poltergeistpkg.Bus.Id {
+    if (!self.managedTabSubmissionOpen()) return error.ManagedTabUnavailable;
+    if (self.managed_cli_tab != null) return error.ManagedTabBusy;
+    const source = self.findSurfaceByID(source_id) orelse return error.UnknownTerminal;
+    if (self.isChatSurface(source_id)) return error.ManagedTabUnavailable;
+    const rt_app = self.poltergeist_rt_app orelse return error.NoRuntime;
+    const listener_id = self.managedCliListener() orelse return error.ManagedCliListenerUnavailable;
+    try termio.Exec.validateManagedDirect(argv);
+    if (std.mem.indexOfScalar(u8, cwd, 0) != null) return error.ManagedTabInvalidDirectory;
+    const directory = try poltergeistpkg.workdir.check(self.alloc, global.io(), cwd);
+    defer self.alloc.free(directory);
+
+    const deadline = self.poltergeistElapsedMs() +| 10_000;
+    var plan = try ManagedCliTab.init(self.alloc, listener_id, source_id, deadline, argv, directory);
+    defer plan.deinit();
+    self.managed_cli_tab = &plan;
+    defer self.managed_cli_tab = null;
+    errdefer if (plan.receipt()) |key| self.rollbackManagedCliTab(rt_app, plan.id, key);
+
+    const accepted = try rt_app.performAction(
+        .{ .surface = source },
+        .poltergeist_new_managed_tab,
+        .{ .plan_id = @intFromEnum(plan.id) },
+    );
+    if (!accepted) return error.ManagedTabRefused;
+    if (!self.managedTabSubmissionOpen()) return error.ManagedTabUnavailable;
+    const key = plan.receipt() orelse return error.ManagedTabNotCreated;
+    const created = self.managedTabSurface(key) orelse return error.ManagedTabNotCreated;
+    if (!plan.canCommit(
+        self.managedCliListener(),
+        self.poltergeistElapsedMs(),
+        self.findSurfaceByID(plan.source) != null,
+        created.managed_cli_key,
+    )) return error.ManagedTabInvalidPlan;
+    if (self.poltergeist_rt_app != rt_app) return error.ManagedTabInvalidPlan;
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    var staged: ?ManagedSeatStart = null;
+    if (self.managed_seat_opening) |request| {
+        const title = try poltergeistpkg.titles.seatName(arena.allocator(), request.scope.member, request.scope.task);
+        // These callbacks can reenter native UI. Never keep a Surface
+        // pointer across them, and stage against the scope after both.
+        _ = try created.performBindingAction(.{ .set_surface_title = title });
+        if (!self.managedTabSubmissionOpen()) return error.ManagedTabUnavailable;
+        const current = self.managedTabSurface(key) orelse return error.ManagedTabNotCreated;
+        _ = try current.performBindingAction(.{ .set_tab_title = title });
+        if (self.managedTabSurface(key) == null) return error.ManagedTabNotCreated;
+        staged = try self.stageManagedSeatStart(arena.allocator(), key, request, title);
+    }
+    if (!self.managedTabSubmissionOpen()) return error.ManagedTabUnavailable;
+    const target = self.managedTabSurface(key) orelse return error.ManagedTabNotCreated;
+    if (!plan.canCommit(
+        self.managedCliListener(),
+        self.poltergeistElapsedMs(),
+        self.findSurfaceByID(plan.source) != null,
+        target.managed_cli_key,
+    ) or self.poltergeist_rt_app != rt_app) return error.ManagedTabInvalidPlan;
+
+    var confirmation: ManagedTabConfirmation = .{
+        .gate = .{ .plan_id = plan.id, .key = key },
+        .rt_app = rt_app,
+        .seat = if (staged) |*start| start else null,
+    };
+    const native_accepted = native: {
+        self.managed_tab_confirmation = &confirmation;
+        defer self.managed_tab_confirmation = null;
+        break :native try rt_app.performAction(
+            .{ .surface = target },
+            .poltergeist_finish_managed_tab,
+            .{ .plan_id = @intFromEnum(plan.id), .commit = true },
+        );
+    };
+    if (!native_accepted or confirmation.gate.status != .accepted) return error.ManagedTabRefused;
+    const published = self.managedTabSurface(key) orelse return error.ManagedTabNotCreated;
+    published.commitManagedTab();
+    if (staged) |*start| self.noteManagedSeatStart(start);
+    return key.terminal_id;
+}
+
+const ManagedTabConfirmation = struct {
+    gate: ManagedCliTab.Confirmation,
+    rt_app: *apprt.runtime.App,
+    seat: ?*ManagedSeatStart,
+};
+
+/// Called by the embedded host after publication and its last native
+/// validation, while it still owns the rollback capability.
+pub fn confirmManagedCliTab(self: *App, surface: *Surface, raw_id: u64) bool {
+    if (!self.managedTabSubmissionOpen()) return false;
+    const confirmation = self.managed_tab_confirmation orelse return false;
+    const plan = self.managed_cli_tab orelse return false;
+    const key = surface.managed_cli_key orelse return false;
+    if (surface.app != self or surface.managed_tab_rollback.plan_id != raw_id or
+        plan.id != confirmation.gate.plan_id or self.managedTabSurface(key) != surface or
+        !confirmation.gate.claim(@enumFromInt(raw_id), key)) return false;
+    if (self.poltergeist_rt_app != confirmation.rt_app or !plan.canCommit(
+        self.managedCliListener(),
+        self.poltergeistElapsedMs(),
+        self.findSurfaceByID(plan.source) != null and !self.isChatSurface(plan.source),
+        key,
+    )) return false;
+
+    if (confirmation.seat) |staged| {
+        if (!staged.key.eql(key)) return false;
+        const request = self.managed_seat_opening orelse return false;
+        self.confirmManagedSeatStart(staged, request) catch |err| {
+            log.info("managed seat confirmation rejected err={}", .{err});
+            return false;
+        };
+    }
+    confirmation.gate.status = .accepted;
+    return true;
+}
+
+const ManagedSeatStart = struct {
+    key: ManagedLaunch.Key,
+    source: poltergeistpkg.Bus.Id,
+    role: []const u8,
+    title: []const u8,
+    cwd: []const u8,
+    seat: poltergeistpkg.Tasks.ManagedSeatReservation,
+    membership: poltergeistpkg.Chat.ManagedMemberReservation,
+    group_added: bool = false,
+};
+
+fn stageManagedSeatStart(
+    self: *App,
+    arena: Allocator,
+    key: ManagedLaunch.Key,
+    request: *const ManagedSeatLaunch.Request,
+    title: []const u8,
+) !ManagedSeatStart {
+    const current = try self.recheckManagedSeat(arena, request);
+    return .{
+        .key = key,
+        .source = current.scope.source,
+        .role = current.choice.key,
+        .title = title,
+        .cwd = current.scope.cwd,
+        .seat = try self.tasks.reserveManagedSeat(current.scope.task, current.scope.member, key.terminal_id, current.effective.lead),
+        .membership = try self.chat.reserveManagedMember(current.scope.group, key.terminal_id),
+    };
+}
+
+/// Runs entirely inside one App-thread FFI call. The only live mutations
+/// before the last fallible operation have a local, callback-free undo.
+fn confirmManagedSeatStart(self: *App, staged: *ManagedSeatStart, request: *const ManagedSeatLaunch.Request) !void {
+    var arena = std.heap.ArenaAllocator.init(self.alloc);
+    defer arena.deinit();
+    const current = try self.recheckManagedSeat(arena.allocator(), request);
+    const id = staged.key.terminal_id;
+    const previous = self.poltergeist.get(id) orelse return error.ManagedTabNotCreated;
+    if (self.personas.stateOf(id).key != null or self.personas.launcherOf(id) != null or self.personas.launchOf(id) != null or
+        self.launching.contains(id) or previous.opened_by_agent or previous.agent.hooks != .none)
+        return error.ManagedSeatUnavailable;
+    const ready = try self.tasks.prepareManagedSeatCommit(staged.seat, self.taskWallMs());
+    errdefer ready.discard(self.tasks.alloc);
+
+    // No ordinary App event can see these provisional records. All
+    // operations here act on the fresh exact terminal and do not call UI.
+    errdefer {
+        self.personas.forget(id);
+        _ = self.personas.launchers.remove(id);
+        _ = self.launching.remove(id);
+        if (self.poltergeist.entries.getPtr(id)) |entry| {
+            entry.agent = previous.agent;
+            entry.left = previous.left;
+            entry.wait_recheck = previous.wait_recheck;
+            entry.wait_identity_stale = previous.wait_identity_stale;
+            entry.opened_by_agent = previous.opened_by_agent;
+            entry.opened_by = previous.opened_by;
+        }
+    }
+    const now = self.poltergeistElapsedMs();
+    try self.personas.startRoleAs(id, staged.source, staged.role, current.choice.cli, now, current.effective);
+    try self.launching.put(self.alloc, id, .{
+        .deadline_ms = now +| poltergeistpkg.Bus.launch_agent_wait_ms,
+        .typed_at = .now(global.io(), .boot),
+    });
+    var event: poltergeistpkg.agent_event.Event = .none;
+    event.event = .hooks_expected;
+    event.cli = current.choice.cli;
+    event.detail = poltergeistpkg.agent_event.hooksExpectedDetail(true);
+    _ = try self.poltergeist.agentEvent(id, event, now);
+    try self.poltergeist.markOpenedByAgent(id, staged.source);
+
+    // Last fallible step. No callbacks or locks cross native publication.
+    staged.group_added = try self.chat.commitManagedMember(staged.membership, .{ .cwd = staged.cwd, .title = staged.title });
+    self.tasks.applyManagedSeatCommit(staged.seat, ready);
+}
+
+fn noteManagedSeatStart(self: *App, staged: *const ManagedSeatStart) void {
+    const id = staged.key.terminal_id;
+    const seat = staged.seat;
+    if (seat.previous_slot == .filled) self.logSeat(.left, seat.task, seat.alias, seat.previous_id);
+    self.logSeat(.joined, seat.task, seat.alias, id);
+    if (staged.group_added) self.noteJoined(staged.membership.group, id, .{ .cwd = staged.cwd, .title = staged.title });
+    self.wakePersonaWaits(id);
+    self.controlRoomTouch();
+    if (self.terminal_meta) |*metadata| metadata.role(id, self.poltergeistWallMs(), staged.role);
+}
+
+fn managedTabSurface(self: *App, key: ManagedLaunch.Key) ?*Surface {
+    const surface = self.findSurfaceByID(key.terminal_id) orelse return null;
+    const actual = surface.managed_cli_key orelse return null;
+    return if (actual.eql(key)) surface else null;
+}
+
+fn rollbackManagedCliTab(self: *App, rt_app: *apprt.runtime.App, plan_id: ManagedCliTab.Id, key: ManagedLaunch.Key) void {
+    self.retireManagedCli(key);
+    const created = self.managedTabSurface(key) orelse return;
+    if (created.managed_tab_rollback.plan_id != @intFromEnum(plan_id)) return;
+    // Publish before dispatch so an exact Swift observer can finish even
+    // when the synchronous callback is refused or cannot be delivered.
+    created.managed_tab_rollback.cancel(global.io());
+    const acknowledged = rt_app.performAction(
+        .{ .surface = created },
+        .poltergeist_finish_managed_tab,
+        .{ .plan_id = @intFromEnum(plan_id), .commit = false },
+    ) catch |err| {
+        log.err("managed tab rollback callback failed err={}", .{err});
+        return;
+    };
+    if (!acknowledged) log.err("managed tab rollback was refused", .{});
+}
+
+pub fn claimManagedCliTab(self: *App, raw_id: u64) !ManagedCliTab.Claim {
+    if (!self.managedTabSubmissionOpen() or raw_id == 0) return error.ManagedTabInvalidPlan;
+    const plan = self.managed_cli_tab orelse return error.ManagedTabInvalidPlan;
+    const id: ManagedCliTab.Id = @enumFromInt(raw_id);
+    const claim = plan.claim(id, self.managedCliListener(), self.poltergeistElapsedMs()) orelse
+        return error.ManagedTabInvalidPlan;
+    errdefer plan.fail(id);
+    if (self.findSurfaceByID(plan.source) == null) return error.ManagedTabInvalidPlan;
+    return claim;
+}
+
+pub fn failManagedCliTab(self: *App, raw_id: u64) void {
+    if (!isManagedCliTabThread()) return;
+    if (self.managed_cli_tab) |plan| plan.fail(@enumFromInt(raw_id));
+}
+
+pub fn recordManagedCliTab(self: *App, raw_id: u64, surface: *Surface) !void {
+    if (!isManagedCliTabThread()) return error.ManagedTabInvalidPlan;
+    const plan = self.managed_cli_tab orelse return error.ManagedTabInvalidPlan;
+    const key = surface.managed_cli_key orelse return error.ManagedTabNotCreated;
+    if (surface.app != self or !self.hasSurface(surface) or
+        key.terminal_id != surface.id or key.listener_id != plan.claimedListener()) return error.ManagedTabNotCreated;
+    if (!plan.recordSurface(@enumFromInt(raw_id), key)) return error.ManagedTabInvalidPlan;
+    surface.managed_tab_rollback.plan_id = raw_id;
+}
+
+const ManagedLaunch = poltergeistpkg.WebDebuggerLaunch;
+
+/// Called only for a native surface explicitly created by a managed CLI
+/// launcher. A configured terminal command does not enter this path.
+pub fn beginManagedCli(self: *App, terminal_id: poltergeistpkg.Bus.Id) !ManagedLaunch.Key {
+    const listener_id = self.managedCliListener() orelse return error.ManagedCliListenerUnavailable;
+    if (self.managed_cli_tab) |plan| {
+        if (!plan.canStart(
+            listener_id,
+            self.poltergeistElapsedMs(),
+            self.findSurfaceByID(plan.source) != null,
+        )) return error.ManagedTabInvalidPlan;
+    }
+    self.managed_cli_mutex.lockUncancelable(global.io());
+    defer self.managed_cli_mutex.unlock(global.io());
+    if (self.managed_cli_launches == null) self.managed_cli_launches = .init(self.alloc);
+    return self.managed_cli_launches.?.begin(listener_id, terminal_id);
+}
+
+/// Called by the Exec thread before installing any waiter/reaper. No app
+/// callbacks or server authorization happen here.
+pub fn attachManagedCliProcess(self: *App, key: ManagedLaunch.Key, child: *?ManagedLaunch.ProcessRef) bool {
+    self.managed_cli_mutex.lockUncancelable(global.io());
+    defer self.managed_cli_mutex.unlock(global.io());
+    const launches = if (self.managed_cli_launches) |*registry| registry else return false;
+    return launches.attach(key, child);
+}
+
+/// Called by the IO thread. A sticky flag and a UI wake replace a
+/// blocking mailbox send during shutdown.
+pub fn markManagedCliEnded(self: *App, key: ManagedLaunch.Key) bool {
+    self.managed_cli_mutex.lockUncancelable(global.io());
+    defer self.managed_cli_mutex.unlock(global.io());
+    const launches = if (self.managed_cli_launches) |*registry| registry else return false;
+    if (!launches.markEnded(key)) return false;
+    self.managed_cli_end_due.store(true, .release);
+    return true;
+}
+
+fn drainManagedSearchEnds(self: *App) void {
+    if (comptime !@hasDecl(apprt.Surface, "core")) return;
+    // Reporting cleared counts can reenter the native UI and mutate the
+    // surface list. Reacquire the next candidate after each callback.
+    while (true) {
+        const ended = for (self.surfaces.items) |surface| {
+            const core = surface.core();
+            if (core.managedSearchEnded()) break core;
+        } else return;
+        ended.finishEndedManagedSearch();
+    }
+}
+
+/// The trusted verifier returns evidence and IDs to the App thread after
+/// independently proving the CLI session. It must never carry a Server
+/// pointer across threads or turns. Resolve the current inline Server on
+/// the App thread, where registration and listener teardown are serialized.
+/// The App predecessor and any inactive Server cursor are separate.
+fn registerManagedCliEpoch(
+    self: *App,
+    key: ManagedLaunch.Key,
+    expected: ?poltergeistpkg.Server.SessionEpoch,
+    server_previous: ?poltergeistpkg.Server.SessionEpoch,
+) !?ManagedEpochRegistration {
+    if (expected != null and expected != server_previous) return null;
+    const srv = if (self.poltergeist_server) |*server| server else return null;
+    {
+        self.managed_cli_mutex.lockUncancelable(global.io());
+        defer self.managed_cli_mutex.unlock(global.io());
+        const launches = if (self.managed_cli_launches) |*registry| registry else return null;
+        if (!launches.expectsVerifiedEpoch(key, expected)) return null;
+    }
+    const epoch = (try srv.registerVerifiedSession(key.listener_id, key.terminal_id, server_previous)) orelse return null;
+    return self.finishManagedCliEpoch(srv, key, expected, epoch);
+}
+
+pub const ManagedEpochRegistration = union(enum) {
+    associated: poltergeistpkg.Server.SessionEpoch,
+    /// If revocation produced a cursor, a new verification of this launch
+    /// can try again with expected=null and server_previous=cursor.
+    revoked: ?poltergeistpkg.Server.SessionEpoch,
+};
+
+fn finishManagedCliEpoch(
+    self: *App,
+    srv: *poltergeistpkg.Server,
+    key: ManagedLaunch.Key,
+    expected: ?poltergeistpkg.Server.SessionEpoch,
+    epoch: poltergeistpkg.Server.SessionEpoch,
+) ManagedEpochRegistration {
+    const cleared_previous: ?poltergeistpkg.Server.SessionEpoch = cleared: {
+        self.managed_cli_mutex.lockUncancelable(global.io());
+        defer self.managed_cli_mutex.unlock(global.io());
+        const launches = if (self.managed_cli_launches) |*registry| registry else break :cleared null;
+        if (launches.associateVerifiedEpoch(key, expected, epoch)) return .{ .associated = epoch };
+        const previous = expected orelse break :cleared null;
+        break :cleared if (launches.clearVerifiedEpoch(key, previous)) previous else null;
+    };
+    // Never enter Server while holding managed_cli_mutex. The server's
+    // synchronous admission gate takes those locks in the other order.
+    const cursor = srv.invalidateVerifiedSession(key.listener_id, key.terminal_id, epoch);
+    if (cleared_previous) |previous| self.closeManagedWebEpoch(key, previous);
+    return .{ .revoked = cursor };
+}
+
+fn managedCliEpochLive(
+    ctx: *anyopaque,
+    listener_id: poltergeistpkg.Server.ListenerId,
+    terminal_id: poltergeistpkg.Bus.Id,
+    epoch: poltergeistpkg.Server.SessionEpoch,
+) bool {
+    const self: *App = @ptrCast(@alignCast(ctx));
+    self.managed_cli_mutex.lockUncancelable(global.io());
+    defer self.managed_cli_mutex.unlock(global.io());
+    const launches = if (self.managed_cli_launches) |*registry| registry else return false;
+    return launches.verifiedEpochLive(listener_id, terminal_id, epoch);
+}
+
+pub const ManagedCliSessionText = struct {
+    bytes: [96]u8 = @splat(0),
+    len: u8 = 0,
+
+    fn slice(self: *const ManagedCliSessionText) []const u8 {
+        return self.bytes[0..self.len];
+    }
+};
+
+/// Internal result from the trusted launcher/session verifier only. The
+/// independently authenticated incarnation increases across session changes
+/// of the same launch. An observation or hook string alone is not evidence.
+pub const VerifiedCliResult = struct {
+    key: ManagedLaunch.Key,
+    flow: poltergeistpkg.Server.AuthenticatedFlow,
+    deadline_ms: u64,
+    binding: ?ManagedLaunch.BoundSession = null,
+    evidence: ?struct {
+        session: ManagedCliSessionText,
+        incarnation: u64,
+        expected: ?poltergeistpkg.Server.SessionEpoch,
+        predecessor: ?poltergeistpkg.Server.SessionEpoch,
+    },
+};
+
+const ManagedCliSession = struct {
+    key: ManagedLaunch.Key,
+    session: ManagedCliSessionText = .{},
+    incarnation: u64 = 0,
+    epoch: ?poltergeistpkg.Server.SessionEpoch = null,
+    cursor: ?poltergeistpkg.Server.SessionEpoch = null,
+    binding: ?ManagedLaunch.BoundSession = null,
+};
+
+fn createManagedCliEvidence(self: *App, notification: VerifiedWebHostWake) !*ManagedCliEvidenceInbox {
+    if (!self.managedTabSubmissionOpen() or self.poltergeist_server != null or self.managed_cli_evidence != null)
+        return error.ManagedCliEvidenceUnavailable;
+    const inbox = try std.heap.page_allocator.create(ManagedCliEvidenceInbox);
+    errdefer std.heap.page_allocator.destroy(inbox);
+    const wake = try std.heap.page_allocator.create(VerifiedWebHostWake);
+    wake.* = notification;
+    inbox.* = .{ .wake = wake, .verify_mac_flows = notification.notify_cli_app != null };
+    self.managed_cli_evidence = inbox;
+    return inbox;
+}
+
+pub const ManagedCliEvidenceInbox = struct {
+    const Server = poltergeistpkg.Server;
+    const io_impl = std.Io.Threaded.global_single_threaded;
+    const Observation = struct {
+        flow: Server.AuthenticatedFlow,
+        registered: bool = false,
+        taken: bool = false,
+    };
+
+    refs: std.atomic.Value(usize) = .init(2),
+    gate: std.Io.Mutex = .init,
+    wake: *VerifiedWebHostWake,
+    closed: bool = false,
+    verify_mac_flows: bool = false,
+    mac_job: ?ManagedLaunch.BoundSession = null,
+    observations: BlockingQueue(Server.AuthenticatedFlow, 16) = .{},
+    results: BlockingQueue(VerifiedCliResult, 16) = .{},
+    outstanding: [Server.limit_max_connections]?Observation = @splat(null),
+
+    fn findObservation(self: *ManagedCliEvidenceInbox, flow: Server.AuthenticatedFlow) ?*?Observation {
+        for (&self.outstanding) |*slot| {
+            const saved = slot.* orelse continue;
+            if (saved.flow.identity().eql(flow.identity()))
+                return slot;
+        }
+        return null;
+    }
+
+    fn observe(ctx: *anyopaque, flow: Server.AuthenticatedFlow) bool {
+        const inbox: *ManagedCliEvidenceInbox = @ptrCast(@alignCast(ctx));
+        const io = io_impl.io();
+        inbox.gate.lockUncancelable(io);
+        defer inbox.gate.unlock(io);
+        if (inbox.closed) return false;
+        const vacant = for (&inbox.outstanding) |*slot| {
+            if (slot.* == null) break slot;
+        } else return false;
+        if (!inbox.verify_mac_flows and inbox.observations.push(io, flow, .{ .instant = {} }) == 0) return false;
+        vacant.* = .{ .flow = flow };
+        return true;
+    }
+
+    fn ready(ctx: *anyopaque, flow: Server.AuthenticatedFlow) void {
+        const inbox: *ManagedCliEvidenceInbox = @ptrCast(@alignCast(ctx));
+        const io = io_impl.io();
+        inbox.gate.lockUncancelable(io);
+        defer inbox.gate.unlock(io);
+        if (inbox.findObservation(flow)) |slot| {
+            slot.*.?.registered = true;
+        }
+    }
+
+    fn ended(ctx: *anyopaque, event: Server.AuthenticatedFlowEnd) void {
+        const inbox: *ManagedCliEvidenceInbox = @ptrCast(@alignCast(ctx));
+        const io = io_impl.io();
+        inbox.gate.lockUncancelable(io);
+        defer inbox.gate.unlock(io);
+        if (inbox.findObservation(.{
+            .listener_id = event.listener_id,
+            .id = event.id,
+            .terminal_id = event.terminal_id,
+            .peer = null,
+        })) |slot| slot.* = null;
+        // No per-event queue can lose the last EOF. The App scans only its
+        // committed epochs against the authoritative slots on the next tick.
+        if (!inbox.closed) inbox.wake.schedule(VerifiedWebHostWake.postMain);
+    }
+
+    pub fn clockMs() u64 {
+        const now: std.Io.Timestamp = .now(io_impl.io(), .awake);
+        return @intCast(@max(now.toMilliseconds(), 0));
+    }
+
+    pub fn takeObservation(self: *ManagedCliEvidenceInbox) ?Server.AuthenticatedFlow {
+        const io = io_impl.io();
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        // Rotate only the entries present at entry. A reserved but
+        // unpublished flow stays queued without starving ready entries.
+        for (0..self.observations.len) |_| {
+            const flow = self.observations.pop(io) orelse break;
+            const slot = self.findObservation(flow) orelse continue;
+            if (slot.*.?.registered) {
+                slot.*.?.taken = true;
+                return flow;
+            }
+            const pushed = self.observations.push(io, flow, .{ .instant = {} });
+            std.debug.assert(pushed != 0);
+        }
+        return null;
+    }
+
+    /// Can be polled during bounded verification without borrowing Server.
+    pub fn observationLive(self: *ManagedCliEvidenceInbox, flow: Server.AuthenticatedFlow) bool {
+        const io = io_impl.io();
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        const slot = self.findObservation(flow) orelse return false;
+        return !self.closed and slot.*.?.registered and slot.*.?.taken;
+    }
+
+    fn claimMacJob(self: *ManagedCliEvidenceInbox, binding: ManagedLaunch.BoundSession) ?Server.AuthenticatedFlow {
+        const io = io_impl.io();
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        if (self.closed or !self.verify_mac_flows or self.mac_job != null) return null;
+        for (&self.outstanding) |*slot| {
+            const observed = if (slot.*) |*value| value else continue;
+            if (!observed.flow.identity().eql(binding.flow) or !observed.registered or observed.taken) continue;
+            observed.taken = true;
+            self.mac_job = binding;
+            return observed.flow;
+        }
+        return null;
+    }
+
+    fn finishMacJob(self: *ManagedCliEvidenceInbox, flow: Server.AuthenticatedFlow) void {
+        const io = io_impl.io();
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        self.mac_job = null;
+        if (self.findObservation(flow)) |slot| slot.*.?.taken = false;
+    }
+
+    fn cancelMacBinding(self: *ManagedCliEvidenceInbox, binding: ManagedLaunch.BoundSession) void {
+        const io = io_impl.io();
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        const job = self.mac_job orelse return;
+        if (!job.eql(binding)) return;
+        for (&self.outstanding) |*slot| {
+            const observed = if (slot.*) |*value| value else continue;
+            if (observed.flow.identity().eql(job.flow)) observed.taken = false;
+        }
+    }
+
+    fn cancelMacLaunch(self: *ManagedCliEvidenceInbox, key: ManagedLaunch.Key) void {
+        const io = io_impl.io();
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        const job = self.mac_job orelse return;
+        if (!job.attestation.source.launch.eql(key)) return;
+        for (&self.outstanding) |*slot| {
+            const observed = slot.* orelse continue;
+            if (observed.flow.identity().eql(job.flow)) slot.* = null;
+        }
+    }
+
+    fn postVerifiedCliResult(self: *ManagedCliEvidenceInbox, result: VerifiedCliResult) bool {
+        if (result.evidence == null or clockMs() >= result.deadline_ms) return false;
+        const io = io_impl.io();
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        if (self.closed) return false;
+        if (self.verify_mac_flows) {
+            const job = self.mac_job orelse return false;
+            if (!job.eql(result.binding orelse return false)) return false;
+        }
+        const observation = self.findObservation(result.flow) orelse return false;
+        if (!observation.*.?.registered or !observation.*.?.taken) return false;
+        if (self.results.push(io, result, .{ .instant = {} }) == 0) return false;
+        observation.* = null;
+        self.wake.schedule(VerifiedWebHostWake.postMain);
+        return true;
+    }
+
+    fn takeResult(self: *ManagedCliEvidenceInbox) ?VerifiedCliResult {
+        const io = io_impl.io();
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        return self.results.pop(io);
+    }
+
+    fn scheduleRemaining(self: *ManagedCliEvidenceInbox) void {
+        const io = io_impl.io();
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        if (!self.closed and self.results.len != 0) self.wake.schedule(VerifiedWebHostWake.postMain);
+    }
+
+    fn close(self: *ManagedCliEvidenceInbox) void {
+        const io = io_impl.io();
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        if (self.closed) return;
+        self.closed = true;
+        self.outstanding = @splat(null);
+        self.wake.state.store(.closed, .release);
+        self.wake.release();
+        while (self.observations.pop(io)) |_| {}
+        while (self.results.pop(io)) |_| {}
+    }
+
+    pub fn release(self: *ManagedCliEvidenceInbox) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) std.heap.page_allocator.destroy(self);
+    }
+};
+
+const ManagedCodexSession = @import("poltergeist/ManagedCodexSession.zig");
+
+fn localManagedSource(source: ManagedCodexSession.Source) ManagedLaunch.Source {
+    return .{ .launch = source.launch, .pipe_id = @enumFromInt(@intFromEnum(source.pipe_id)) };
+}
+
+fn localManagedAttestation(attestation: ManagedCodexSession.Attestation) ManagedLaunch.SessionAttestation {
+    return .{
+        .source = localManagedSource(attestation.source),
+        .thread_id = .{ .bytes = attestation.thread_id.bytes, .len = attestation.thread_id.len },
+        .session_id = .{ .bytes = attestation.session_id.bytes, .len = attestation.session_id.len },
+        .incarnation = attestation.incarnation,
+    };
+}
+
+/// App-thread consumer for the native worker's opened event. The worker
+/// exclusively generates pipe IDs and remains responsible for reaping the
+/// child. App consumes the supplied process reference only on success.
+pub fn openManagedMacCliSource(
+    self: *App,
+    source: ManagedCodexSession.Source,
+    child: *?ManagedLaunch.ProcessRef,
+) bool {
+    if (!self.managedTabSubmissionOpen() or self.managedCliListener() != source.launch.listener_id) return false;
+    self.managed_cli_mutex.lockUncancelable(global.io());
+    defer self.managed_cli_mutex.unlock(global.io());
+    const launches = if (self.managed_cli_launches) |*registry| registry else return false;
+    return launches.openSource(localManagedSource(source), child);
+}
+
+/// Consume the private stdio owner's update on the App thread.
+pub fn applyManagedMacCliUpdate(self: *App, update: ManagedCodexSession.Update) bool {
+    return switch (update) {
+        .none => true,
+        .attest => |attestation| self.attestManagedMacCliSession(localManagedAttestation(attestation)),
+        .revoke => |attestation| self.revokeManagedMacCliSession(localManagedAttestation(attestation)),
+    };
+}
+
+/// A matching reply on private stdio establishes the thread/session tuple.
+fn attestManagedMacCliSession(self: *App, attestation: ManagedLaunch.SessionAttestation) bool {
+    if (!self.managedTabSubmissionOpen() or self.managedCliListener() != attestation.source.launch.listener_id)
+        return false;
+    const change = update: {
+        self.managed_cli_mutex.lockUncancelable(global.io());
+        defer self.managed_cli_mutex.unlock(global.io());
+        const launches = if (self.managed_cli_launches) |*registry| registry else return false;
+        break :update launches.attestSession(attestation) orelse return false;
+    };
+    self.finishManagedMacSessionChange(change);
+    return true;
+}
+
+fn revokeManagedMacCliSession(self: *App, attestation: ManagedLaunch.SessionAttestation) bool {
+    if (!isManagedCliTabThread() or self.managedCliListener() != attestation.source.launch.listener_id)
+        return false;
+    const change = update: {
+        self.managed_cli_mutex.lockUncancelable(global.io());
+        defer self.managed_cli_mutex.unlock(global.io());
+        const launches = if (self.managed_cli_launches) |*registry| registry else return false;
+        break :update launches.revokeSession(attestation) orelse return false;
+    };
+    self.finishManagedMacSessionChange(change);
+    return true;
+}
+
+/// Closes this pipe's authority permanently, even if EOF preceded its first
+/// attestation. The OS child still follows the normal managed-exit path.
+pub fn closeManagedMacCliSource(self: *App, native_source: ManagedCodexSession.Source) bool {
+    const source = localManagedSource(native_source);
+    if (!isManagedCliTabThread() or self.managedCliListener() != source.launch.listener_id)
+        return false;
+    const change = update: {
+        self.managed_cli_mutex.lockUncancelable(global.io());
+        defer self.managed_cli_mutex.unlock(global.io());
+        const launches = if (self.managed_cli_launches) |*registry| registry else return false;
+        break :update launches.closeSource(source) orelse return false;
+    };
+    self.finishManagedMacSessionChange(change);
+    return true;
+}
+
+fn finishManagedMacSessionChange(self: *App, change: ManagedLaunch.SessionChange) void {
+    const previous = change.previous orelse return;
+    if (self.managed_cli_evidence) |inbox| inbox.cancelMacBinding(previous);
+    const epoch = change.epoch orelse return;
+    const srv = if (self.poltergeist_server) |*server| server else return;
+    const key = previous.attestation.source.launch;
+    const cursor = srv.invalidateVerifiedSession(key.listener_id, key.terminal_id, epoch);
+    if (self.managed_cli_sessions.getPtr(key.terminal_id)) |current| {
+        if (current.epoch == epoch and current.binding != null and current.binding.?.eql(previous)) {
+            current.epoch = null;
+            current.cursor = cursor;
+        }
+    }
+    self.closeManagedBrowserEpoch(key, epoch);
+    self.closeManagedWebEpoch(key, epoch);
+}
+
+fn managedMacEvidenceTarget(self: *App, binding: ManagedLaunch.BoundSession) ?ManagedLaunch.MacEvidenceTarget {
+    self.managed_cli_mutex.lockUncancelable(global.io());
+    defer self.managed_cli_mutex.unlock(global.io());
+    const launches = if (self.managed_cli_launches) |*registry| registry else return null;
+    return launches.macEvidenceTarget(binding);
+}
+
+/// Native-only capability supplied by the owner of independent original
+/// stream evidence. Its worker must check the exact thread, session, Source
+/// and peer endpoint on this pinned socket. Authentication tokens, caller
+/// fields, PID/ancestry and code signing alone cannot supply this proof.
+/// The callback may inspect but never read, write or close the socket.
+/// It owns no App/Server pointers and must honor the absolute awake deadline.
+pub const ManagedMacMcpProof = struct {
+    context: *anyopaque,
+    retain: *const fn (*anyopaque) void,
+    release: *const fn (*anyopaque) void,
+    verify: *const fn (*anyopaque, c_int, ManagedLaunch.BoundSession, u64) bool,
+};
+
+const ManagedMacEvidenceJob = struct {
+    extern "c" fn polter_macos_verify_managed_cli(fd: c_int, pid: c_int, started: u64) bool;
+
+    fn run(
+        inbox: *ManagedCliEvidenceInbox,
+        fd: c_int,
+        target: ManagedLaunch.MacEvidenceTarget,
+        result: VerifiedCliResult,
+        proof: ManagedMacMcpProof,
+    ) void {
+        defer inbox.release();
+        defer inbox.finishMacJob(result.flow);
+        defer proof.release(proof.context);
+        defer _ = std.c.close(fd);
+        if (!inbox.observationLive(result.flow) or ManagedCliEvidenceInbox.clockMs() >= result.deadline_ms) return;
+        if (!polter_macos_verify_managed_cli(fd, target.pid, target.started)) return;
+        if (!inbox.observationLive(result.flow) or ManagedCliEvidenceInbox.clockMs() >= result.deadline_ms) return;
+        if (!proof.verify(proof.context, fd, result.binding.?, result.deadline_ms)) return;
+        _ = inbox.postVerifiedCliResult(result);
+    }
+};
+
+/// Called by trusted native launch code only after it can independently
+/// identify the specific original MCP connection. A late first attestation
+/// gets a fresh bounded verification on the still observed original flow.
+pub fn bindManagedMacCliFlow(
+    self: *App,
+    attestation: ManagedCodexSession.Attestation,
+    original_flow: poltergeistpkg.Server.ManagedMcpFlow,
+    proof: ManagedMacMcpProof,
+) bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    if (!self.managedTabSubmissionOpen()) return false;
+    const binding: ManagedLaunch.BoundSession = .{
+        .attestation = localManagedAttestation(attestation),
+        .flow = original_flow,
+    };
+    const srv = if (self.poltergeist_server) |*server| server else return false;
+    const inbox = self.managed_cli_evidence orelse return false;
+    const key = binding.attestation.source.launch;
+    if (binding.flow.listener_id != key.listener_id or binding.flow.terminal_id != key.terminal_id or
+        !srv.observedConnectionLive(binding.flow.listener_id, binding.flow.id, binding.flow.terminal_id, true))
+        return false;
+    const flow = inbox.claimMacJob(binding) orelse return false;
+    var started = false;
+    defer if (!started) inbox.finishMacJob(flow);
+    const fd = srv.duplicateObservedMacStream(flow) orelse return false;
+    defer {
+        if (!started) _ = std.c.close(fd);
+    }
+    const target = target: {
+        self.managed_cli_mutex.lockUncancelable(global.io());
+        defer self.managed_cli_mutex.unlock(global.io());
+        const launches = if (self.managed_cli_launches) |*registry| registry else return false;
+        if (!launches.selectOriginalFlow(binding)) return false;
+        break :target launches.macEvidenceTarget(binding) orelse return false;
+    };
+    const current = self.managed_cli_sessions.get(flow.terminal_id);
+    const result: VerifiedCliResult = .{
+        .key = key,
+        .flow = flow,
+        .deadline_ms = ManagedCliEvidenceInbox.clockMs() +| 1_000,
+        .binding = binding,
+        .evidence = .{
+            .session = .{ .bytes = binding.attestation.session_id.bytes, .len = binding.attestation.session_id.len },
+            .incarnation = binding.attestation.incarnation,
+            .expected = if (current) |entry| (if (entry.key.eql(key)) entry.epoch else null) else null,
+            .predecessor = if (current) |entry|
+                (if (entry.key.listener_id == flow.listener_id) entry.epoch orelse entry.cursor else null)
+            else
+                null,
+        },
+    };
+    proof.retain(proof.context);
+    _ = inbox.refs.fetchAdd(1, .monotonic);
+    const worker = std.Thread.spawn(.{}, ManagedMacEvidenceJob.run, .{ inbox, fd, target, result, proof }) catch {
+        inbox.release();
+        proof.release(proof.context);
+        return false;
+    };
+    started = true;
+    worker.detach();
+    return true;
+}
+
+fn sweepManagedCliEvidence(self: *App, srv: *poltergeistpkg.Server) void {
+    var sessions = self.managed_cli_sessions.valueIterator();
+    while (sessions.next()) |current| {
+        const epoch = current.epoch orelse continue;
+        if (!srv.observedSessionLive(current.key.listener_id, current.key.terminal_id, epoch))
+            self.revokeManagedCliEvidence(srv, current, epoch);
+    }
+}
+
+fn drainManagedCliEvidence(self: *App) void {
+    const inbox = self.managed_cli_evidence orelse return;
+    if (!self.managedTabSubmissionOpen()) return;
+    const srv = if (self.poltergeist_server) |*server| server else {
+        while (inbox.takeResult()) |_| {}
+        return;
+    };
+    self.sweepManagedCliEvidence(srv);
+    for (0..2) |_| {
+        const result = inbox.takeResult() orelse break;
+        _ = self.applyVerifiedCliResult(srv, result) catch false;
+    }
+    inbox.scheduleRemaining();
+}
+
+fn applyVerifiedCliResult(self: *App, srv: *poltergeistpkg.Server, result: VerifiedCliResult) !bool {
+    const proof = result.evidence orelse return false;
+    const key = result.key;
+    const flow = result.flow;
+    if (ManagedCliEvidenceInbox.clockMs() >= result.deadline_ms or proof.incarnation == 0 or
+        proof.session.len == 0 or proof.session.len > proof.session.bytes.len or
+        key.listener_id != flow.listener_id or key.terminal_id != flow.terminal_id or
+        !srv.observedConnectionLive(flow.listener_id, flow.id, flow.terminal_id, false)) return false;
+    if (result.binding) |binding| {
+        const target = self.managedMacEvidenceTarget(binding) orelse return false;
+        if (!target.key.eql(key) or !binding.flow.eql(flow.identity()) or
+            proof.incarnation != binding.attestation.incarnation or
+            !std.mem.eql(u8, proof.session.slice(), binding.attestation.session_id.slice())) return false;
+    } else if (!builtin.is_test) return false;
+    const session = self.poltergeist.agentOf(key.terminal_id).session_id.get() orelse return false;
+    if (!std.mem.eql(u8, session, proof.session.slice())) return false;
+
+    const slot = try self.managed_cli_sessions.getOrPut(self.alloc, key.terminal_id);
+    if (!slot.found_existing) slot.value_ptr.* = .{ .key = key };
+    const current = slot.value_ptr;
+    const same_launch = current.key.eql(key);
+    if (same_launch and proof.incarnation <= current.incarnation) {
+        // Only the legacy synthetic fixture can prove multiple flows for
+        // an epoch. Native authority is tied to a single original flow.
+        if (result.binding != null or !builtin.is_test) return false;
+        const epoch = current.epoch orelse return false;
+        if (proof.incarnation != current.incarnation or !std.mem.eql(u8, current.session.slice(), session) or
+            ManagedCliEvidenceInbox.clockMs() >= result.deadline_ms) return false;
+        return switch (srv.bindObservedSessionConnection(flow.listener_id, flow.id, flow.terminal_id, epoch)) {
+            .bound => true,
+            .rejected => false,
+            .no_live_epoch => lost: {
+                self.revokeManagedCliEvidence(srv, current, epoch);
+                break :lost false;
+            },
+        };
+    }
+    const previous = if (same_launch) current.epoch else null;
+    const predecessor: ?poltergeistpkg.Server.SessionEpoch = if (current.key.listener_id == key.listener_id)
+        current.epoch orelse current.cursor
+    else
+        null;
+    if (proof.expected != previous or proof.predecessor != predecessor or
+        !srv.observedConnectionLive(flow.listener_id, flow.id, flow.terminal_id, true)) return false;
+    const registration = (try self.registerManagedCliEpoch(key, previous, predecessor)) orelse return false;
+    const epoch = switch (registration) {
+        .associated => |verified| verified,
+        .revoked => |cursor| {
+            current.* = .{ .key = key, .incarnation = proof.incarnation, .cursor = cursor, .binding = result.binding };
+            return false;
+        },
+    };
+    var staged: ManagedCliSession = .{
+        .key = key,
+        .incarnation = proof.incarnation,
+        .session = proof.session,
+        .epoch = epoch,
+        .binding = result.binding,
+    };
+    if (previous) |old| self.closeManagedWebEpoch(key, old);
+    if (ManagedCliEvidenceInbox.clockMs() >= result.deadline_ms or
+        !srv.observedConnectionLive(flow.listener_id, flow.id, flow.terminal_id, false) or
+        !(if (result.binding) |native|
+            srv.bindVerifiedManagedMcpFlow(native.flow, epoch)
+        else
+            srv.bindVerifiedConnection(flow.listener_id, flow.id, flow.terminal_id, epoch)) or
+        !srv.observedSessionLive(key.listener_id, key.terminal_id, epoch))
+    {
+        self.revokeManagedCliEvidence(srv, &staged, epoch);
+        current.* = staged;
+        return false;
+    }
+    current.* = staged;
+    return true;
+}
+
+fn revokeManagedCliEvidence(self: *App, srv: *poltergeistpkg.Server, current: *ManagedCliSession, epoch: poltergeistpkg.Server.SessionEpoch) void {
+    if (current.epoch != epoch) return;
+    const key = current.key;
+    {
+        self.managed_cli_mutex.lockUncancelable(global.io());
+        defer self.managed_cli_mutex.unlock(global.io());
+        if (self.managed_cli_launches) |*launches| _ = launches.clearVerifiedEpoch(key, epoch);
+    }
+    current.epoch = null;
+    current.cursor = srv.invalidateVerifiedSession(key.listener_id, key.terminal_id, epoch);
+    if (current.binding != null) self.closeManagedBrowserEpoch(key, epoch);
+    self.closeManagedWebEpoch(key, epoch);
+}
+
+/// The App thread consumes the original key, even during listener teardown.
+pub fn retireManagedCli(self: *App, key: ManagedLaunch.Key) void {
+    if (self.managed_cli_evidence) |inbox| inbox.cancelMacLaunch(key);
+    const retired = retired: {
+        self.managed_cli_mutex.lockUncancelable(global.io());
+        defer self.managed_cli_mutex.unlock(global.io());
+        const launches = if (self.managed_cli_launches) |*registry| registry else return;
+        break :retired launches.retireAssociated(key) orelse return;
+    };
+    const epoch = retired.verified_epoch orelse return;
+    if (self.poltergeist_server) |*srv| {
+        const cursor = srv.invalidateVerifiedSession(key.listener_id, key.terminal_id, epoch);
+        if (self.managed_cli_evidence != null) {
+            if (self.managed_cli_sessions.getPtr(key.terminal_id)) |current| {
+                if (current.key.eql(key) and current.epoch == epoch) {
+                    current.epoch = null;
+                    current.cursor = cursor;
+                    if (current.binding != null) self.closeManagedBrowserEpoch(key, epoch);
+                }
+            }
+        }
+    }
+    self.closeManagedWebEpoch(key, epoch);
+}
+
+fn closeManagedBrowserEpoch(self: *App, key: ManagedLaunch.Key, epoch: poltergeistpkg.Server.SessionEpoch) void {
+    for ([_]DebugFlow.Kind{ .dom, .attach }) |kind| {
+        const consent = self.browserDebugSlot(kind).* orelse continue;
+        const selected = consent.selected orelse continue;
+        if (consent.flow.listener_id == key.listener_id and selected.terminal == key.terminal_id and
+            selected.session_generation == @intFromEnum(epoch)) self.closeBrowserDebugger(kind);
+    }
+}
+
+fn closeManagedWebEpoch(self: *App, key: ManagedLaunch.Key, epoch: poltergeistpkg.Server.SessionEpoch) void {
+    const request = if (self.web_debugger) |*r| r else return;
+    if (request.selected) |candidate| {
+        if (managedCandidateMatches(candidate, key, epoch)) self.closeWebDebugger();
+        return;
+    }
+    for (request.candidates) |candidate| {
+        if (!managedCandidateMatches(candidate, key, epoch)) continue;
+        self.closeWebDebugger();
+        return;
+    }
+}
+
+fn managedCandidateMatches(candidate: WebDebuggerRequest.Candidate, key: ManagedLaunch.Key, epoch: poltergeistpkg.Server.SessionEpoch) bool {
+    return candidate.snapshot.terminal == key.terminal_id and
+        candidate.snapshot.session_generation == @intFromEnum(epoch);
+}
+
+fn drainManagedClis(self: *App, only_ended: bool) void {
+    while (true) {
+        const key = next: {
+            self.managed_cli_mutex.lockUncancelable(global.io());
+            defer self.managed_cli_mutex.unlock(global.io());
+            const launches = if (self.managed_cli_launches) |*registry| registry else return;
+            const next_key = if (only_ended) launches.firstEndedKey() else launches.firstKey();
+            break :next next_key orelse return;
+        };
+        self.retireManagedCli(key);
+    }
+}
+
+/// Install the trusted native rendezvous before any listener workers exist.
+pub fn installMacWebHostVerifier(self: *App, verifier: poltergeistpkg.Server.WebHostVerifier) !void {
+    if (comptime builtin.os.tag != .macos) return error.UnsupportedWebHostTransport;
+    self.web_host_verifier_gate.lockUncancelable(global.io());
+    defer self.web_host_verifier_gate.unlock(global.io());
+    if (self.poltergeist_server != null or self.web_host_verifier != null or !self.managedTabSubmissionOpen())
+        return error.WebHostVerifierUnavailable;
+    verifier.retain(verifier.context);
+    self.web_host_verifier = verifier;
+}
+
+const MacWebControl = if (builtin.os.tag == .macos) @import("poltergeist/MacWebControl.zig") else void;
+
+fn prepareMacWebControl(self: *App) void {
+    if (comptime builtin.os.tag != .macos) return;
+    if (!self.mac_web_control_enabled.load(.acquire) or self.managed_cli_evidence == null) return;
+    if (self.retiring_mac_web_control) |control| {
+        if (!control.transportClosed()) return;
+        self.retiring_mac_web_control = null;
+        control.release();
+    }
+    self.web_host_verifier_gate.lockUncancelable(global.io());
+    defer self.web_host_verifier_gate.unlock(global.io());
+    if (self.web_host_verifier != null) return;
+    const control = (MacWebControl.create() catch return) orelse return;
+    self.web_host_verifier = control.verifier();
+    self.mac_web_control = control;
+}
+
+fn startMacWebControl(self: *App) void {
+    if (comptime builtin.os.tag != .macos) return;
+    const control = self.mac_web_control orelse return;
+    const server = if (self.poltergeist_server) |*srv| srv else return;
+    const listener = server.managedListenerId() orelse return;
+    control.start(listener, server.path) catch |err| {
+        control.stop();
+        log.warn("poltergeist: browser control unavailable err={}", .{err});
+    };
+}
+
+fn stopMacWebControl(self: *App) void {
+    if (comptime builtin.os.tag != .macos) return;
+    if (self.mac_web_control) |control| control.stop();
+}
+
+fn dropMacWebControl(self: *App) void {
+    if (comptime builtin.os.tag != .macos) return;
+    const control = self.mac_web_control orelse return;
+    self.stopMacWebControl();
+    self.web_host_verifier_gate.lockUncancelable(global.io());
+    const installed = self.web_host_verifier.?;
+    self.mac_web_control = null;
+    self.web_host_verifier = null;
+    self.web_host_verifier_gate.unlock(global.io());
+    // Transfer the App's reference until the serial transport worker has
+    // closed its Mach client. Swift may then explicitly unregister it.
+    std.debug.assert(installed.context == @as(*anyopaque, @ptrCast(control)));
+    std.debug.assert(self.retiring_mac_web_control == null);
+    self.retiring_mac_web_control = control;
+}
+
+pub fn webHostServiceEnabled(self: *App, enabled: bool) void {
+    if (comptime builtin.os.tag != .macos) return;
+    if (!isManagedCliTabThread()) return;
+    if (enabled and !self.managedTabSubmissionOpen()) return;
+    self.mac_web_control_enabled.store(enabled, .release);
+    if (!enabled) {
+        if (self.mac_web_control == null) return;
+        self.dropMacWebControl();
+        self.closeWebDebugger();
+        self.closeBrowserDebugger(.dom);
+        self.closeBrowserDebugger(.attach);
+        self.verified_web_host_opens.rejectPending(global.io());
+        self.controlRoomTouch();
+    } else {
+        if (self.mac_web_control) |control| {
+            if (!control.finished()) return;
+            self.dropMacWebControl();
+        }
+        self.prepareMacWebControl();
+        self.startMacWebControl();
+    }
+}
+
+pub fn webHostAgentPlistName() ?[*:0]const u8 {
+    if (comptime builtin.os.tag != .macos) return null;
+    return MacWebControl.releaseAgentName();
+}
+
+pub fn webHostServiceStopped(self: *App) bool {
+    if (comptime builtin.os.tag != .macos) return true;
+    if (!isManagedCliTabThread()) return false;
+    if (self.mac_web_control != null) return false;
+    if (self.retiring_mac_web_control) |control| {
+        if (!control.transportClosed()) return false;
+        self.retiring_mac_web_control = null;
+        control.release();
+    }
+    return true;
+}
+
+pub fn webHostOffer(self: *App, role: *u32) u64 {
+    if (comptime builtin.os.tag != .macos) return 0;
+    if (!self.managedTabSubmissionOpen()) return 0;
+    const control = self.mac_web_control orelse return 0;
+    const offer = control.offer() orelse return 0;
+    role.* = offer.role;
+    return offer.id;
+}
+
+pub fn webHostChoose(self: *App, offer: u64, accept: bool) bool {
+    if (comptime builtin.os.tag != .macos) return false;
+    if (!self.managedTabSubmissionOpen()) return false;
+    const control = self.mac_web_control orelse return false;
+    return control.choose(offer, accept);
+}
+
+fn admitMacWebHost(
+    ctx: *anyopaque,
+    offered: poltergeistpkg.Server.AcceptedWebHost,
+) poltergeistpkg.Server.WebHostAdmission {
+    const self: *App = @ptrCast(@alignCast(ctx));
+    // With no rendezvous installed, the legacy auth handshake still serves
+    // normal MCP and refuses web_host_open before it reaches the App.
+    const verifier = snapshot: {
+        self.web_host_verifier_gate.lockUncancelable(global.io());
+        defer self.web_host_verifier_gate.unlock(global.io());
+        const installed = self.web_host_verifier orelse return .ordinary;
+        installed.retain(installed.context);
+        break :snapshot installed;
+    };
+    defer verifier.release(verifier.context);
+    const admission = verifier.decide(offered);
+    if (admission == .verified and self.managed_cli_evidence == null) {
+        const hooks = admission.verified.hooks;
+        hooks.release(hooks.context);
+        return .reject;
+    }
+    return admission;
+}
+
 /// Open or close the agent socket to match the config.
-///
-/// Turning it off tears the socket down rather than leaving it listening,
-/// since the point of turning it off is that nothing should be able to
-/// reach in any more.
 fn syncPoltergeistServer(self: *App, want: bool, max_agents: u16) !void {
     if (!want) {
+        self.stopMacWebControl();
+        self.dropManagedSeatPreparation();
+        self.drainManagedClis(false);
+        self.closeWebDebugger();
+        self.closeBrowserDebugger(.dom);
+        self.closeBrowserDebugger(.attach);
         if (self.poltergeist_server) |*srv| {
             srv.deinit();
             self.poltergeist_server = null;
             log.info("poltergeist: agent socket closed", .{});
         }
+        self.dropMacWebControl();
+        // The old listener's workers have all left. Nothing from that
+        // generation can enqueue after this drain.
+        self.verified_web_host_opens.rejectPending(global.io());
+        self.managed_cli_sessions.clearRetainingCapacity();
         return;
     }
 
@@ -7536,11 +9201,30 @@ fn syncPoltergeistServer(self: *App, want: bool, max_agents: u16) !void {
     const path = try poltergeistpkg.Server.defaultPath(self.alloc, io, state_dir);
     defer self.alloc.free(path);
 
+    if (comptime builtin.os.tag == .macos) {
+        if (self.managed_cli_evidence == null) {
+            const inbox = self.createManagedCliEvidence(.{ .notify_cli_app = self }) catch |err| unavailable: {
+                log.warn("poltergeist: managed CLI evidence unavailable err={}", .{err});
+                break :unavailable null;
+            };
+            if (inbox) |ref| ref.release();
+        }
+    }
+
+    self.prepareMacWebControl();
+    errdefer self.dropMacWebControl();
     self.poltergeist_server = try .init(self.alloc, io, path, .{
         .ctx = self,
         .func = submitPoltergeistRequest,
+        .web_host_admission = if (comptime builtin.os.tag == .macos) admitMacWebHost else null,
+        .verified_web_host_event = submitVerifiedWebHostEvent,
         .full = poltergeistAgentsFull,
         .agent_gone = poltergeistAgentGone,
+        .verified_session_gate = .{ .ctx = self, .live = managedCliEpochLive },
+        .authenticated_flow_ctx = if (self.managed_cli_evidence) |inbox| @ptrCast(inbox) else null,
+        .authenticated_flow = if (self.managed_cli_evidence != null) ManagedCliEvidenceInbox.observe else null,
+        .authenticated_flow_end = if (self.managed_cli_evidence != null) ManagedCliEvidenceInbox.ended else null,
+        .authenticated_flow_ready = if (self.managed_cli_evidence != null) ManagedCliEvidenceInbox.ready else null,
     }, max_agents);
     errdefer {
         self.poltergeist_server.?.deinit();
@@ -7548,6 +9232,7 @@ fn syncPoltergeistServer(self: *App, want: bool, max_agents: u16) !void {
     }
 
     try self.poltergeist_server.?.start();
+    self.startMacWebControl();
     log.info("poltergeist: agent socket open at {s}", .{path});
 }
 
@@ -7641,6 +9326,270 @@ fn submitPoltergeistRequest(
     if (self.poltergeist_rt_app) |rt| rt.wakeup();
 }
 
+/// One tick hint per App, independent of all request and host lifetimes.
+const VerifiedWebHostWake = struct {
+    const Notify = *const fn () callconv(.c) void;
+    const Post = *const fn (*VerifiedWebHostWake) void;
+    const State = enum(u8) { idle, posted, closed };
+
+    notify_main: ?Notify = null,
+    // Only the main-queue trampoline may resolve the App. Close disarms
+    // delivery before releasing the App's own reference.
+    notify_cli_app: ?*App = null,
+    state: std.atomic.Value(State) = .init(.idle),
+    refs: std.atomic.Value(usize) = .init(1),
+
+    /// post only schedules delivery, never calls it inline. The owner
+    /// serializes posting with close using the queue gate.
+    fn schedule(self: *VerifiedWebHostWake, post: Post) void {
+        if (self.state.cmpxchgStrong(.idle, .posted, .acq_rel, .acquire) != null) return;
+        _ = self.refs.fetchAdd(1, .acq_rel);
+        post(self);
+    }
+
+    fn release(self: *VerifiedWebHostWake) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) std.heap.page_allocator.destroy(self);
+    }
+
+    fn postMain(self: *VerifiedWebHostWake) void {
+        if (comptime builtin.os.tag == .macos) {
+            const dispatch = @import("macos").dispatch.c;
+            dispatch.dispatch_async_f(dispatch.dispatch_get_main_queue(), self, &deliver);
+        } else unreachable;
+    }
+
+    fn postRetryMain(self: *VerifiedWebHostWake) void {
+        if (comptime builtin.os.tag == .macos) {
+            const dispatch = @import("macos").dispatch.c;
+            // A persistent ordinary mailbox failure must not spin the
+            // main queue. Keep at most one delayed hint outstanding.
+            const when = dispatch.dispatch_time(dispatch.DISPATCH_TIME_NOW, 250 * std.time.ns_per_ms);
+            dispatch.dispatch_after_f(when, dispatch.dispatch_get_main_queue(), self, &deliver);
+        } else unreachable;
+    }
+
+    fn deliver(raw: ?*anyopaque) callconv(.c) void {
+        const self: *VerifiedWebHostWake = @ptrCast(@alignCast(raw.?));
+        defer self.release();
+        // Clear before asking the host to tick. An offer during consumption
+        // can then post the next hint. A closed hint never resolves a host.
+        if (self.state.cmpxchgStrong(.posted, .idle, .acq_rel, .acquire) != null) return;
+        if (self.notify_main) |notify| notify();
+        if (self.notify_cli_app) |app| {
+            if (app.poltergeist_rt_app) |rt| rt.wakeup();
+        }
+    }
+};
+
+const VerifiedWebHostOpenQueue = struct {
+    const Event = poltergeistpkg.Server.VerifiedWebHostEvent;
+    const per_tick = 2;
+
+    // Keep a stalled consent UI from displacing ordinary MCP requests.
+    events: BlockingQueue(Event, 8) = .{},
+    gate: std.Io.Mutex = .init,
+    closed: bool = false,
+    wake: ?*VerifiedWebHostWake = null,
+
+    fn offer(
+        self: *VerifiedWebHostOpenQueue,
+        io: std.Io,
+        event: Event,
+        notify_main: ?VerifiedWebHostWake.Notify,
+        notify_app: *App,
+        post: VerifiedWebHostWake.Post,
+    ) bool {
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        if (self.closed or (notify_main == null and !notify_app.mac_web_control_enabled.load(.acquire))) return false;
+        const wake = self.wake orelse create: {
+            const fresh = std.heap.page_allocator.create(VerifiedWebHostWake) catch return false;
+            fresh.* = .{ .notify_main = notify_main, .notify_cli_app = if (notify_main == null) notify_app else null };
+            self.wake = fresh;
+            break :create fresh;
+        };
+        if (wake.notify_main != notify_main or self.events.push(io, event, .{ .instant = {} }) == 0) return false;
+        wake.schedule(post);
+        return true;
+    }
+
+    fn pop(self: *VerifiedWebHostOpenQueue, io: std.Io) ?Event {
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        return self.events.pop(io);
+    }
+
+    fn drain(
+        self: *VerifiedWebHostOpenQueue,
+        io: std.Io,
+        ctx: anytype,
+        comptime handle: fn (@TypeOf(ctx), Event) void,
+        post: VerifiedWebHostWake.Post,
+    ) void {
+        for (0..per_tick) |_| {
+            const event = self.pop(io) orelse break;
+            handle(ctx, event);
+        }
+        self.scheduleRemaining(io, post);
+    }
+
+    fn scheduleRemaining(self: *VerifiedWebHostOpenQueue, io: std.Io, post: VerifiedWebHostWake.Post) void {
+        self.gate.lockUncancelable(io);
+        defer self.gate.unlock(io);
+        // All producers and pops pass through gate. If the queue is empty,
+        // the next producer schedules. Otherwise the remainder gets a hint.
+        if (!self.closed and self.events.len != 0) self.wake.?.schedule(post);
+    }
+
+    fn afterMailboxDrain(
+        self: *VerifiedWebHostOpenQueue,
+        io: std.Io,
+        result: anyerror!void,
+        post_retry: VerifiedWebHostWake.Post,
+    ) anyerror!void {
+        result catch |err| {
+            self.scheduleRemaining(io, post_retry);
+            return err;
+        };
+    }
+
+    fn rejectPending(self: *VerifiedWebHostOpenQueue, io: std.Io) void {
+        while (self.pop(io)) |event| event.reject();
+    }
+
+    fn close(self: *VerifiedWebHostOpenQueue, io: std.Io) void {
+        self.gate.lockUncancelable(io);
+        self.closed = true;
+        const wake = self.wake;
+        self.wake = null;
+        if (wake) |hint| hint.state.store(.closed, .release);
+        self.gate.unlock(io);
+        if (wake) |hint| hint.release();
+        self.rejectPending(io);
+    }
+};
+
+fn closeVerifiedWebHostOpens(self: *App) void {
+    self.verified_web_host_opens.close(global.io());
+}
+
+/// Takes the event reference, either transferring it into the queue or
+/// retiring the original stream and releasing it before returning.
+fn offerVerifiedWebHostEvent(
+    self: *App,
+    event: poltergeistpkg.Server.VerifiedWebHostEvent,
+    post: VerifiedWebHostWake.Post,
+) bool {
+    if (comptime builtin.os.tag == .macos) {
+        if (event == .debug) {
+            if (self.verified_web_host_opens.offer(global.io(), event, event.debug.notify_main, self, post)) return true;
+        } else if (event.mailbox().?.hooks) |hooks| {
+            const flow = event.mailbox().?;
+            const HostMailbox = poltergeistpkg.Server.VerifiedWebHostMailbox;
+            const valid = switch (event) {
+                .open => HostMailbox.clock(flow) < flow.approval_deadline_ms and HostMailbox.live(flow),
+                .command => |command| command.live(),
+                // A retired flow can still notify App to clear its count.
+                .eof => true,
+                .debug => unreachable,
+            };
+            if (valid and self.verified_web_host_opens.offer(global.io(), event, hooks.notify_main, self, post)) return true;
+        }
+    }
+    event.reject();
+    return false;
+}
+
+fn submitVerifiedWebHostEvent(ctx: *anyopaque, event: poltergeistpkg.Server.VerifiedWebHostEvent) bool {
+    const self: *App = @ptrCast(@alignCast(ctx));
+    return self.offerVerifiedWebHostEvent(event, VerifiedWebHostWake.postMain);
+}
+
+fn drainVerifiedWebHostOpens(self: *App, post: VerifiedWebHostWake.Post) void {
+    const Handle = struct {
+        fn handle(app: *App, event: poltergeistpkg.Server.VerifiedWebHostEvent) void {
+            app.handleVerifiedWebHostEvent(event);
+        }
+    };
+    self.verified_web_host_opens.drain(global.io(), self, Handle.handle, post);
+}
+
+fn handleVerifiedWebHostEvent(self: *App, event: poltergeistpkg.Server.VerifiedWebHostEvent) void {
+    switch (event) {
+        .open => |open| self.handleVerifiedWebHostOpen(open, poltergeistpkg.Server.VerifiedWebHostMailbox.clock(open.mailbox)),
+        .command => |command| {
+            defer command.release();
+            command.complete(self.handleVerifiedWebHostCommand(command));
+        },
+        .eof => |eof| {
+            defer eof.flow.release();
+            if (self.ownsVerifiedWebHostScope(eof.flow, eof.scope)) self.webDebuggerDisconnected(eof.scope);
+        },
+        .debug => |flow| {
+            defer flow.release();
+            self.handleBrowserDebuggerEvent(flow);
+        },
+    }
+}
+
+fn ownsVerifiedWebHostScope(
+    self: *App,
+    flow: *poltergeistpkg.Server.VerifiedWebHostMailbox,
+    scope: poltergeistpkg.WebDebuggerPairing.Scope,
+) bool {
+    const request = if (self.web_debugger) |*current| current else return false;
+    return self.managedCliListener() == flow.listener_id and
+        request.mailbox == @as(*anyopaque, flow) and
+        poltergeistpkg.WebDebuggerPairing.sameScope(request.scope(), scope);
+}
+
+fn handleVerifiedWebHostCommand(self: *App, command: *const poltergeistpkg.Server.VerifiedWebHostCommand) bool {
+    if (!self.ownsVerifiedWebHostScope(command.flow, command.scope) or !command.live()) return false;
+    const accepted = switch (command.operation) {
+        .redeem => |ticket| self.webDebuggerRedeem(command.scope, ticket),
+        .publish => |count| self.webDebuggerPublish(command.scope, count.sequence, count.count),
+        .stop => stop: {
+            const id = self.web_debugger.?.id;
+            if (self.webDebuggerStatus(id) != .active or !command.prepareStopAck()) break :stop false;
+            // The mailbox gate permits only the fixed ACK after revocation.
+            break :stop self.webDebuggerRevoke(id);
+        },
+    };
+    if (!command.live()) {
+        command.flow.retire();
+        if (self.ownsVerifiedWebHostScope(command.flow, command.scope)) self.webDebuggerDisconnected(command.scope);
+        return false;
+    }
+    return accepted;
+}
+
+fn handleVerifiedWebHostOpen(self: *App, event: poltergeistpkg.Server.VerifiedWebHostOpen, now: u64) void {
+    const HostMailbox = poltergeistpkg.Server.VerifiedWebHostMailbox;
+    const mailbox = event.mailbox;
+    var accepted = false;
+    defer if (accepted) mailbox.release() else event.reject();
+
+    if (event.document_len == 0 or event.document_len > event.document.len or mailbox.hooks == null or
+        self.managedCliListener() != mailbox.listener_id or now >= mailbox.approval_deadline_ms or
+        !HostMailbox.live(mailbox)) return;
+
+    const matched = self.webDebuggerOpenVerified(.{
+        .listener = mailbox.listener_id,
+        .connection = mailbox.connection_id,
+        .deadline_ms = mailbox.approval_deadline_ms,
+        .mailbox = mailbox,
+        .clock = HostMailbox.clock,
+        .live = HostMailbox.live,
+        .claim = HostMailbox.claim,
+        .enqueue = HostMailbox.enqueue,
+        .revoke_send = HostMailbox.revokeSend,
+        .cancel = HostMailbox.cancel,
+        .sessionEpoch = HostMailbox.sessionEpoch,
+        .managed_cli_epochs = mailbox.hooks.?.session_epoch == null,
+    }, event.document[0..event.document_len]) catch return;
+    accepted = matched != null;
+}
+
 /// Take a plugin's failure off its own thread and give it to the app.
 ///
 /// Called from a resident's thread (`Resident.Alert`), so it does exactly
@@ -7728,6 +9677,11 @@ fn poltergeistRequest(self: *App, pending: *poltergeistpkg.Server.Pending) void 
     // what lets the connection thread's frame go away safely even if
     // shutdown answered the request before we got to it.
     defer pending.release();
+
+    if (pending.request == .domSummary or pending.request == .web_debug) {
+        self.submitBrowserDebug(if (pending.request == .web_debug) .attach else .dom, pending);
+        return;
+    }
 
     // A hook queued before Surface.deinit must not re-register a destroyed
     // terminal, or tell its old launcher about a now nonexistent worker.
@@ -10181,6 +12135,215 @@ fn answerStartupQuestions(self: *App, now_ms: u64) void {
     }
 }
 
+/// Pure eligibility check for plugin-declared runtime approval auto-answers.
+///
+/// Requires ALL four:
+///   * terminal is a supervisor (`Bus.isSupervisor`),
+///   * launch recorded effective auto-approval (`Bus.Agent.auto_approve`,
+///     never re-read from the role library and false for worker/seat/opaque
+///     launcher/explicit restricted approval or sandbox),
+///   * agent is present,
+///   * agent currently signals `awaiting_approval` (hook or declared title).
+fn approvalAutoEligible(
+    is_supervisor: bool,
+    launch_auto_approve: bool,
+    agent_present: bool,
+    awaiting_approval_signal: bool,
+) bool {
+    return is_supervisor and launch_auto_approve and agent_present and awaiting_approval_signal;
+}
+
+fn approvalAwaitingSignal(agent: *const poltergeistpkg.Bus.Agent) bool {
+    // Only a live hook `awaiting_approval` state is trusted; process-controlled
+    // terminal titles never authorize auto-pressing on their own.
+    return agent.hooks == .live and agent.state == .awaiting_approval;
+}
+
+fn approvalSessionHash(agent: *const poltergeistpkg.Bus.Agent) ?u64 {
+    const sid = agent.session_id.get() orelse return null;
+    if (sid.len == 0) return null;
+    return std.hash.Wyhash.hash(0x3798, sid);
+}
+
+/// Record the first known session for `id` (keeping any existing claim) and
+/// drop an approval claim only when moving from one known session to another.
+/// Fails with `error.OutOfMemory` if the session cannot be recorded, so the
+/// caller fails closed without pressing a key.
+fn reconcileApprovalSession(
+    alloc: Allocator,
+    answers: *poltergeistpkg.StartupAnswers,
+    sessions: *std.AutoHashMapUnmanaged(poltergeistpkg.Bus.Id, u64),
+    id: poltergeistpkg.Bus.Id,
+    sess_hash: ?u64,
+) Allocator.Error!void {
+    const s = sess_hash orelse return;
+    if (sessions.get(id)) |prev| {
+        if (prev != s) {
+            answers.forget(id);
+            _ = sessions.remove(id);
+            try sessions.put(alloc, id, s);
+        }
+        return;
+    }
+    try sessions.put(alloc, id, s);
+}
+
+/// One tick of the runtime approval state machine.
+///
+/// Called directly by `answerApprovalPrompts` and by unit tests so transient
+/// ineligibility (`poll(..., false)`) is verified by behavior rather than
+/// source inspection.
+fn considerApprovalTick(
+    answers: *poltergeistpkg.StartupAnswers,
+    sessions: *std.AutoHashMapUnmanaged(poltergeistpkg.Bus.Id, u64),
+    id: poltergeistpkg.Bus.Id,
+    eligible: bool,
+    question: ?[]const u8,
+    now_ms: u64,
+    perm: poltergeistpkg.Bus.Answer,
+    child_exited: bool,
+    person_typing: bool,
+) !poltergeistpkg.StartupAnswers.Considered {
+    if (eligible) {
+        return answers.consider(id, question, now_ms, perm, child_exited, person_typing);
+    }
+    const v_held = try answers.poll(id, question, now_ms, false);
+    if (answers.claimOf(id) == null) _ = sessions.remove(id);
+    return .{ .gate = .wait, .verdict = v_held };
+}
+
+fn approvalAutoAllowed(self: *App, id: poltergeistpkg.Bus.Id, agent: *const poltergeistpkg.Bus.Agent) bool {
+    return approvalAutoEligible(
+        self.poltergeist.isSupervisor(id),
+        agent.auto_approve,
+        self.agentPresent(id),
+        approvalAwaitingSignal(agent),
+    );
+}
+
+/// Answer runtime approval prompts declared by a CLI plugin's
+/// `screen_says.auto_answers` for supervisors with launch-time effective
+/// `auto_approve`.
+///
+/// Claims are keyed by a whitespace-normalized content fingerprint of the
+/// matched box (so consecutive distinct prompts under the same rule are each
+/// answered once; identical-text back-to-back prompts wait for
+/// `gone_ticks_to_forget` looks without the box) and are **not** forgotten on
+/// transient ineligibility -- only on box disappearance, a change between two
+/// known sessions, or terminal close.
+fn answerApprovalPrompts(self: *App, now_ms: u64) void {
+    for (self.surfaces.items) |v| {
+        const surface: *Surface = v.core();
+        const id = surface.id;
+        if (self.isChatSurface(id)) continue;
+
+        const agent = self.poltergeist.agentOf(id);
+        const sess_hash = approvalSessionHash(agent);
+        reconcileApprovalSession(self.alloc, &self.approval_answers, &self.approval_sessions, id, sess_hash) catch |err| {
+            log.warn("poltergeist: could not record session for approval prompt on 0x{x}, so nothing was pressed err={}", .{ id, err });
+            continue;
+        };
+
+        const eligible = self.approvalAutoAllowed(id, agent);
+        const has_claim = self.approval_answers.claimOf(id) != null;
+        if (!eligible and !has_claim) continue;
+
+        const cli = if (self.personas.launchOf(id)) |l| l.choice.cli else agent.cli.get() orelse continue;
+        self.ensurePlugins();
+        if (poltergeistpkg.Plugin.autoAnswersFor(self.poltergeist_says, cli) == null) continue;
+
+        const screen = poltergeistReadActive(self, self.alloc, id, 0) catch |err| {
+            log.debug("poltergeist: could not read active screen for approval auto-answer id={x} err={}", .{ id, err });
+            continue;
+        };
+        defer self.alloc.free(screen);
+        const hit = approvalAutoMatchOnScreen(self.poltergeist_says, cli, screen);
+        const question: ?[]const u8 = if (hit) |*m| m.fingerprint[0..] else null;
+
+        const perm = self.poltergeist.answer(id);
+        const decided = considerApprovalTick(
+            &self.approval_answers,
+            &self.approval_sessions,
+            id,
+            eligible,
+            question,
+            now_ms,
+            perm,
+            surface.child_exited,
+            surface.personTyping(),
+        ) catch |err| {
+            log.warn("poltergeist: could not record the approval prompt of 0x{x}, so nothing was pressed err={}", .{ id, err });
+            continue;
+        };
+
+        if (question == null and self.approval_answers.claimOf(id) == null) {
+            _ = self.approval_sessions.remove(id);
+        }
+        switch (decided.gate) {
+            .press => {},
+            .leave_it => if (hit != null) log.info(
+                "poltergeist: the approval prompt on 0x{x} is not pressed: permission={s} child_exited={} -- left for the person",
+                .{ id, perm.word(), surface.child_exited },
+            ),
+            .wait => if (hit != null and eligible) log.info(
+                "poltergeist: somebody is at 0x{x} just now, so its approval prompt was left alone this time",
+                .{id},
+            ),
+        }
+        switch (decided.verdict) {
+            .wait => continue,
+            .gave_up => {
+                log.warn(
+                    "poltergeist: the approval prompt on 0x{x} took none of the {d} keys its CLI's plugin declares; nothing more will be pressed at it",
+                    .{ id, poltergeistpkg.StartupAnswers.max_tries },
+                );
+                continue;
+            },
+            .answer => {},
+        }
+
+        const m = hit orelse continue;
+        // Fail-closed on OOM: if we cannot persist the session id for cleanup,
+        // do not press a key.
+        if (sess_hash) |s| {
+            self.approval_sessions.put(self.alloc, id, s) catch |err| {
+                self.approval_answers.failed(id);
+                log.warn("poltergeist: could not record session for approval prompt on 0x{x}, so nothing was pressed err={}", .{ id, err });
+                continue;
+            };
+        }
+        pressDeclaredKeys(
+            &self.approval_answers,
+            id,
+            m.answer.keys,
+            m.answer.description,
+            "approval prompt",
+            SurfaceStartupPresser{ .surface = surface },
+        );
+    }
+}
+
+fn approvalAutoMatchOnScreen(
+    manifests: []const poltergeistpkg.Plugin.Manifest,
+    cli: []const u8,
+    screen: []const u8,
+) ?poltergeistpkg.Plugin.ScreenSays.AutoAnswerMatch {
+    return poltergeistpkg.Plugin.approvalAutoMatchFor(
+        manifests,
+        cli,
+        scrollback.sinceRestored(screen, scrollback.boundaryWording()),
+    );
+}
+
+fn approvalAutoAskOnScreen(
+    manifests: []const poltergeistpkg.Plugin.Manifest,
+    cli: []const u8,
+    screen: []const u8,
+) ?poltergeistpkg.Plugin.ScreenSays.AutoAnswer {
+    const m = approvalAutoMatchOnScreen(manifests, cli, screen) orelse return null;
+    return m.answer;
+}
+
 /// `pressStartupKeys`'s press, at the terminal the question is on.
 const SurfaceStartupPresser = struct {
     surface: *Surface,
@@ -10212,16 +12375,27 @@ fn pressStartupKeys(
     a: poltergeistpkg.Plugin.StartupSays.Answer,
     press: anytype,
 ) void {
-    for (a.keys, 0..) |k, i| {
+    pressDeclaredKeys(answers, id, a.keys, a.description, "startup question", press);
+}
+
+fn pressDeclaredKeys(
+    answers: *poltergeistpkg.StartupAnswers,
+    id: poltergeistpkg.Bus.Id,
+    key_list: []const []const u8,
+    description: []const u8,
+    kind: []const u8,
+    press: anytype,
+) void {
+    for (key_list, 0..) |k, i| {
         const outcome = press.press(k) catch |err| {
             if (i == 0) {
                 answers.failed(id);
-                log.warn("poltergeist: could not press {s} at the startup question on 0x{x} err={}", .{ k, id, err });
+                log.warn("poltergeist: could not press {s} at the {s} on 0x{x} err={}", .{ k, kind, id, err });
             } else {
                 answers.sent(id);
                 log.warn(
-                    "poltergeist: {s} reached the startup question on 0x{x} but {s} did not, err={}; the box may still be showing and the rest is the person's",
-                    .{ a.keys[0], id, k, err },
+                    "poltergeist: {s} reached the {s} on 0x{x} but {s} did not, err={}; the box may still be showing and the rest is the person's",
+                    .{ key_list[0], kind, id, k, err },
                 );
             }
             return;
@@ -10234,17 +12408,17 @@ fn pressStartupKeys(
         if (outcome != .written) {
             if (i == 0) {
                 answers.failed(id);
-                log.warn("poltergeist: {s} did not reach the program at the startup question on 0x{x} outcome={s}", .{ k, id, @tagName(outcome) });
+                log.warn("poltergeist: {s} did not reach the program at the {s} on 0x{x} outcome={s}", .{ k, kind, id, @tagName(outcome) });
             } else {
                 answers.sent(id);
                 log.warn(
-                    "poltergeist: {s} reached the startup question on 0x{x} but {s} did not, outcome={s}; the box may still be showing and the rest is the person's",
-                    .{ a.keys[0], id, k, @tagName(outcome) },
+                    "poltergeist: {s} reached the {s} on 0x{x} but {s} did not, outcome={s}; the box may still be showing and the rest is the person's",
+                    .{ key_list[0], kind, id, k, @tagName(outcome) },
                 );
             }
             return;
         }
-        log.info("poltergeist: pressed {s} at the startup question on 0x{x} ({d}/{d}): {s}", .{ k, id, i + 1, a.keys.len, a.description });
+        log.info("poltergeist: pressed {s} at the {s} on 0x{x} ({d}/{d}): {s}", .{ k, kind, id, i + 1, key_list.len, description });
     }
     // Every key reached the program: the question is Polter's no more,
     // whatever its box goes on drawing.
@@ -10972,6 +13146,7 @@ test "the worker pane passed over is the oldest in the tab, with its reason (#14
 /// for a terminal the runtime had not made yet, this is it, and an agent
 /// opened it (`Bus.Entry.opened_by_agent`, #989).
 pub fn claimAgentOpened(self: *App, surface: *Surface) void {
+    if (surface.managed_cli_key != null) return;
     const pending = self.poltergeist_agent_open orelse return;
     self.poltergeist_agent_open = null;
     defer if (pending.title) |t| self.alloc.free(t);
@@ -11366,10 +13541,746 @@ pub fn removeChatSurface(self: *App, id: poltergeistpkg.Bus.Id) void {
     }
 }
 
+pub const WebDebuggerCandidate = struct {
+    candidate_id: u64,
+    task: poltergeistpkg.Tasks.TaskId,
+    seat: []const u8,
+    terminal: poltergeistpkg.Bus.Id,
+    session_generation: u64,
+    dispatch_generation: u64,
+};
+
+pub const WebDebuggerPending = struct {
+    request_id: u64,
+    candidates: []const WebDebuggerCandidate,
+    scope: ?@import("poltergeist/WebAttach.zig").Scope = null,
+};
+
+const DebugFlow = poltergeistpkg.Server.DebugFlow;
+const BrowserDebugConsent = struct {
+    flow: *DebugFlow,
+    arena: std.heap.ArenaAllocator,
+    candidates: []const WebDebuggerCandidate = &.{},
+    selected: ?WebDebuggerCandidate = null,
+
+    fn id(self: BrowserDebugConsent) u64 {
+        return @intFromEnum(self.flow.connection_id);
+    }
+};
+
+fn browserDebugDenied(kind: DebugFlow.Kind) poltergeistpkg.wire.Response {
+    return .{ .failed = switch (kind) {
+        .dom => .{ .code = "DomUnauthorized", .message = "Approve a DOM summary for this task session in Polter" },
+        .attach => .{ .code = "AttachUnauthorized", .message = "Approve the requested browser permission for this task session in Polter" },
+    } };
+}
+
+fn verifiedBrowserEpoch(self: *App, listener: poltergeistpkg.Server.ListenerId, terminal_id: u64, session: []const u8) ?poltergeistpkg.Server.SessionEpoch {
+    const srv = if (self.poltergeist_server) |*server| server else return null;
+    const record = self.managed_cli_sessions.get(terminal_id) orelse return null;
+    const epoch = record.epoch orelse return null;
+    if (record.key.listener_id != listener or !std.mem.eql(u8, record.session.slice(), session) or
+        !managedCliEpochLive(self, listener, terminal_id, epoch) or
+        !srv.observedSessionLive(listener, terminal_id, epoch)) return null;
+    return epoch;
+}
+
+fn browserDebugCandidateCurrent(self: *App, flow: *DebugFlow, candidate: WebDebuggerCandidate) bool {
+    if (!self.managedTabSubmissionOpen() or self.managedCliListener() != flow.listener_id) return false;
+    const task = self.tasks.get(candidate.task) orelse return false;
+    const session = self.poltergeist.agentOf(candidate.terminal).session_id.get() orelse return false;
+    const epoch = self.verifiedBrowserEpoch(flow.listener_id, candidate.terminal, session) orelse return false;
+    if (@intFromEnum(epoch) != candidate.session_generation) return false;
+    var buffer: [96]u8 = undefined;
+    const dispatch = poltergeistpkg.Tasks.webDispatchGeneration(
+        task,
+        candidate.seat,
+        candidate.terminal,
+        self.sessionText(candidate.terminal, &buffer),
+        session,
+    ) orelse return false;
+    return dispatch == candidate.dispatch_generation;
+}
+
+fn buildBrowserDebugCandidates(self: *App, flow: *DebugFlow, alloc: Allocator) ![]const WebDebuggerCandidate {
+    var candidates: std.ArrayList(WebDebuggerCandidate) = .empty;
+    for (self.tasks.list.items) |task| {
+        if (task.state != .open) continue;
+        for (task.dispatched) |dispatch| {
+            if (!dispatch.live or dispatch.generation == 0) continue;
+            const session = self.poltergeist.agentOf(dispatch.id).session_id.get() orelse continue;
+            const epoch = self.verifiedBrowserEpoch(flow.listener_id, dispatch.id, session) orelse continue;
+            var candidate: WebDebuggerCandidate = .{
+                .candidate_id = @intCast(candidates.items.len + 1),
+                .task = task.id,
+                .seat = dispatch.alias,
+                .terminal = dispatch.id,
+                .session_generation = @intFromEnum(epoch),
+                .dispatch_generation = dispatch.generation,
+            };
+            if (!self.browserDebugCandidateCurrent(flow, candidate)) continue;
+            candidate.seat = try alloc.dupe(u8, candidate.seat);
+            try candidates.append(alloc, candidate);
+        }
+    }
+    return candidates.items;
+}
+
+fn browserDebugSlot(self: *App, kind: DebugFlow.Kind) *?BrowserDebugConsent {
+    return switch (kind) {
+        .dom => &self.dom_debugger,
+        .attach => &self.attach_debugger,
+    };
+}
+
+fn handleBrowserDebuggerEvent(self: *App, flow: *DebugFlow) void {
+    const slot = self.browserDebugSlot(flow.kind);
+    if (slot.*) |current| {
+        if (current.flow == flow) self.tickBrowserDebugger(flow.kind) else flow.cancel();
+        return;
+    }
+    var installed = false;
+    defer if (!installed) flow.cancel();
+    if (flow.status() != .approval or !self.managedTabSubmissionOpen() or
+        self.managedCliListener() != flow.listener_id) return;
+    var consent: BrowserDebugConsent = .{ .flow = flow, .arena = .init(self.alloc) };
+    defer if (!installed) consent.arena.deinit();
+    consent.candidates = self.buildBrowserDebugCandidates(flow, consent.arena.allocator()) catch return;
+    if (consent.candidates.len == 0 or flow.status() != .approval) return;
+    flow.retain();
+    slot.* = consent;
+    installed = true;
+    self.controlRoomTouch();
+}
+
+pub fn browserDebuggerPending(self: *App, kind: DebugFlow.Kind, alloc: Allocator) !?WebDebuggerPending {
+    if (!isManagedCliTabThread()) return null;
+    const consent = self.browserDebugSlot(kind).* orelse return null;
+    if (consent.flow.status() != .approval) return null;
+    var candidates: std.ArrayList(WebDebuggerCandidate) = .empty;
+    for (consent.candidates) |candidate| {
+        if (self.browserDebugCandidateCurrent(consent.flow, candidate)) try candidates.append(alloc, candidate);
+    }
+    return if (candidates.items.len != 0)
+        .{ .request_id = consent.id(), .candidates = candidates.items, .scope = consent.flow.scope }
+    else
+        null;
+}
+
+pub fn browserDebuggerStatus(self: *App, kind: DebugFlow.Kind, request: u64) u32 {
+    if (!isManagedCliTabThread()) return 0;
+    self.tickBrowserDebugger(kind);
+    const consent = self.browserDebugSlot(kind).* orelse return 0;
+    if (consent.id() != request) return 0;
+    return switch (consent.flow.status()) {
+        .closed => 0,
+        .approval => 1,
+        .active => 3,
+    };
+}
+
+pub fn browserDebuggerConfirm(self: *App, kind: DebugFlow.Kind, request: u64, candidate_id: u64) bool {
+    if (!isManagedCliTabThread()) return false;
+    const consent = if (self.browserDebugSlot(kind).*) |*current| current else return false;
+    if (consent.id() != request or consent.selected != null) return false;
+    for (consent.candidates) |candidate| {
+        if (candidate.candidate_id != candidate_id) continue;
+        if (!self.browserDebugCandidateCurrent(consent.flow, candidate) or !consent.flow.approve()) return false;
+        consent.selected = candidate;
+        self.controlRoomTouch();
+        return true;
+    }
+    return false;
+}
+
+pub fn browserDebuggerRevoke(self: *App, kind: DebugFlow.Kind, request: u64) bool {
+    if (!isManagedCliTabThread()) return false;
+    const consent = self.browserDebugSlot(kind).* orelse return false;
+    if (consent.id() != request) return false;
+    self.closeBrowserDebugger(kind);
+    self.controlRoomTouch();
+    return true;
+}
+
+fn closeBrowserDebugger(self: *App, kind: DebugFlow.Kind) void {
+    const slot = self.browserDebugSlot(kind);
+    var consent = slot.* orelse return;
+    slot.* = null;
+    consent.flow.cancel();
+    if (consent.flow.takeCompletion()) |operation| {
+        operation.pending.complete(global.io(), poltergeistpkg.Server.browserOperationFailed(operation.pending));
+        operation.reply.deinit();
+        operation.pending.release();
+    }
+    consent.flow.release();
+    consent.arena.deinit();
+}
+
+fn tickBrowserDebugger(self: *App, kind: DebugFlow.Kind) void {
+    const consent = self.browserDebugSlot(kind).* orelse return;
+    const flow = consent.flow;
+    if (flow.status() == .closed or (consent.selected != null and !self.browserDebugCandidateCurrent(flow, consent.selected.?))) {
+        self.closeBrowserDebugger(kind);
+        self.controlRoomTouch();
+        return;
+    }
+    const result = flow.takeCompletion() orelse return;
+    defer result.pending.release();
+    defer result.reply.deinit();
+    if (result.pending.settled.load(.acquire) or !result.pending.webSessionStillLive() or flow.status() != .active)
+        return result.pending.complete(global.io(), browserDebugDenied(kind));
+    const alloc = result.pending.arena.allocator();
+    const json = switch (result.reply) {
+        .failed => return result.pending.complete(global.io(), poltergeistpkg.Server.browserOperationFailed(result.pending)),
+        .dom => |counts| std.json.Stringify.valueAlloc(alloc, counts, .{}),
+        .attach => |encoded| alloc.dupe(u8, encoded),
+    } catch return result.pending.complete(global.io(), browserDebugDenied(kind));
+    result.pending.completeBrowserResult(global.io(), flow, json);
+}
+
+fn submitBrowserDebug(self: *App, kind: DebugFlow.Kind, pending: *poltergeistpkg.Server.Pending) void {
+    if (comptime builtin.os.tag != .macos) return pending.complete(global.io(), browserDebugDenied(kind));
+    const consent = self.browserDebugSlot(kind).* orelse return pending.complete(global.io(), browserDebugDenied(kind));
+    const candidate = consent.selected orelse return pending.complete(global.io(), browserDebugDenied(kind));
+    if (pending.caller.terminalId() != candidate.terminal or pending.web_session_generation != candidate.session_generation)
+        return pending.complete(global.io(), browserDebugDenied(kind));
+    poltergeistpkg.rpc.authorize(&self.poltergeist, pending.caller, pending.request) catch
+        return pending.complete(global.io(), browserDebugDenied(kind));
+    if (!consent.flow.allows(pending.request)) return pending.complete(global.io(), browserDebugDenied(kind));
+    if (!self.browserDebugCandidateCurrent(consent.flow, candidate)) {
+        self.closeBrowserDebugger(kind);
+        return pending.complete(global.io(), browserDebugDenied(kind));
+    }
+    if (!consent.flow.start(pending)) pending.complete(global.io(), .{ .failed = .{
+        .code = if (kind == .dom) "DomUnavailable" else "AttachUnavailable",
+        .message = "A browser operation is already in progress or the authorization expired",
+    } });
+}
+
+pub const WebDebuggerStatus = enum { pending, awaiting_redeem, active, invalid };
+
+const WebDebuggerSourceFixture = struct {
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    bases: []const poltergeistpkg.Plugin.Base,
+};
+
+/// Only the owner of a mutually authenticated stream supplies this context.
+/// All callbacks are nonblocking and must not reenter App. The caller keeps
+/// its own mailbox reference for the duration of the call.
+pub const WebDebuggerVerifiedOpen = struct {
+    const Server = poltergeistpkg.Server;
+    const Pairing = poltergeistpkg.WebDebuggerPairing;
+
+    listener: Server.ListenerId,
+    connection: Server.ConnectionId,
+    deadline_ms: u64,
+    mailbox: *anyopaque,
+    clock: *const fn (*anyopaque) u64,
+    live: *const fn (*anyopaque) bool,
+    // Atomically check same live flow and original deadline, consume its
+    // one-shot open, copy the document and transfer one reference to App.
+    claim: *const fn (*anyopaque, Pairing.Scope, []const u8, u64) bool,
+    // Under the same flow gate as revoke/retire, verify scope, liveness
+    // and the exclusive monotonic send deadline, then copy the ticket.
+    // The connection writer must recheck under that gate when starting
+    // the send, and bound/cancel the actual write at the same deadline.
+    // Drop and erase stale queued tickets; close the original stream on
+    // a partial frame. Never wait for a socket write on the App thread.
+    enqueue: *const fn (*anyopaque, Pairing.Scope, Pairing.Ticket, u64) bool,
+    // Revoke ordinary sends under the original gate before clearing App
+    // authorization. This callback keeps the transferred reference alive.
+    revoke_send: *const fn (*anyopaque, Pairing.Scope) void,
+    // Finish exact cancellation and release the reference after cleanup.
+    cancel: *const fn (*anyopaque, Pairing.Scope) void,
+    // Return the current epoch of the independently verified CLI stream
+    // for this full session. A terminal ID or reported session text alone
+    // is insufficient.
+    sessionEpoch: *const fn (*anyopaque, poltergeistpkg.Bus.Id, []const u8) ?Server.SessionEpoch,
+    managed_cli_epochs: bool = false,
+};
+
+const WebDebuggerRequest = struct {
+    const Pairing = poltergeistpkg.WebDebuggerPairing;
+    const Candidate = struct {
+        snapshot: WebDebuggerCandidate,
+        session: []const u8,
+    };
+
+    id: u64,
+    deadline_ms: u64,
+    host: Pairing.Host,
+    binding: poltergeistpkg.WebDebugger.Binding,
+    candidates: []const Candidate,
+    arena: std.heap.ArenaAllocator,
+    pairing: Pairing,
+    selected: ?Candidate = null,
+
+    // The verified connection owns its response mailbox. Enqueue copies the
+    // ticket synchronously and never waits on IO on the App thread.
+    mailbox: *anyopaque,
+    enqueue: @FieldType(WebDebuggerVerifiedOpen, "enqueue"),
+    revoke_send: @FieldType(WebDebuggerVerifiedOpen, "revoke_send"),
+    cancel: *const fn (*anyopaque, Pairing.Scope) void,
+    live: *const fn (*anyopaque) bool,
+    sessionEpoch: @FieldType(WebDebuggerVerifiedOpen, "sessionEpoch"),
+    verified_listener: ?poltergeistpkg.Server.ListenerId = null,
+    managed_cli_epochs: bool = false,
+    clock: ?*const fn (*anyopaque) u64 = null,
+
+    fn now(self: *const WebDebuggerRequest, app: *App) u64 {
+        return if (self.clock) |clock| clock(self.mailbox) else app.poltergeistElapsedMs();
+    }
+
+    fn scope(self: *const WebDebuggerRequest) Pairing.Scope {
+        return .{ .host = self.host, .binding = self.binding };
+    }
+
+    fn grantExpired(self: *const WebDebuggerRequest, now_ms: u64) bool {
+        const deadline = self.pairing.deadline(self.scope()) orelse return false;
+        return now_ms >= deadline or (self.pairing.active == null and now_ms >= self.deadline_ms);
+    }
+
+    fn disconnect(self: *WebDebuggerRequest, now_ms: u64) void {
+        self.revoke_send(self.mailbox, self.scope());
+        self.pairing.disconnect(self.host, now_ms);
+    }
+
+    fn deinit(self: *WebDebuggerRequest) void {
+        self.pairing.deinit();
+        self.arena.deinit();
+    }
+};
+
+/// Called on the App thread only. A successful claim transfers a separate
+/// reference to App, even if expiry or timer failure immediately closes it.
+pub fn webDebuggerOpenVerified(
+    self: *App,
+    verified: ?WebDebuggerVerifiedOpen,
+    document: []const u8,
+) !?poltergeistpkg.WebDebuggerPairing.Scope {
+    const host = verified orelse return null;
+    if (!isManagedCliTabThread() or self.poltergeist_stopping.load(.acquire) or
+        self.managed_seat_jobs_closed or self.web_debugger != null or self.managedCliListener() != host.listener or
+        @intFromEnum(host.listener) == 0 or @intFromEnum(host.connection) == 0 or !webDebuggerDocumentValid(document))
+        return null;
+    const now = host.clock(host.mailbox);
+    if (host.deadline_ms <= now or host.deadline_ms - now > 30_000 or !host.live(host.mailbox)) return null;
+
+    const id = std.math.add(u64, self.web_debugger_next_open, 1) catch return null;
+    var request: WebDebuggerRequest = .{
+        .id = id,
+        .deadline_ms = host.deadline_ms,
+        .host = .{ .instance = @intFromEnum(host.listener), .connection = @intFromEnum(host.connection) },
+        // claim binds the raw document to this App-issued page identity.
+        .binding = .{ .page = .{ .generation = id, .document = id }, .lease = 1 },
+        .candidates = &.{},
+        .arena = .init(self.alloc),
+        .pairing = .init(self.alloc),
+        .mailbox = host.mailbox,
+        .enqueue = host.enqueue,
+        .revoke_send = host.revoke_send,
+        .cancel = host.cancel,
+        .live = host.live,
+        .sessionEpoch = host.sessionEpoch,
+        .verified_listener = host.listener,
+        .managed_cli_epochs = host.managed_cli_epochs,
+        .clock = host.clock,
+    };
+    var installed = false;
+    defer if (!installed) request.deinit();
+    if (!self.webDebuggerSourceEnabled()) return null;
+    request.candidates = try self.webDebuggerCandidates(&request);
+    if (request.candidates.len == 0 or host.clock(host.mailbox) >= host.deadline_ms or !host.live(host.mailbox))
+        return null;
+
+    const scope = request.scope();
+    self.web_debugger_next_open = id;
+    if (!host.claim(host.mailbox, scope, document, host.deadline_ms)) return null;
+    self.web_debugger = request;
+    installed = true;
+    if (!host.live(host.mailbox)) {
+        self.closeWebDebugger();
+        return null;
+    }
+    self.tickWebDebugger(host.clock(host.mailbox));
+    if (self.web_debugger == null) return null;
+    return scope;
+}
+
+fn webDebuggerDocumentValid(document: []const u8) bool {
+    if (document.len == 0 or document.len > 128) return false;
+    for (document) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return false;
+    }
+    return true;
+}
+
+fn webDebuggerCandidates(self: *App, request: *WebDebuggerRequest) Allocator.Error![]const WebDebuggerRequest.Candidate {
+    const alloc = request.arena.allocator();
+    var candidates: std.ArrayList(WebDebuggerRequest.Candidate) = .empty;
+    for (self.tasks.list.items) |task| {
+        if (task.state != .open) continue;
+        for (task.dispatched) |dispatch| {
+            if (!dispatch.live or dispatch.generation == 0) continue;
+            const session = self.poltergeist.agentOf(dispatch.id).session_id.get() orelse continue;
+            const epoch = self.webDebuggerSessionEpoch(request, dispatch.id, session) orelse continue;
+            var buffer: [96]u8 = undefined;
+            const generation = poltergeistpkg.Tasks.webDispatchGeneration(
+                task,
+                dispatch.alias,
+                dispatch.id,
+                self.sessionText(dispatch.id, &buffer),
+                session,
+            ) orelse continue;
+            if (generation != dispatch.generation) continue;
+            try candidates.append(alloc, .{
+                .snapshot = .{
+                    .candidate_id = @intCast(candidates.items.len + 1),
+                    .task = task.id,
+                    .seat = try alloc.dupe(u8, dispatch.alias),
+                    .terminal = dispatch.id,
+                    .session_generation = @intFromEnum(epoch),
+                    .dispatch_generation = generation,
+                },
+                .session = try alloc.dupe(u8, session),
+            });
+        }
+    }
+    return candidates.items;
+}
+
+fn webDebuggerSessionEpoch(
+    self: *App,
+    request: *const WebDebuggerRequest,
+    terminal_id: poltergeistpkg.Bus.Id,
+    session: []const u8,
+) ?poltergeistpkg.Server.SessionEpoch {
+    if (request.managed_cli_epochs)
+        return self.verifiedBrowserEpoch(request.verified_listener orelse return null, terminal_id, session);
+    const epoch = request.sessionEpoch(request.mailbox, terminal_id, session) orelse return null;
+    if (@intFromEnum(epoch) == 0) return null;
+    if (request.verified_listener) |listener| {
+        if (self.managedCliListener() != listener or !managedCliEpochLive(self, listener, terminal_id, epoch))
+            return null;
+        if (!builtin.is_test or self.managed_cli_evidence != null) {
+            const current = self.managed_cli_sessions.get(terminal_id) orelse return null;
+            const srv = if (self.poltergeist_server) |*server| server else return null;
+            if (current.epoch != epoch or !std.mem.eql(u8, current.session.slice(), session) or
+                !srv.observedSessionLive(listener, terminal_id, epoch)) return null;
+        }
+    } else if (!builtin.is_test) return null;
+    return epoch;
+}
+
+/// App-thread UI entry point. The caller owns the candidate slice and seat
+/// strings. Candidate IDs are copied from the original request snapshot.
+pub fn webDebuggerPending(self: *App, alloc: Allocator) Allocator.Error!?WebDebuggerPending {
+    const request = if (self.web_debugger) |*r| r else return null;
+    if (self.webDebuggerStatus(request.id) != .pending) return null;
+    var candidates: std.ArrayList(WebDebuggerCandidate) = .empty;
+    errdefer {
+        for (candidates.items) |candidate| alloc.free(candidate.seat);
+        candidates.deinit(alloc);
+    }
+    for (request.candidates) |candidate| {
+        if (!self.webDebuggerCandidateCurrent(request, candidate)) continue;
+        try candidates.ensureUnusedCapacity(alloc, 1);
+        var snapshot = candidate.snapshot;
+        snapshot.seat = try alloc.dupe(u8, snapshot.seat);
+        candidates.appendAssumeCapacity(snapshot);
+    }
+    if (candidates.items.len == 0) return null;
+    return .{ .request_id = request.id, .candidates = try candidates.toOwnedSlice(alloc) };
+}
+
+pub fn webDebuggerStatus(self: *App, request_id: u64) WebDebuggerStatus {
+    const request = if (self.web_debugger) |*r| r else return .invalid;
+    if (request_id == 0 or request_id != request.id) return .invalid;
+    const now = request.now(self);
+    self.tickWebDebugger(now);
+    if (self.web_debugger == null) return .invalid;
+    if (request.selected) |candidate| {
+        if (!request.live(request.mailbox)) return .invalid;
+        const checked_at = request.now(self);
+        if (request.grantExpired(checked_at)) {
+            self.closeWebDebugger();
+            return .invalid;
+        }
+        if (request.pairing.read(webDebuggerAccess(request, candidate), checked_at) == .count) return .active;
+        return if (request.pairing.pending != null) .awaiting_redeem else .invalid;
+    }
+    return if (now < request.deadline_ms and request.live(request.mailbox)) .pending else .invalid;
+}
+
+pub fn webDebuggerConfirm(self: *App, request_id: u64, candidate_id: u64) bool {
+    if (candidate_id == 0 or self.webDebuggerStatus(request_id) != .pending) return false;
+    const request = &self.web_debugger.?;
+    for (request.candidates) |candidate| {
+        if (candidate.snapshot.candidate_id != candidate_id) continue;
+        if (!self.webDebuggerCandidateCurrent(request, candidate)) return false;
+        const now = request.now(self);
+        if (now >= request.deadline_ms or !request.live(request.mailbox)) {
+            self.closeWebDebugger();
+            return false;
+        }
+        var ticket = (request.pairing.issue(
+            global.io(),
+            request.host,
+            webDebuggerAccess(request, candidate),
+            now,
+        ) catch return false) orelse return false;
+        defer std.crypto.secureZero(u8, &ticket);
+        request.selected = candidate;
+        const scope = request.scope();
+        self.tickWebDebugger(request.now(self));
+        const current = if (self.web_debugger) |*pending| pending else return false;
+        if (!poltergeistpkg.WebDebuggerPairing.sameScope(current.scope(), scope)) return false;
+        const ticket_deadline = current.pairing.deadline(scope) orelse {
+            self.closeWebDebugger();
+            return false;
+        };
+        const send_deadline = @min(current.deadline_ms, ticket_deadline);
+        const live = current.live(current.mailbox);
+        const enqueue_now = current.now(self);
+        if (live and enqueue_now < send_deadline and
+            current.enqueue(current.mailbox, scope, ticket, send_deadline)) return true;
+        self.closeWebDebugger();
+        return false;
+    }
+    return false;
+}
+
+pub fn webDebuggerRevoke(self: *App, request_id: u64) bool {
+    const request = if (self.web_debugger) |*r| r else return false;
+    if (request_id == 0 or request_id != request.id) return false;
+    self.closeWebDebugger();
+    return true;
+}
+
+/// Retire the send authority before tearing down App state. The claim
+/// reference pins the mailbox until cancel runs after that teardown.
+fn closeWebDebugger(self: *App) void {
+    var request = self.web_debugger orelse return;
+    const scope = request.scope();
+    request.revoke_send(request.mailbox, scope);
+    self.web_debugger = null;
+    request.deinit();
+    if (self.web_debugger_wake) |*wake| wake.arm(null, 0);
+    request.cancel(request.mailbox, scope);
+}
+
+fn webDebuggerDue(ctx: *anyopaque) void {
+    const self: *App = @ptrCast(@alignCast(ctx));
+    if (self.poltergeist_stopping.load(.acquire)) return;
+    if (self.poltergeist_rt_app) |rt| rt.wakeup();
+}
+
+/// Only the App thread owns authorization. Timer callbacks merely wake it,
+/// so a wake from an older deadline cannot act on a newer one.
+fn tickWebDebugger(self: *App, now: u64) void {
+    const request = if (self.web_debugger) |*r| r else return;
+    const scope = request.scope();
+    if (request.verified_listener != null and !request.live(request.mailbox)) {
+        if (request.pairing.active == null) {
+            self.closeWebDebugger();
+            return;
+        }
+        request.disconnect(now);
+    }
+    const deadline = if (request.selected == null)
+        request.deadline_ms
+    else selected_deadline: {
+        const pairing_deadline = request.pairing.deadline(scope) orelse {
+            self.closeWebDebugger();
+            return;
+        };
+        break :selected_deadline if (request.pairing.active == null)
+            @min(request.deadline_ms, pairing_deadline)
+        else
+            pairing_deadline;
+    };
+
+    if (now >= deadline) {
+        self.closeWebDebugger();
+        return;
+    }
+    if (request.selected) |candidate| {
+        if (!self.webDebuggerCandidateCurrent(request, candidate)) {
+            self.closeWebDebugger();
+            return;
+        }
+    }
+    if (self.web_debugger_wake == null) {
+        if (self.poltergeist_rt_app == null) {
+            self.closeWebDebugger();
+            return;
+        }
+        self.web_debugger_wake = .{ .io = global.io(), .fire = webDebuggerDue, .ctx = self };
+        self.web_debugger_wake.?.start() catch {
+            self.web_debugger_wake = null;
+            self.closeWebDebugger();
+            return;
+        };
+    }
+    self.web_debugger_wake.?.arm(deadline, now);
+}
+
+/// App-thread entry point for a verified host's connection owner. The
+/// transport supplies the original scope, never values decoded from a frame.
+pub fn webDebuggerRedeem(
+    self: *App,
+    scope: poltergeistpkg.WebDebuggerPairing.Scope,
+    ticket: poltergeistpkg.WebDebuggerPairing.Ticket,
+) bool {
+    const request = if (self.web_debugger) |*r| r else return false;
+    if (!poltergeistpkg.WebDebuggerPairing.sameScope(request.scope(), scope)) return false;
+    if (self.webDebuggerStatus(request.id) != .awaiting_redeem) return false;
+    const candidate = request.selected orelse return false;
+    const now = request.now(self);
+    if (now >= request.deadline_ms or request.grantExpired(now) or !request.live(request.mailbox)) {
+        self.closeWebDebugger();
+        return false;
+    }
+    const redeemed = request.pairing.redeem(
+        scope.host,
+        webDebuggerAccess(request, candidate),
+        ticket,
+        now,
+        poltergeistpkg.WebDebugger.max_lease_ms,
+    ) catch false;
+    self.tickWebDebugger(now);
+    return redeemed and self.web_debugger != null;
+}
+
+/// EOF from the verified connection owner. A still-authorized reader can
+/// observe disconnection until the existing deadline, with the count erased.
+pub fn webDebuggerDisconnected(self: *App, scope: poltergeistpkg.WebDebuggerPairing.Scope) void {
+    const request = if (self.web_debugger) |*r| r else return;
+    if (!poltergeistpkg.WebDebuggerPairing.sameScope(request.scope(), scope)) return;
+    if (request.pairing.active == null) {
+        self.closeWebDebugger();
+        return;
+    }
+    const now = request.now(self);
+    request.disconnect(now);
+    self.tickWebDebugger(now);
+}
+
+/// App-thread callback for a verified transport and its original scope.
+pub fn webDebuggerPublish(self: *App, scope: poltergeistpkg.WebDebuggerPairing.Scope, sequence: u64, count: u64) bool {
+    const request = if (self.web_debugger) |*r| r else return false;
+    if (!poltergeistpkg.WebDebuggerPairing.sameScope(request.scope(), scope)) return false;
+    const candidate = request.selected orelse return false;
+    if (!self.webDebuggerCandidateCurrent(request, candidate)) {
+        self.closeWebDebugger();
+        return false;
+    }
+    if (!request.live(request.mailbox)) return false;
+    const now = request.now(self);
+    if (request.grantExpired(now)) {
+        self.closeWebDebugger();
+        return false;
+    }
+    return request.pairing.publish(scope, now, sequence, count);
+}
+
+fn webDebuggerCandidateCurrent(
+    self: *App,
+    request: *const WebDebuggerRequest,
+    candidate: WebDebuggerRequest.Candidate,
+) bool {
+    const snapshot = candidate.snapshot;
+    const task = self.tasks.get(snapshot.task) orelse return false;
+    const session = self.poltergeist.agentOf(snapshot.terminal).session_id.get() orelse return false;
+    if (!std.mem.eql(u8, candidate.session, session)) return false;
+    const epoch = self.webDebuggerSessionEpoch(request, snapshot.terminal, session) orelse return false;
+    if (@intFromEnum(epoch) != snapshot.session_generation) return false;
+    var buffer: [96]u8 = undefined;
+    const generation = poltergeistpkg.Tasks.webDispatchGeneration(
+        task,
+        snapshot.seat,
+        snapshot.terminal,
+        self.sessionText(snapshot.terminal, &buffer),
+        session,
+    ) orelse return false;
+    if (generation != snapshot.dispatch_generation) return false;
+
+    return self.webDebuggerSourceEnabled();
+}
+
+fn webDebuggerSourceEnabled(self: *App) bool {
+    // Resolve disk precedence and enabled state again for every operation.
+    var arena: std.heap.ArenaAllocator = .init(self.alloc);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    if (comptime builtin.is_test) {
+        if (self.web_debugger_source_fixture) |fixture|
+            return self.webDebuggerPluginEnabled(alloc, fixture.io, fixture.env, fixture.bases);
+    }
+    const io = global.io();
+    var env = global.environMap() catch return false;
+    defer env.deinit();
+    return self.webDebuggerPluginEnabled(
+        alloc,
+        io,
+        &env,
+        poltergeistpkg.Plugin.searchBases(alloc, io, &env),
+    );
+}
+
+fn webDebuggerPluginEnabled(
+    self: *App,
+    alloc: Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    bases: []const poltergeistpkg.Plugin.Base,
+) bool {
+    const plugin = self.installedPluginForSave(alloc, io, env, bases, "web-debugger", true) catch return false;
+    return plugin.settings.enabled;
+}
+
+fn webDebuggerAccess(request: *const WebDebuggerRequest, candidate: WebDebuggerRequest.Candidate) poltergeistpkg.WebDebugger.Access {
+    const snapshot = candidate.snapshot;
+    return .{
+        .principal = .{
+            .task = snapshot.task,
+            .seat = if (snapshot.seat.len == 0) poltergeistpkg.WebDebugger.owner_seat else snapshot.seat,
+            .terminal = snapshot.terminal,
+            .session = candidate.session,
+        },
+        .binding = request.binding,
+    };
+}
+
+fn poltergeistWebRead(ctx: *anyopaque, _: Allocator, caller_id: poltergeistpkg.Bus.Id) poltergeistpkg.WebDebugger.Read {
+    const self: *App = @ptrCast(@alignCast(ctx));
+    const rpc = self.poltergeist_dispatching orelse return .unauthorized;
+    if (rpc.settled.load(.acquire) or rpc.caller.terminalId() != caller_id or
+        !rpc.webSessionStillLive()) return .unauthorized;
+    const generation = rpc.web_session_generation orelse return .unauthorized;
+    const request = if (self.web_debugger) |*r| r else return .unauthorized;
+    const candidate = request.selected orelse return .unauthorized;
+    if (candidate.snapshot.terminal != caller_id or candidate.snapshot.session_generation != generation) return .unauthorized;
+    if (!self.webDebuggerCandidateCurrent(request, candidate)) {
+        self.closeWebDebugger();
+        return .unauthorized;
+    }
+    const now = request.now(self);
+    if (request.grantExpired(now)) {
+        self.closeWebDebugger();
+        return .unauthorized;
+    }
+    if (!request.live(request.mailbox)) request.disconnect(now);
+    if (!rpc.webSessionStillLive()) return .unauthorized;
+    return request.pairing.read(webDebuggerAccess(request, candidate), now);
+}
+
 fn poltergeistHost(self: *App) poltergeistpkg.rpc.Host {
     return .{
         .ctx = self,
         .vtable = &.{
+            .webRead = poltergeistWebRead,
             .readTerminal = poltergeistRead,
             .sendText = poltergeistSend,
             .parkAssign = poltergeistParkAssign,
@@ -11582,7 +14493,7 @@ fn pluginListFor(
             .key = manifest.key,
             .name = manifest.name,
             .enabled = installed.settings.enabled,
-            .stray = installed.stray != null,
+            .stray = installed.origin == .stray,
             .events = events,
             .calls = manifest.wants.calls,
             .groups = manifest.wants.groups,
@@ -11628,7 +14539,7 @@ fn pluginListFor(
             .groupless = manifest.wants.groupless(),
             .log_open = self.chat_log != null,
             .status = status,
-            .stray = installed.stray,
+            .stray = installed.strayPath(),
         };
         view.note = try poltergeistpkg.report.residentNote(alloc, facts);
         if (for_person) view.note_say = try poltergeistpkg.report.residentNoteSay(alloc, facts);
@@ -11773,8 +14684,14 @@ pub fn configurePlugin(
     var environ_map = try global.environMap();
     defer environ_map.deinit();
 
-    const installed = self.installedPlugin(alloc, io, &environ_map, key) orelse
-        return error.NoSuchPlugin;
+    const installed = try self.installedPluginForSave(
+        alloc,
+        io,
+        &environ_map,
+        poltergeistpkg.Plugin.searchBases(alloc, io, &environ_map),
+        key,
+        enable,
+    );
     const manifest = installed.manifest;
 
     // `rpc.Guard.enabling` already refuses this with the sentence an agent
@@ -11818,6 +14735,9 @@ pub fn configurePlugin(
     const path = try std.fmt.allocPrint(alloc, "{s}/{s}.json", .{ base, manifest.key });
     try next.write(alloc, io, path);
 
+    if (!next.enabled and std.mem.eql(u8, manifest.key, "web-debugger")) {
+        self.closeWebDebugger();
+    }
     self.reloadPlugins();
 
     // **A provisioning plugin is restarted when its settings change**, and
@@ -11894,7 +14814,7 @@ pub fn configurePlugin(
         .groupless = manifest.wants.groupless(),
         .log_open = self.chat_log != null,
         .status = null,
-        .stray = installed.stray,
+        .stray = installed.strayPath(),
     });
     if (note.len == 0) return .{ .said = said, .started = started };
 
@@ -12078,6 +14998,105 @@ fn installedPlugin(
     return null;
 }
 
+/// The bundled Web Debugger guide is a promise about which plugin will be
+/// enabled. The settings form and MCP both send only a manifest key, so
+/// resolve it again at save time using the same precedence as runtime.
+/// Refusing by source is only for a request to enable this one plugin.
+fn installedPluginForSave(
+    self: *App,
+    alloc: Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    bases: []const poltergeistpkg.Plugin.Base,
+    key: []const u8,
+    enable: ?bool,
+) !Installed {
+    const verify_source = (enable orelse false) and std.mem.eql(u8, key, "web-debugger");
+    const found = if (verify_source) verified: {
+        // A missing config directory on disk is fine. An unresolved search
+        // base would make any match from the bundle alone inconclusive.
+        if (bases.len == 0 or bases[0].bundled) return error.WebDebuggerSourceConflict;
+        break :verified self.scanPluginsIn(alloc, io, environ_map, bases, true, true) catch
+            return error.WebDebuggerSourceConflict;
+    } else try self.scanPluginsIn(alloc, io, environ_map, bases, true, false);
+    for (found) |installed| {
+        if (!std.mem.eql(u8, installed.manifest.key, key)) continue;
+        if (verify_source and (installed.origin != .shipped or
+            !std.mem.eql(u8, std.fs.path.basename(installed.dir), key)))
+        {
+            return error.WebDebuggerSourceConflict;
+        }
+        return installed;
+    }
+    return if (verify_source) error.WebDebuggerSourceConflict else error.NoSuchPlugin;
+}
+
+test "3912: Web Debugger save resolves the bundled source again" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    const user_base = try std.fs.path.join(alloc, &.{ root, "polter", "plugins" });
+    const bundle_base = try std.fs.path.join(alloc, &.{ root, "bundle" });
+    const bases: []const poltergeistpkg.Plugin.Base = &.{
+        .{ .path = user_base, .bundled = false },
+        .{ .path = bundle_base, .bundled = true },
+    };
+    var env: std.process.Environ.Map = .init(alloc);
+    defer env.deinit();
+    try env.put("XDG_CONFIG_HOME", root);
+
+    const key = "web-debugger";
+    const manifest =
+        \\{"key":"web-debugger","preview":{"extensions":[".test"],"page":"ui/index.html","reads":"file"}}
+    ;
+    try tmp.dir.createDirPath(io, "bundle/web-debugger");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bundle/web-debugger/plugin.json", .data = manifest });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bundle/SHIPPED", .data = "web-debugger\n" });
+
+    // Only the plugin scanner's App fields are needed here.
+    var app: App = undefined;
+    app.alloc = testing.allocator;
+    app.poltergeist_strays_said = false;
+    app.poltergeist_unrunnable_said = .{};
+    defer app.poltergeist_unrunnable_said.deinit(app.alloc);
+    const opened = try app.installedPluginForSave(alloc, io, &env, bases, key, true);
+    try testing.expectEqual(.shipped, opened.origin);
+
+    // An identical manifest appearing after the form opened is still a
+    // different source. Both directory shadowing and key shadowing matter.
+    inline for (.{ "web-debugger", "a-different-directory" }) |name| {
+        const subdir = "polter/plugins/" ++ name;
+        try tmp.dir.createDirPath(io, subdir);
+        try tmp.dir.writeFile(io, .{ .sub_path = subdir ++ "/plugin.json", .data = manifest });
+        try testing.expectError(error.WebDebuggerSourceConflict, app.installedPluginForSave(
+            alloc,
+            io,
+            &env,
+            bases,
+            key,
+            true,
+        ));
+        const stopping = try app.installedPluginForSave(alloc, io, &env, bases, key, false);
+        try testing.expectEqual(.user, stopping.origin);
+        try tmp.dir.deleteTree(io, subdir);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "bundle/SHIPPED", .data = "" });
+    try testing.expectError(error.WebDebuggerSourceConflict, app.installedPluginForSave(
+        alloc,
+        io,
+        &env,
+        bases,
+        key,
+        true,
+    ));
+}
+
 /// Prove a plugin works before the night it is needed.
 ///
 /// A plugin subscribed to `terminal.quiet` is really sent through, going
@@ -12136,7 +15155,7 @@ fn pluginTest(
             .groupless = installed.manifest.wants.groupless(),
             .log_open = self.chat_log != null,
             .status = if (self.residentFor(installed.manifest.key)) |a| a.status() else null,
-            .stray = installed.stray,
+            .stray = installed.strayPath(),
         });
     }
 
@@ -16011,7 +19030,14 @@ fn taskDispatch(
     // **The mark first, then the line**: every line carries the whole
     // task, so the `dispatched` line for a send that landed is also the
     // line that makes the mark survive a restart.
-    if (sent) try self.tasks.markDispatched(task, seat, target, session, self.taskWallMs());
+    if (sent) try self.tasks.markDispatchedForSession(
+        task,
+        seat,
+        target,
+        session,
+        self.poltergeist.agentOf(target).session_id.get(),
+        self.taskWallMs(),
+    );
     self.logDispatched(task, .{
         .seat = seat,
         .terminal = target,
@@ -21428,6 +24454,8 @@ pub fn deleteSurface(self: *App, rt_surface: *apprt.Surface) void {
             // A terminal that is given this id later is another one, and
             // another one's startup question is its own (task 2674).
             self.startup_answers.forget(poltergeistpkg.Bus.idOf(rt_surface.core()));
+            self.approval_answers.forget(poltergeistpkg.Bus.idOf(rt_surface.core()));
+            _ = self.approval_sessions.remove(poltergeistpkg.Bus.idOf(rt_surface.core()));
             self.controlRoomTouch();
             continue;
         }
@@ -22441,7 +25469,7 @@ test "task 1730: tick drains the requests' queue after the mailbox" {
     const start = std.mem.indexOf(u8, src, "\npub fn tick(") orelse return error.NoTick;
     const end = start + (std.mem.indexOf(u8, src[start..], "\n}\n") orelse return error.NoEnd);
     const body = src[start..end];
-    const mailbox = std.mem.indexOf(u8, body, "try self.drainMailbox(rt_app);") orelse return error.NoMailboxDrain;
+    const mailbox = std.mem.indexOf(u8, body, "self.drainMailbox(rt_app)") orelse return error.NoMailboxDrain;
     const requests = std.mem.indexOf(u8, body, "\n    self.drainPoltergeistRequests();");
     const drained = requests != null;
     try testing.expect(drained);
@@ -23636,4 +26664,1183 @@ test "3572: stop tell records only immediate submission and has no deferred retr
     const ordinary = try codeOf(alloc, "\npub fn tellSurface(");
     defer alloc.free(ordinary);
     try std.testing.expect(std.mem.indexOf(u8, ordinary, "self.owed_tells.owe(id, text)") != null);
+}
+
+test "3798: approval auto-answers require launch auth and awaiting signal, fingerprint boxes, and hold claims across jitter" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    // Eligibility gate: all four must hold (supervisor + launch-time effective
+    // auto_approve + live agent + awaiting_approval hook/title signal).
+    try t.expect(approvalAutoEligible(true, true, true, true));
+    try t.expect(!approvalAutoEligible(false, true, true, true));
+    try t.expect(!approvalAutoEligible(true, false, true, true));
+    try t.expect(!approvalAutoEligible(true, true, false, true));
+    try t.expect(!approvalAutoEligible(true, true, true, false));
+
+    // Awaiting signal requires live hooks AND awaiting_approval; title alone
+    // never authorizes auto-pressing.
+    var agent: poltergeistpkg.Bus.Agent = .none;
+    try t.expect(!approvalAwaitingSignal(&agent));
+    agent.title_waits = true;
+    try t.expect(!approvalAwaitingSignal(&agent));
+    agent.state = .awaiting_approval;
+    try t.expect(!approvalAwaitingSignal(&agent));
+    agent.hooks = .live;
+    try t.expect(approvalAwaitingSignal(&agent));
+    agent.state = .in_turn;
+    try t.expect(!approvalAwaitingSignal(&agent));
+
+    // Restored history must never trigger runtime approval auto-answer.
+    const codex_says = try poltergeistpkg.Plugin.screenSaysFromJson(aa, "codex", @embedFile("plugin_codex_json"));
+    const codex: poltergeistpkg.Plugin.Manifest = .{ .key = "codex", .exec = "p", .screen_says = codex_says };
+    const manifests = [_]poltergeistpkg.Plugin.Manifest{codex};
+    const box_a =
+        \\Allow the polter MCP server to run tool "me"?
+        \\› 1. Allow   Run the tool and continue.
+        \\enter to submit | esc to cancel
+    ;
+    const box_b =
+        \\Allow the polter MCP server to run tool "group_post"?
+        \\› 1. Allow   Run the tool and continue.
+        \\enter to submit | esc to cancel
+    ;
+    var marker_buf: [256]u8 = undefined;
+    var old: std.Io.Writer.Allocating = .init(aa);
+    try old.writer.print("{s}\n{s}\n$ codex\n", .{ box_a, scrollback.boundaryLine(&marker_buf) });
+    try t.expect(approvalAutoMatchOnScreen(&manifests, "codex", old.written()) == null);
+
+    const hit_a = approvalAutoMatchOnScreen(&manifests, "codex", box_a).?;
+    const hit_b = approvalAutoMatchOnScreen(&manifests, "codex", box_b).?;
+    try t.expect(!std.mem.eql(u8, &hit_a.fingerprint, &hit_b.fingerprint));
+
+    // Behavioral test of considerApprovalTick + reconcileApprovalSession:
+    // consecutive distinct boxes answer once each; transient ineligibility
+    // holds the claim without replaying; first known session keeps the claim;
+    // changing from one known session to another drops the claim.
+    var answers: poltergeistpkg.StartupAnswers = .{ .alloc = t.allocator };
+    defer answers.deinit();
+    var sessions: std.AutoHashMapUnmanaged(poltergeistpkg.Bus.Id, u64) = .empty;
+    defer sessions.deinit(t.allocator);
+
+    const d1 = try considerApprovalTick(&answers, &sessions, 0x42, true, hit_a.fingerprint[0..], 1_000, .allowed, false, false);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Gate.press, d1.gate);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Verdict.answer, d1.verdict);
+    answers.sent(0x42);
+
+    // First session id discovered (`null` -> `sess-1`) must NOT drop the claim,
+    // AND must actually persist the session so a later switch to `sess-2` drops
+    // the old claim without any manual `sessions.put`.
+    var s1: poltergeistpkg.Bus.Agent = .none;
+    s1.session_id.set("sess-1");
+    const h1 = approvalSessionHash(&s1).?;
+    try reconcileApprovalSession(t.allocator, &answers, &sessions, 0x42, h1);
+    try t.expect(answers.claimOf(0x42) != null);
+    try t.expectEqual(@as(?u64, h1), sessions.get(0x42));
+
+    // Transient ineligibility while box_a stays up must keep the claim and
+    // must NOT replay when eligibility returns.
+    const d_jitter = try considerApprovalTick(&answers, &sessions, 0x42, false, hit_a.fingerprint[0..], 2_000, .allowed, false, false);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Verdict.wait, d_jitter.verdict);
+    try t.expect(answers.claimOf(0x42) != null);
+    const d_after_jitter = try considerApprovalTick(&answers, &sessions, 0x42, true, hit_a.fingerprint[0..], 3_000, .allowed, false, false);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Verdict.wait, d_after_jitter.verdict);
+
+    // Second distinct prompt under the exact same rule answers once too.
+    const d2 = try considerApprovalTick(&answers, &sessions, 0x42, true, hit_b.fingerprint[0..], 4_000, .allowed, false, false);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Gate.press, d2.gate);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Verdict.answer, d2.verdict);
+    answers.sent(0x42);
+
+    // Unknown session hash keeps the claim; known session change drops it.
+    var s_empty: poltergeistpkg.Bus.Agent = .none;
+    try t.expect(approvalSessionHash(&s_empty) == null);
+    try reconcileApprovalSession(t.allocator, &answers, &sessions, 0x42, null);
+    try t.expect(answers.claimOf(0x42) != null);
+    var s2: poltergeistpkg.Bus.Agent = .none;
+    s2.session_id.set("sess-2");
+    const h2 = approvalSessionHash(&s2).?;
+    try reconcileApprovalSession(t.allocator, &answers, &sessions, 0x42, h2);
+    try t.expect(answers.claimOf(0x42) == null);
+    try t.expectEqual(@as(?u64, h2), sessions.get(0x42));
+
+    // Gate blocks shielded / off / typing without spending tries.
+    const d_shield = try considerApprovalTick(&answers, &sessions, 0x43, true, hit_a.fingerprint[0..], 1_000, .shielded, false, false);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Gate.leave_it, d_shield.gate);
+    try t.expect(answers.claimOf(0x43) == null);
+    const d_off = try considerApprovalTick(&answers, &sessions, 0x43, true, hit_a.fingerprint[0..], 1_000, .off, false, false);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Gate.leave_it, d_off.gate);
+    try t.expect(answers.claimOf(0x43) == null);
+    const d_typing = try considerApprovalTick(&answers, &sessions, 0x43, true, hit_a.fingerprint[0..], 1_000, .allowed, false, true);
+    try t.expectEqual(poltergeistpkg.StartupAnswers.Gate.wait, d_typing.gate);
+    try t.expect(answers.claimOf(0x43) == null);
+
+    const reload = try codeOf(t.allocator, "\npub fn reloadPlugins(");
+    defer t.allocator.free(reload);
+    try t.expect(std.mem.indexOf(u8, reload, "approval_answers") == null);
+}
+
+test "3928: App webRead checks the authenticated generation and exact consent lifecycle" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const io = t.io;
+    const Pairing = poltergeistpkg.WebDebuggerPairing;
+    const Read = poltergeistpkg.WebDebugger.Read;
+    const terminal_id: poltergeistpkg.Bus.Id = 3928;
+    const Gate = struct {
+        app: *App,
+        now_ms: u64 = 100,
+        generation: u64 = 3,
+        online: bool = true,
+        closed: usize = 0,
+        closed_scope: ?Pairing.Scope = null,
+        cleared_before_close: bool = false,
+        revoked_before_clear: bool = false,
+        ticket: ?Pairing.Ticket = null,
+        enqueued: usize = 0,
+        send_deadline: u64 = 0,
+        claim_allowed: bool = false,
+        expire_on_claim: bool = false,
+        claim_calls: usize = 0,
+        claimed_scope: ?Pairing.Scope = null,
+        claim_references: usize = 0,
+        epoch_checks_to_jump: usize = 0,
+        jump_to: u64 = 0,
+        drop_on_jump: bool = false,
+
+        fn enqueue(ctx: *anyopaque, _: Pairing.Scope, ticket: Pairing.Ticket, deadline: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.enqueued += 1;
+            self.send_deadline = deadline;
+            self.ticket = ticket;
+            return true;
+        }
+        fn claim(ctx: *anyopaque, scope: Pairing.Scope, document: []const u8, deadline: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.claim_calls += 1;
+            if (!self.claim_allowed or !std.mem.eql(u8, document, "doc-123")) return false;
+            self.claimed_scope = scope;
+            self.claim_references += 1;
+            if (self.expire_on_claim) self.now_ms = deadline;
+            return true;
+        }
+        fn revokeSend(ctx: *anyopaque, scope: Pairing.Scope) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.revoked_before_clear = self.app.web_debugger != null and
+                Pairing.sameScope(self.app.web_debugger.?.scope(), scope);
+        }
+
+        fn cancel(ctx: *anyopaque, scope: Pairing.Scope) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.claimed_scope) |claimed| {
+                std.debug.assert(Pairing.sameScope(claimed, scope));
+                self.claim_references -= 1;
+            }
+            self.closed += 1;
+            self.closed_scope = scope;
+            self.cleared_before_close = self.app.web_debugger == null;
+        }
+        fn live(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.online;
+        }
+        fn sessionEpoch(ctx: *anyopaque, id: poltergeistpkg.Bus.Id, session: []const u8) ?poltergeistpkg.Server.SessionEpoch {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (id != terminal_id or self.generation == 0 or !std.mem.eql(u8, session, "session-full")) return null;
+            if (self.epoch_checks_to_jump != 0) {
+                self.epoch_checks_to_jump -= 1;
+                if (self.epoch_checks_to_jump == 0) {
+                    self.now_ms = self.jump_to;
+                    if (self.drop_on_jump) self.online = false;
+                }
+            }
+            return @enumFromInt(self.generation);
+        }
+        fn clock(ctx: *anyopaque) u64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.now_ms;
+        }
+        fn open(self: *@This(), candidates: []const WebDebuggerRequest.Candidate, id: u64) Pairing.Scope {
+            self.online = true;
+            self.app.web_debugger = .{
+                .id = id,
+                .deadline_ms = self.now_ms + 30_000,
+                .host = .{ .instance = 1, .connection = id },
+                .binding = .{ .page = .{ .generation = id, .document = 9 }, .lease = 1 },
+                .candidates = candidates,
+                .arena = .init(alloc),
+                .pairing = .init(alloc),
+                .mailbox = self,
+                .enqueue = enqueue,
+                .revoke_send = revokeSend,
+                .cancel = cancel,
+                .live = live,
+                .sessionEpoch = sessionEpoch,
+                .clock = clock,
+            };
+            return self.app.web_debugger.?.scope();
+        }
+    };
+
+    var app: App = undefined;
+    app.managed_cli_evidence = null;
+    app.alloc = alloc;
+    app.poltergeist = .init(alloc, .{});
+    defer app.poltergeist.deinit();
+    app.tasks = .init(alloc, .{});
+    defer app.tasks.deinit();
+    app.poltergeist_strays_said = false;
+    app.poltergeist_unrunnable_said = .{};
+    defer app.poltergeist_unrunnable_said.deinit(alloc);
+    app.web_debugger = null;
+    // The test drives deadline delivery itself rather than starting a
+    // wall-time wake thread.
+    app.web_debugger_wake = .{ .io = io, .fire = webDebuggerDue, .ctx = &app };
+    var gate: Gate = .{ .app = &app };
+    defer app.closeWebDebugger();
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena.allocator());
+    const user_base = try std.fs.path.join(arena.allocator(), &.{ root, "polter", "plugins" });
+    const bundle_base = try std.fs.path.join(arena.allocator(), &.{ root, "bundle" });
+    const bases: []const poltergeistpkg.Plugin.Base = &.{
+        .{ .path = user_base, .bundled = false },
+        .{ .path = bundle_base, .bundled = true },
+    };
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("XDG_CONFIG_HOME", root);
+    try tmp.dir.createDirPath(io, "polter/plugins");
+    try tmp.dir.createDirPath(io, "bundle/web-debugger");
+    try tmp.dir.writeFile(io, .{ .sub_path = "bundle/SHIPPED", .data = "web-debugger\n" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "bundle/web-debugger/plugin.json",
+        .data = "{\"key\":\"web-debugger\",\"preview\":{\"extensions\":[\".test\"],\"page\":\"ui/index.html\",\"reads\":\"file\"}}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "polter/plugins/web-debugger.json", .data = "{\"enabled\":true}" });
+    app.web_debugger_source_fixture = .{ .io = io, .env = &env, .bases = bases };
+
+    var event: poltergeistpkg.agent_event.Event = .none;
+    event.event = .session_started;
+    event.cli = "codex";
+    event.session_id = "session-full";
+    _ = try app.poltergeist.agentEvent(terminal_id, event, 1);
+    const task = try app.tasks.create(
+        "build",
+        "debug",
+        "This dispatch explicitly shares an aggregate error count for the selected page.",
+        "read count",
+        .feature,
+        terminal_id,
+        &.{},
+    );
+    try app.tasks.addSlot(task, "developer", "dev");
+    var session_buf: [96]u8 = undefined;
+    const via = app.sessionText(terminal_id, &session_buf);
+    try app.tasks.join(task, "developer", "dev", terminal_id, via, 1, true);
+    try app.tasks.markDispatchedForSession(task, "developer", terminal_id, via, event.session_id, 1);
+    const dispatch_generation = poltergeistpkg.Tasks.webDispatchGeneration(
+        app.tasks.get(task).?,
+        "developer",
+        terminal_id,
+        via,
+        event.session_id.?,
+    ).?;
+    const candidate: WebDebuggerRequest.Candidate = .{
+        .snapshot = .{
+            .candidate_id = 8,
+            .task = task,
+            .seat = "developer",
+            .terminal = terminal_id,
+            .session_generation = gate.generation,
+            .dispatch_generation = dispatch_generation,
+        },
+        .session = event.session_id.?,
+    };
+    var pending: poltergeistpkg.Server.Pending = .{
+        .alloc = alloc,
+        .arena = .init(alloc),
+        .caller = .{ .terminal = terminal_id },
+        .request = .web_diagnose,
+    };
+    defer pending.arena.deinit();
+    app.poltergeist_dispatching = &pending;
+    const read = poltergeistWebRead;
+
+    const candidates = [_]WebDebuggerRequest.Candidate{candidate};
+    const old_scope = gate.open(&candidates, 1);
+    try t.expect(try app.webDebuggerOpenVerified(null, "doc-123") == null);
+    try t.expect(!webDebuggerDocumentValid("bad/document"));
+    {
+        const request = &app.web_debugger.?;
+        gate.generation = 0;
+        try t.expectEqual(@as(usize, 0), (try app.webDebuggerCandidates(request)).len);
+        gate.generation = 3;
+        const dispatch = &app.tasks.list.items[0].dispatched[0];
+        dispatch.live = false;
+        try t.expectEqual(@as(usize, 0), (try app.webDebuggerCandidates(request)).len);
+        dispatch.live = true;
+        const built = try app.webDebuggerCandidates(request);
+        try t.expectEqual(@as(usize, 1), built.len);
+        try t.expectEqual(task, built[0].snapshot.task);
+        try t.expectEqualStrings("developer", built[0].snapshot.seat);
+        try t.expectEqual(dispatch_generation, built[0].snapshot.dispatch_generation);
+        request.candidates = built;
+    }
+    const first = (try app.webDebuggerPending(arena.allocator())).?;
+    const again = (try app.webDebuggerPending(arena.allocator())).?;
+    try t.expectEqual(first.candidates[0].candidate_id, again.candidates[0].candidate_id);
+    try t.expect(app.webDebuggerConfirm(1, again.candidates[0].candidate_id));
+    try t.expectEqual(WebDebuggerStatus.awaiting_redeem, app.webDebuggerStatus(1));
+    try t.expect(app.webDebuggerRedeem(old_scope, gate.ticket.?));
+    try t.expectEqual(@as(Read, .unauthorized), read(&app, alloc, terminal_id));
+    pending.web_session_generation = 2;
+    try t.expectEqual(@as(Read, .unauthorized), read(&app, alloc, terminal_id));
+    pending.web_session_generation = gate.generation;
+    try t.expectEqual(Read{ .count = 0 }, read(&app, alloc, terminal_id));
+    try t.expect(app.webDebuggerPublish(old_scope, 1, 7));
+    gate.online = false;
+    app.webDebuggerDisconnected(old_scope);
+    try t.expectEqual(@as(Read, .disconnected), read(&app, alloc, terminal_id));
+    gate.revoked_before_clear = false;
+    try t.expect(app.webDebuggerRevoke(1));
+    try t.expect(gate.revoked_before_clear);
+    try t.expect(gate.cleared_before_close);
+    try t.expect(!app.webDebuggerPublish(old_scope, 2, 8));
+    try t.expectEqual(@as(Read, .unauthorized), read(&app, alloc, terminal_id));
+
+    const new_scope = gate.open(&candidates, 2);
+    try t.expect(app.webDebuggerConfirm(2, candidate.snapshot.candidate_id));
+    try t.expect(app.webDebuggerRedeem(new_scope, gate.ticket.?));
+    try t.expect(!app.webDebuggerPublish(old_scope, 2, 8));
+    try t.expect(!app.webDebuggerRevoke(1));
+    app.webDebuggerDisconnected(old_scope);
+    try t.expectEqual(Read{ .count = 0 }, read(&app, alloc, terminal_id));
+    gate.now_ms += poltergeistpkg.WebDebugger.max_lease_ms;
+    app.tickWebDebugger(gate.now_ms);
+    try t.expectEqual(@as(usize, 2), gate.closed);
+    try t.expect(Pairing.sameScope(new_scope, gate.closed_scope.?));
+    try t.expectEqual(@as(Read, .unauthorized), read(&app, alloc, terminal_id));
+
+    const disable_scope = gate.open(&candidates, 3);
+    try t.expect(app.webDebuggerConfirm(3, candidate.snapshot.candidate_id));
+    try t.expect(app.webDebuggerRedeem(disable_scope, gate.ticket.?));
+    try tmp.dir.writeFile(io, .{ .sub_path = "polter/plugins/web-debugger.json", .data = "{\"enabled\":false}" });
+    pending.web_session_generation = gate.generation + 1;
+    try t.expectEqual(@as(Read, .unauthorized), read(&app, alloc, terminal_id));
+    try t.expectEqual(@as(usize, 2), gate.closed);
+    app.tickWebDebugger(gate.now_ms);
+    try t.expectEqual(@as(usize, 3), gate.closed);
+    try t.expect(Pairing.sameScope(disable_scope, gate.closed_scope.?));
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "polter/plugins/web-debugger.json", .data = "{\"enabled\":true}" });
+    pending.web_session_generation = gate.generation;
+    try t.expectEqual(@as(Read, .unauthorized), read(&app, alloc, terminal_id));
+    try t.expectEqual(WebDebuggerStatus.invalid, app.webDebuggerStatus(3));
+    try t.expect(!app.webDebuggerPublish(disable_scope, 1, 7));
+
+    _ = gate.open(&candidates, 4);
+    const snapshot = (try app.webDebuggerPending(arena.allocator())).?;
+    gate.generation += 1;
+    try t.expect(!app.webDebuggerConfirm(snapshot.request_id, snapshot.candidates[0].candidate_id));
+    try t.expect((try app.webDebuggerPending(arena.allocator())) == null);
+    try t.expect(app.webDebuggerRevoke(4));
+
+    gate.generation = 3;
+    const expiring_scope = gate.open(&candidates, 5);
+    const approval_deadline = app.web_debugger.?.deadline_ms;
+    gate.now_ms = approval_deadline - 1;
+    try t.expect(app.webDebuggerConfirm(5, candidate.snapshot.candidate_id));
+    gate.now_ms = approval_deadline;
+    try t.expect(!app.webDebuggerRedeem(expiring_scope, gate.ticket.?));
+    try t.expectEqual(WebDebuggerStatus.invalid, app.webDebuggerStatus(5));
+    try t.expect(Pairing.sameScope(expiring_scope, gate.closed_scope.?));
+
+    // The selected-candidate recheck can take us past approval, past the
+    // ticket TTL, or across EOF after issue. None may call the producer.
+    const before_enqueue = gate.enqueued;
+    for ([_]u64{ 30_000, Pairing.ticket_ttl_ms, 0 }, 6..) |elapsed, id| {
+        const late_scope = gate.open(&candidates, @intCast(id));
+        gate.epoch_checks_to_jump = 2;
+        if (elapsed == 30_000) gate.now_ms += 20_000;
+        gate.jump_to = app.web_debugger.?.deadline_ms - (30_000 - elapsed);
+        if (elapsed == 0) gate.jump_to = gate.now_ms;
+        gate.drop_on_jump = elapsed == 0;
+        try t.expect(!app.webDebuggerConfirm(@intCast(id), candidate.snapshot.candidate_id));
+        try t.expectEqual(before_enqueue, gate.enqueued);
+        try t.expect(Pairing.sameScope(late_scope, gate.closed_scope.?));
+    }
+    gate.drop_on_jump = false;
+
+    // Production entry is macOS main-thread-only. Exercise its real
+    // listener and managed epoch gates with a synthetic host mailbox.
+    if (comptime builtin.os.tag == .macos) {
+        try t.expect(isManagedCliTabThread());
+        const listener_id: poltergeistpkg.Server.ListenerId = @enumFromInt(1);
+        app.poltergeist_stopping = .init(false);
+        app.managed_seat_jobs_closed = false;
+        app.web_debugger_next_open = 8;
+        app.managed_cli_tab = null;
+        app.managed_cli_mutex = .init;
+        app.managed_cli_launches = null;
+        defer if (app.managed_cli_launches) |*launches| launches.deinit();
+        app.poltergeist_server = .{
+            .alloc = alloc,
+            .io = io,
+            .submit = .{ .ctx = undefined, .func = undefined },
+            .path = undefined,
+            .listener = undefined,
+            .listener_id = listener_id,
+            .slots = &.{},
+        };
+        const srv = &app.poltergeist_server.?;
+        defer srv.verified_sessions.deinit(alloc);
+        const key = try app.beginManagedCli(terminal_id);
+        var child = ManagedLaunch.ProcessRef.capturePosix(@intCast(std.c.getpid()));
+        try t.expect(app.attachManagedCliProcess(key, &child));
+        const epoch = (try app.registerManagedCliEpoch(key, null, null)).?.associated;
+        var flow: WebDebuggerVerifiedOpen = .{
+            .listener = @enumFromInt(2),
+            .connection = @enumFromInt(9),
+            .deadline_ms = gate.now_ms + 30_000,
+            .mailbox = &gate,
+            .clock = Gate.clock,
+            .live = Gate.live,
+            .claim = Gate.claim,
+            .enqueue = Gate.enqueue,
+            .revoke_send = Gate.revokeSend,
+            .cancel = Gate.cancel,
+            .sessionEpoch = Gate.sessionEpoch,
+        };
+        gate.online = true;
+        gate.generation = @intFromEnum(epoch) ^ 1;
+        const before_close = gate.closed;
+        try t.expect(try app.webDebuggerOpenVerified(flow, "doc-123") == null);
+        flow.listener = listener_id;
+        try t.expect(try app.webDebuggerOpenVerified(flow, "doc-123") == null);
+        try t.expectEqual(@as(usize, 0), gate.claim_calls);
+
+        gate.generation = @intFromEnum(epoch);
+        try t.expect(try app.webDebuggerOpenVerified(flow, "doc-123") == null);
+        try t.expectEqual(@as(usize, 1), gate.claim_calls);
+        try t.expectEqual(before_close, gate.closed);
+        try t.expectEqual(@as(usize, 0), gate.claim_references);
+
+        gate.claim_allowed = true;
+        flow.connection = @enumFromInt(10);
+        const claimed = (try app.webDebuggerOpenVerified(flow, "doc-123")).?;
+        try t.expectEqual(@as(u64, 10), claimed.host.connection);
+        try t.expectEqual(@as(usize, 1), gate.claim_references);
+        const opened = (try app.webDebuggerPending(arena.allocator())).?;
+        try t.expectEqual(@as(usize, 1), opened.candidates.len);
+        try t.expectEqual(@intFromEnum(epoch), opened.candidates[0].session_generation);
+        try t.expect(app.webDebuggerConfirm(opened.request_id, opened.candidates[0].candidate_id));
+        try t.expectEqual(gate.now_ms + Pairing.ticket_ttl_ms, gate.send_deadline);
+        try t.expect(app.webDebuggerRevoke(opened.request_id));
+        try t.expect(!app.webDebuggerRevoke(opened.request_id));
+        try t.expectEqual(before_close + 1, gate.closed);
+        try t.expectEqual(@as(usize, 0), gate.claim_references);
+        try t.expect(Pairing.sameScope(claimed, gate.closed_scope.?));
+
+        gate.expire_on_claim = true;
+        flow.connection = @enumFromInt(11);
+        try t.expect(try app.webDebuggerOpenVerified(flow, "doc-123") == null);
+        try t.expectEqual(@as(usize, 3), gate.claim_calls);
+        try t.expectEqual(before_close + 2, gate.closed);
+        try t.expectEqual(@as(usize, 0), gate.claim_references);
+        try t.expect(Pairing.sameScope(gate.claimed_scope.?, gate.closed_scope.?));
+        try t.expectEqual(@as(u64, 11), gate.closed_scope.?.host.connection);
+        try t.expect(app.web_debugger == null);
+
+        const HostMailbox = poltergeistpkg.Server.VerifiedWebHostMailbox;
+        const EventFixture = struct {
+            epoch: poltergeistpkg.Server.SessionEpoch,
+            refs: usize = 0,
+
+            fn retain(ctx: *anyopaque) void {
+                const fixture: *@This() = @ptrCast(@alignCast(ctx));
+                fixture.refs += 1;
+            }
+
+            fn release(ctx: *anyopaque) void {
+                const fixture: *@This() = @ptrCast(@alignCast(ctx));
+                fixture.refs -= 1;
+            }
+
+            fn lookup(ctx: *anyopaque, listener: poltergeistpkg.Server.ListenerId, id: poltergeistpkg.Bus.Id, session: []const u8) ?poltergeistpkg.Server.SessionEpoch {
+                const fixture: *@This() = @ptrCast(@alignCast(ctx));
+                if (listener != listener_id or id != terminal_id or !std.mem.eql(u8, session, "session-full")) return null;
+                return fixture.epoch;
+            }
+
+            var hints: usize = 0;
+            var posts: usize = 0;
+            var retry_posts: usize = 0;
+            var pending_hint: ?*VerifiedWebHostWake = null;
+
+            fn notify() callconv(.c) void {
+                hints += 1;
+            }
+
+            fn post(wake: *VerifiedWebHostWake) void {
+                std.debug.assert(pending_hint == null);
+                pending_hint = wake;
+                posts += 1;
+            }
+
+            fn postRetry(wake: *VerifiedWebHostWake) void {
+                retry_posts += 1;
+                post(wake);
+            }
+
+            fn deliverHint() void {
+                const wake = pending_hint orelse return;
+                pending_hint = null;
+                VerifiedWebHostWake.deliver(wake);
+            }
+
+            fn readFrame(peer_fd: c_int, bytes: []u8) !void {
+                const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+                const flags = std.c.fcntl(peer_fd, std.c.F.GETFL);
+                try t.expect(flags >= 0);
+                try t.expectEqual(@as(c_int, 0), std.c.fcntl(peer_fd, std.c.F.SETFL, flags | nonblock));
+                var remaining = bytes;
+                while (remaining.len != 0) {
+                    const received = std.c.recv(peer_fd, remaining.ptr, remaining.len, std.c.MSG.DONTWAIT);
+                    try t.expect(received > 0);
+                    remaining = remaining[@intCast(received)..];
+                }
+            }
+
+            fn submit(ctx: *anyopaque, posted: poltergeistpkg.Server.VerifiedWebHostEvent) bool {
+                const target: *App = @ptrCast(@alignCast(ctx));
+                // Use the real queue path without scheduling a native wake
+                // from the headless test harness.
+                return target.offerVerifiedWebHostEvent(posted, post);
+            }
+        };
+        var event_source: EventFixture = .{ .epoch = epoch };
+        const hooks: HostMailbox.Hooks = .{
+            .context = &event_source,
+            .retain = EventFixture.retain,
+            .release = EventFixture.release,
+            .session_epoch = EventFixture.lookup,
+            .notify_main = EventFixture.notify,
+        };
+        app.verified_web_host_opens = .{};
+        app.verified_web_host_opens.events.capacity_limit = 1;
+        EventFixture.hints = 0;
+        EventFixture.posts = 0;
+        EventFixture.retry_posts = 0;
+        defer EventFixture.deliverHint();
+        defer app.closeVerifiedWebHostOpens();
+        defer app.closeWebDebugger();
+        srv.running.store(true, .release);
+        srv.submit.ctx = &app;
+        srv.submit.verified_web_host_event = EventFixture.submit;
+
+        var peers: [13]std.c.fd_t = undefined;
+        var mailboxes: [13]*HostMailbox = undefined;
+        var opened_count: usize = 0;
+        defer {
+            for (mailboxes[0..opened_count], peers[0..opened_count]) |mailbox, peer_fd| {
+                mailbox.retire();
+                mailbox.release();
+                _ = std.c.close(peer_fd);
+            }
+        }
+        for (&mailboxes, &peers, 0..) |*mailbox, *peer, index| {
+            var pair: [2]std.c.fd_t = undefined;
+            try t.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
+            defer _ = std.c.close(pair[0]);
+            errdefer _ = std.c.close(pair[1]);
+            const now: std.Io.Timestamp = .now(io, .awake);
+            const milliseconds: u64 = @intCast(now.toMilliseconds());
+            mailbox.* = try HostMailbox.createVerified(listener_id, pair[0], milliseconds + 30_000, if (index == 4) null else hooks);
+            peer.* = pair[1];
+            opened_count += 1;
+        }
+
+        const late = mailboxes[0];
+        const busy = mailboxes[1];
+        try t.expect(srv.submitVerifiedWebHostOpen(late, "doc-late"));
+        try t.expectEqual(@as(u8, 2), late.refs.load(.acquire));
+        try t.expect(!srv.submitVerifiedWebHostOpen(busy, "doc-busy"));
+        try t.expectEqual(@as(u8, 1), busy.refs.load(.acquire));
+        try t.expect(!HostMailbox.live(busy));
+        const late_event = app.verified_web_host_opens.pop(io).?;
+        app.handleVerifiedWebHostOpen(late_event.open, late.approval_deadline_ms);
+        try t.expectEqual(@as(u8, 1), late.refs.load(.acquire));
+        try t.expect(!HostMailbox.live(late));
+        try t.expect(app.web_debugger == null);
+
+        const disconnected = mailboxes[2];
+        try t.expect(srv.submitVerifiedWebHostOpen(disconnected, "doc-gone"));
+        disconnected.retire();
+        app.drainVerifiedWebHostOpens(EventFixture.post);
+        try t.expectEqual(@as(u8, 1), disconnected.refs.load(.acquire));
+        try t.expect(app.web_debugger == null);
+
+        const good = mailboxes[3];
+        try t.expect(srv.submitVerifiedWebHostOpen(good, "doc-ok"));
+        app.drainVerifiedWebHostOpens(EventFixture.post);
+        try t.expectEqual(@as(u8, 2), good.refs.load(.acquire));
+        const consent = (try app.webDebuggerPending(arena.allocator())).?;
+        try t.expectEqual(@intFromEnum(good.connection_id), app.web_debugger.?.scope().host.connection);
+        const ack_text = "{\"ok\":true}\n";
+        var ack_buffer: [ack_text.len]u8 = undefined;
+        const ticket_prefix = "{\"ok\":true,\"ticket\":\"";
+        var ticket_buffer: [ticket_prefix.len + 64 + 3]u8 = undefined;
+        defer std.crypto.secureZero(u8, &ticket_buffer);
+        try t.expect(app.webDebuggerConfirm(consent.request_id, consent.candidates[0].candidate_id));
+        try good.sendOpenReply();
+        try EventFixture.readFrame(peers[3], &ticket_buffer);
+        try t.expectEqualStrings(ticket_prefix, ticket_buffer[0..ticket_prefix.len]);
+        var wire_ticket: Pairing.Ticket = undefined;
+        defer std.crypto.secureZero(u8, &wire_ticket);
+        _ = try std.fmt.hexToBytes(&wire_ticket, ticket_buffer[ticket_prefix.len..][0..64]);
+
+        {
+            const cmd = srv.postVerifiedWebHostCommand(good, .{ .redeem = wire_ticket }).?;
+            defer cmd.release();
+            try t.expectEqual(WebDebuggerStatus.awaiting_redeem, app.webDebuggerStatus(consent.request_id));
+            app.drainVerifiedWebHostOpens(EventFixture.post);
+            try t.expectEqual(WebDebuggerStatus.active, app.webDebuggerStatus(consent.request_id));
+            try t.expect(try good.sendCommandAck(cmd));
+            try EventFixture.readFrame(peers[3], &ack_buffer);
+            try t.expectEqualStrings(ack_text, &ack_buffer);
+        }
+        {
+            const cmd = srv.postVerifiedWebHostCommand(good, .{ .publish = .{ .sequence = 1, .count = 5 } }).?;
+            defer cmd.release();
+            app.drainVerifiedWebHostOpens(EventFixture.post);
+            try t.expect(try good.sendCommandAck(cmd));
+            try EventFixture.readFrame(peers[3], &ack_buffer);
+            try t.expectEqualStrings(ack_text, &ack_buffer);
+            const request = &app.web_debugger.?;
+            try t.expectEqual(Read{ .count = 5 }, request.pairing.read(
+                webDebuggerAccess(request, request.selected.?),
+                request.now(&app),
+            ));
+        }
+        {
+            const cmd = srv.postVerifiedWebHostCommand(good, .stop).?;
+            defer cmd.release();
+            app.drainVerifiedWebHostOpens(EventFixture.post);
+            try t.expect(app.web_debugger == null);
+            try t.expect(try good.sendCommandAck(cmd));
+            try EventFixture.readFrame(peers[3], &ack_buffer);
+            try t.expectEqualStrings(ack_text, &ack_buffer);
+        }
+        try t.expectEqual(@as(u8, 1), good.refs.load(.acquire));
+
+        const replacement = mailboxes[12];
+        try t.expect(srv.submitVerifiedWebHostOpen(replacement, "doc-next"));
+        app.drainVerifiedWebHostOpens(EventFixture.post);
+        const next_consent = (try app.webDebuggerPending(arena.allocator())).?;
+        srv.finishVerifiedWebHost(good);
+        app.drainVerifiedWebHostOpens(EventFixture.post);
+        try t.expectEqual(WebDebuggerStatus.pending, app.webDebuggerStatus(next_consent.request_id));
+        srv.finishVerifiedWebHost(replacement);
+        app.drainVerifiedWebHostOpens(EventFixture.post);
+        try t.expect(app.web_debugger == null);
+
+        const unproved = mailboxes[4];
+        try t.expect(!srv.submitVerifiedWebHostOpen(unproved, "doc-unproved"));
+        try t.expectEqual(@as(u8, 1), unproved.refs.load(.acquire));
+        try t.expect(!HostMailbox.live(unproved));
+
+        const stale = mailboxes[5];
+        try t.expect(srv.submitVerifiedWebHostOpen(stale, "doc-stale"));
+        srv.listener_id = @enumFromInt(2);
+        app.drainVerifiedWebHostOpens(EventFixture.post);
+        srv.listener_id = listener_id;
+        try t.expect(!HostMailbox.live(stale));
+        try t.expectEqual(@as(u8, 1), stale.refs.load(.acquire));
+        try t.expect(app.web_debugger == null);
+
+        // Many earlier events drained through ordinary ticks. Their one
+        // pending hint still owns no extra references to those mailboxes.
+        try t.expectEqual(@as(usize, 1), EventFixture.posts);
+        EventFixture.deliverHint();
+        try t.expectEqual(@as(usize, 1), EventFixture.hints);
+
+        app.verified_web_host_opens.events.capacity_limit = 0;
+        try t.expect(srv.submitVerifiedWebHostOpen(mailboxes[6], "doc-mailbox-error"));
+        try t.expectEqual(@as(usize, 2), EventFixture.posts);
+        EventFixture.deliverHint();
+        try t.expect(EventFixture.pending_hint == null);
+        const host_queue = &app.verified_web_host_opens;
+        try t.expectError(error.OutOfMemory, host_queue.afterMailboxDrain(io, error.OutOfMemory, EventFixture.postRetry));
+        try t.expect(EventFixture.pending_hint != null);
+        // No producer submitted again. Further failures share the same
+        // delayed notification, and the original error still escapes.
+        try t.expectError(error.OutOfMemory, host_queue.afterMailboxDrain(io, error.OutOfMemory, EventFixture.postRetry));
+        try t.expectEqual(@as(usize, 1), EventFixture.retry_posts);
+        try t.expectEqual(@as(usize, 3), EventFixture.posts);
+
+        for (mailboxes[7..9]) |mailbox| try t.expect(srv.submitVerifiedWebHostOpen(mailbox, "doc-batch"));
+        try t.expectEqual(@as(usize, 3), EventFixture.posts);
+        EventFixture.deliverHint();
+
+        const Interleave = struct {
+            producer: *poltergeistpkg.Server,
+            inject: []const *HostMailbox = &.{},
+            posted: usize = 0,
+            handled: usize = 0,
+
+            fn handle(state: *@This(), open_event: poltergeistpkg.Server.VerifiedWebHostEvent) void {
+                state.handled += 1;
+                open_event.reject();
+                const arrivals = state.inject;
+                state.inject = &.{};
+                for (arrivals) |mailbox| {
+                    if (state.producer.submitVerifiedWebHostOpen(mailbox, "doc-interleave")) state.posted += 1;
+                }
+            }
+        };
+        var interleave: Interleave = .{ .producer = srv };
+        app.verified_web_host_opens.drain(io, &interleave, Interleave.handle, EventFixture.post);
+        try t.expectEqual(@as(usize, 2), interleave.handled);
+        try t.expectEqual(@as(usize, 4), EventFixture.posts); // remainder, even with no new posts
+
+        EventFixture.deliverHint();
+        interleave.inject = mailboxes[9..11];
+        app.verified_web_host_opens.drain(io, &interleave, Interleave.handle, EventFixture.post);
+        try t.expectEqual(@as(usize, 2), interleave.posted);
+        try t.expectEqual(@as(usize, 4), interleave.handled);
+        try t.expectEqual(@as(u32, 1), host_queue.events.len);
+        // The producer hinted during the drain. Its hint still covers the
+        // item left after the drain, so the tail must not post another.
+        try t.expectEqual(@as(usize, 5), EventFixture.posts);
+
+        const closing = mailboxes[11];
+        try t.expect(srv.submitVerifiedWebHostOpen(closing, "doc-closing"));
+        try t.expectEqual(@as(usize, 5), EventFixture.posts); // join the already posted hint
+        app.closeVerifiedWebHostOpens();
+        try t.expectError(error.OutOfMemory, host_queue.afterMailboxDrain(io, error.OutOfMemory, EventFixture.postRetry));
+        try t.expectEqual(@as(usize, 1), EventFixture.retry_posts);
+        try t.expectEqual(@as(u8, 1), closing.refs.load(.acquire));
+        try t.expect(!HostMailbox.live(closing));
+        try t.expect(app.verified_web_host_opens.pop(io) == null);
+
+        const retired_fd = closing.fd;
+        for (mailboxes, peers) |mailbox, peer_fd| {
+            mailbox.release();
+            _ = std.c.close(peer_fd);
+        }
+        opened_count = 0;
+        try t.expectEqual(@as(usize, 0), event_source.refs);
+        try t.expectEqual(std.c.E.BADF, std.c.errno(std.c.fcntl(retired_fd, std.c.F.GETFD)));
+
+        // Deliver the detached hint after the provider and all FDs are
+        // gone. It only drops its own reference and never calls the host.
+        try t.expect(EventFixture.pending_hint != null);
+        const before_late = EventFixture.hints;
+        EventFixture.deliverHint();
+        try t.expectEqual(before_late, EventFixture.hints);
+    }
+}
+
+test "3928: verified CLI results reuse epochs, roll back a lost rotation and revoke the last flow" {
+    if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const Server = poltergeistpkg.Server;
+    const listener_id: Server.ListenerId = @enumFromInt(1);
+    const terminal_id: poltergeistpkg.Bus.Id = 42;
+    const Fixture = struct {
+        srv: *Server,
+        inbox: *ManagedCliEvidenceInbox,
+        early_result: ?VerifiedCliResult = null,
+        early_take: bool = false,
+        early_post: bool = false,
+        close_slot: ?usize = null,
+
+        fn observe(ctx: *anyopaque, flow: Server.AuthenticatedFlow) bool {
+            const fixture: *@This() = @ptrCast(@alignCast(ctx));
+            if (!ManagedCliEvidenceInbox.observe(fixture.inbox, flow)) return false;
+            if (fixture.early_result) |result| {
+                fixture.early_take = fixture.inbox.takeObservation() != null;
+                fixture.early_post = fixture.inbox.postVerifiedCliResult(result);
+            }
+            return true;
+        }
+
+        fn ready(ctx: *anyopaque, flow: Server.AuthenticatedFlow) void {
+            const fixture: *@This() = @ptrCast(@alignCast(ctx));
+            ManagedCliEvidenceInbox.ready(fixture.inbox, flow);
+        }
+
+        fn ended(ctx: *anyopaque, ended_flow: Server.AuthenticatedFlowEnd) void {
+            const fixture: *@This() = @ptrCast(@alignCast(ctx));
+            ManagedCliEvidenceInbox.ended(fixture.inbox, ended_flow);
+            if (fixture.close_slot) |index| {
+                // The retiring predecessor callback races loss of the
+                // distinct new flow before App can finish the bind.
+                fixture.srv.slots[index].flow_observation = null;
+                fixture.close_slot = null;
+            }
+        }
+
+        fn resultFor(key: ManagedLaunch.Key, index: usize, incarnation: u64) VerifiedCliResult {
+            var session: ManagedCliSessionText = .{ .len = 8 };
+            @memcpy(session.bytes[0..8], "cli-full");
+            return .{
+                .key = key,
+                .flow = .{
+                    .listener_id = key.listener_id,
+                    .id = @enumFromInt(index + 1),
+                    .terminal_id = key.terminal_id,
+                    .peer = null,
+                },
+                .deadline_ms = ManagedCliEvidenceInbox.clockMs() + 30_000,
+                .evidence = .{ .session = session, .incarnation = incarnation, .expected = null, .predecessor = null },
+            };
+        }
+    };
+
+    var app: App = undefined;
+    app.alloc = t.allocator;
+    app.managed_cli_tab = null;
+    app.managed_cli_mutex = .init;
+    app.managed_cli_launches = null;
+    app.managed_cli_sessions = .empty;
+    app.web_debugger = null;
+    app.poltergeist = .init(t.allocator, .{});
+    defer app.poltergeist.deinit();
+    defer app.managed_cli_sessions.deinit(t.allocator);
+    defer if (app.managed_cli_launches) |*launches| launches.deinit();
+
+    const Slot = std.meta.Elem(@FieldType(Server, "slots"));
+    var slots: [5]Slot = @splat(.{});
+    for (&slots, 0..) |*slot, index| {
+        slot.connection_id = @enumFromInt(index + 1);
+        slot.caller = .{ .terminal = terminal_id };
+        if (index != 0) slot.flow_observation = .{ .listener_id = listener_id, .registered = true };
+    }
+    const Quiet = struct {
+        fn notify() callconv(.c) void {}
+    };
+    const wake = try std.heap.page_allocator.create(VerifiedWebHostWake);
+    // Coalesce wake requests for this deterministic, headless fixture.
+    wake.* = .{ .notify_main = Quiet.notify, .state = .init(.posted) };
+    var inbox: ManagedCliEvidenceInbox = .{ .wake = wake };
+    defer inbox.close();
+    app.poltergeist_server = .{
+        .alloc = t.allocator,
+        .io = t.io,
+        .submit = .{
+            .ctx = undefined,
+            .func = undefined,
+            .verified_session_gate = .{ .ctx = &app, .live = managedCliEpochLive },
+            .authenticated_flow = Fixture.observe,
+            .authenticated_flow_ready = Fixture.ready,
+            .authenticated_flow_end = Fixture.ended,
+        },
+        .path = undefined,
+        .listener = undefined,
+        .listener_id = listener_id,
+        .slots = &slots,
+    };
+    const srv = &app.poltergeist_server.?;
+    defer srv.verified_sessions.deinit(t.allocator);
+    var fixture: Fixture = .{ .srv = srv, .inbox = &inbox };
+    srv.submit.ctx = &fixture;
+
+    const key = try app.beginManagedCli(terminal_id);
+    var child = ManagedLaunch.ProcessRef.capturePosix(@intCast(std.c.getpid()));
+    try t.expect(app.attachManagedCliProcess(key, &child));
+    var started: poltergeistpkg.agent_event.Event = .none;
+    started.event = .session_started;
+    started.cli = "codex";
+    started.session_id = "cli-full";
+    _ = try app.poltergeist.agentEvent(terminal_id, started, 1);
+
+    const first = Fixture.resultFor(key, 0, 1);
+    var unverified = first;
+    unverified.evidence = null;
+    try t.expect(!try app.applyVerifiedCliResult(srv, unverified));
+    try t.expectEqual(@as(usize, 0), srv.verified_sessions.count());
+    fixture.early_result = first;
+    srv.observeAuthenticatedFlow(0, first.flow);
+    try t.expect(!fixture.early_take and !fixture.early_post);
+    const observed = inbox.takeObservation().?;
+    try t.expectEqual(first.flow.id, observed.id);
+    try t.expect(inbox.postVerifiedCliResult(first));
+    try t.expect(try app.applyVerifiedCliResult(srv, inbox.takeResult().?));
+    const epoch = app.managed_cli_sessions.get(terminal_id).?.epoch.?;
+    try t.expect(try app.applyVerifiedCliResult(srv, Fixture.resultFor(key, 1, 1)));
+    try t.expectEqual(epoch, slots[1].session_epoch.?);
+
+    slots[0].flow_observation = null;
+    app.sweepManagedCliEvidence(srv);
+    try t.expectEqual(epoch, app.managed_cli_sessions.get(terminal_id).?.epoch.?);
+
+    var rotation = Fixture.resultFor(key, 2, 2);
+    rotation.evidence.?.expected = epoch;
+    rotation.evidence.?.predecessor = epoch;
+    fixture.close_slot = 2;
+    try t.expect(!try app.applyVerifiedCliResult(srv, rotation));
+    const revoked = app.managed_cli_sessions.get(terminal_id).?;
+    try t.expect(revoked.epoch == null and revoked.cursor != null);
+
+    var replacement = Fixture.resultFor(key, 3, 3);
+    replacement.evidence.?.predecessor = revoked.cursor;
+    try t.expect(try app.applyVerifiedCliResult(srv, replacement));
+    const new_epoch = app.managed_cli_sessions.get(terminal_id).?.epoch.?;
+    try t.expect(new_epoch != epoch);
+    try t.expect(!try app.applyVerifiedCliResult(srv, rotation));
+    try t.expect(!try app.applyVerifiedCliResult(srv, first));
+    try t.expect(srv.observedSessionLive(listener_id, terminal_id, new_epoch));
+    slots[3].flow_observation = null;
+    // EOF won before reuse. The fifth slot was observed but never bound.
+    // Consume the result before sweep to catch accidental lease revival.
+    try t.expect(!try app.applyVerifiedCliResult(srv, Fixture.resultFor(key, 4, 3)));
+    try t.expect(slots[4].session_epoch == null);
+    try t.expect(app.managed_cli_sessions.get(terminal_id).?.epoch == null);
+    try t.expect(!srv.observedSessionLive(listener_id, terminal_id, new_epoch));
+}
+
+test "3928: App drains only the managed launch that reports exit" {
+    const t = std.testing;
+    var app: App = undefined;
+    app.managed_cli_evidence = null;
+    app.managed_cli_mutex = .init;
+    app.managed_cli_end_due = .init(false);
+    app.managed_cli_launches = .init(t.allocator);
+    defer app.managed_cli_launches.?.deinit();
+    const listener_id: poltergeistpkg.Server.ListenerId = @enumFromInt(1);
+    const old_key = try app.managed_cli_launches.?.begin(listener_id, 42);
+    const replacement = try app.managed_cli_launches.?.restart(old_key);
+
+    try t.expect(!app.markManagedCliEnded(old_key));
+    try t.expect(!app.managed_cli_end_due.load(.acquire));
+    // The replacement has only a reservation when IO startup fails.
+    try t.expect(app.markManagedCliEnded(replacement));
+    try t.expect(app.managed_cli_end_due.swap(false, .acq_rel));
+    app.drainManagedClis(true);
+    try t.expect(app.managed_cli_launches.?.firstKey() == null);
+
+    const active = try app.managed_cli_launches.?.begin(listener_id, 42);
+    app.drainManagedClis(true);
+    try t.expect(app.managed_cli_launches.?.firstKey().?.eql(active));
+    app.drainManagedClis(false);
+    try t.expect(app.managed_cli_launches.?.firstKey() == null);
+}
+
+test "3928: managed association lost to exit revokes only its freshly issued epoch" {
+    if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const listener_id: poltergeistpkg.Server.ListenerId = @enumFromInt(1);
+    var app: App = undefined;
+    app.managed_cli_evidence = null;
+    app.alloc = t.allocator;
+    app.managed_cli_mutex = .init;
+    app.managed_cli_end_due = .init(false);
+    app.managed_cli_launches = null;
+    app.web_debugger = null;
+    defer if (app.managed_cli_launches) |*launches| launches.deinit();
+    app.poltergeist_server = .{
+        .alloc = t.allocator,
+        .io = t.io,
+        .submit = .{
+            .ctx = &app,
+            .func = undefined,
+            .verified_session_gate = .{ .ctx = &app, .live = managedCliEpochLive },
+        },
+        .path = undefined,
+        .listener = undefined,
+        .listener_id = listener_id,
+        .slots = &.{},
+    };
+    const srv = &app.poltergeist_server.?;
+    defer srv.verified_sessions.deinit(t.allocator);
+    const key = try app.beginManagedCli(42);
+    var first_child = ManagedLaunch.ProcessRef.capturePosix(@intCast(std.c.getpid()));
+    try t.expect(app.attachManagedCliProcess(key, &first_child));
+
+    const first = (try app.registerManagedCliEpoch(key, null, null)).?.associated;
+    try t.expect(managedCliEpochLive(&app, listener_id, 42, first));
+
+    // A newly issued Server epoch races the IO thread's ended mark before
+    // its association is committed on App. No tick has cleaned up yet.
+    const uncommitted = (try srv.registerVerifiedSession(listener_id, 42, first)).?;
+    try t.expect(app.markManagedCliEnded(key));
+    try t.expect(!managedCliEpochLive(&app, listener_id, 42, first));
+    const cursor = app.finishManagedCliEpoch(srv, key, first, uncommitted).revoked.?;
+    app.drainManagedClis(true);
+    try t.expect(app.managed_cli_launches.?.firstKey() == null);
+
+    const replacement = try app.beginManagedCli(42);
+    var second_child = ManagedLaunch.ProcessRef.capturePosix(@intCast(std.c.getpid()));
+    try t.expect(app.attachManagedCliProcess(replacement, &second_child));
+    const live_epoch = (try app.registerManagedCliEpoch(replacement, null, cursor)).?.associated;
+    try t.expect(app.finishManagedCliEpoch(srv, key, first, uncommitted).revoked == null);
+    try t.expect(managedCliEpochLive(&app, listener_id, 42, live_epoch));
+    try t.expect(srv.invalidateVerifiedSession(listener_id, 42, live_epoch) != null);
+}
+
+test "3928: a transient managed rotation failure can retry on the same launch" {
+    if (comptime builtin.os.tag != .macos and builtin.os.tag != .linux) return error.SkipZigTest;
+    const t = std.testing;
+    const listener_id: poltergeistpkg.Server.ListenerId = @enumFromInt(1);
+    var app: App = undefined;
+    app.alloc = t.allocator;
+    app.managed_cli_mutex = .init;
+    app.managed_cli_launches = null;
+    app.web_debugger = null;
+    defer if (app.managed_cli_launches) |*launches| launches.deinit();
+    app.poltergeist_server = .{
+        .alloc = t.allocator,
+        .io = t.io,
+        .submit = .{ .ctx = undefined, .func = undefined },
+        .path = undefined,
+        .listener = undefined,
+        .listener_id = listener_id,
+        .slots = &.{},
+    };
+    const srv = &app.poltergeist_server.?;
+    defer srv.verified_sessions.deinit(t.allocator);
+    const key = try app.beginManagedCli(42);
+    var child = ManagedLaunch.ProcessRef.capturePosix(@intCast(std.c.getpid()));
+    try t.expect(app.attachManagedCliProcess(key, &child));
+    const first = (try app.registerManagedCliEpoch(key, null, null)).?.associated;
+
+    const launches = &app.managed_cli_launches.?;
+    try t.expect(launches.expectsVerifiedEpoch(key, first));
+    const uncommitted = (try srv.registerVerifiedSession(listener_id, 42, first)).?;
+    // Force only the second OS identity check to see the wrong start time.
+    // The same launch and process remain registered during this interleave.
+    const saved_process = &launches.entries.getPtr(42).?.process.?;
+    const started = saved_process.posix.started;
+    saved_process.posix.started = started ^ 1;
+    try t.expect(launches.liveProcess(key) == null);
+    const cursor = app.finishManagedCliEpoch(srv, key, first, uncommitted).revoked.?;
+    saved_process.posix.started = started;
+
+    try t.expect(launches.expectsVerifiedEpoch(key, null));
+    try t.expect(!managedCliEpochLive(&app, listener_id, 42, first));
+    try t.expect(!managedCliEpochLive(&app, listener_id, 42, uncommitted));
+    try t.expect((try app.registerManagedCliEpoch(key, null, first)) == null);
+    try t.expect((try app.registerManagedCliEpoch(key, null, uncommitted)) == null);
+    const replacement = (try app.registerManagedCliEpoch(key, null, cursor)).?.associated;
+    try t.expect(launches.firstKey().?.eql(key));
+    try t.expect(managedCliEpochLive(&app, listener_id, 42, replacement));
+
+    try t.expect(app.finishManagedCliEpoch(srv, key, first, uncommitted).revoked == null);
+    try t.expect(managedCliEpochLive(&app, listener_id, 42, replacement));
+    try t.expect(!managedCliEpochLive(&app, listener_id, 42, first));
+}
+
+test {
+    _ = ManagedCliTab;
+}
+
+test "3928: asynchronous seat completion discards stale requests and revokes opening" {
+    const t = std.testing;
+    const Fixture = struct {
+        fn prepare(_: *const ManagedSeatLaunch.Request, _: Allocator, _: std.Io) !ManagedSeatLaunch.Result {
+            return error.FixturePreparationFailed;
+        }
+
+        fn notify() callconv(.c) void {}
+    };
+    const request = try ManagedSeatLaunch.Request.create(.{
+        .source = 7,
+        .task = 9,
+        .member = "worker",
+        .group = "work",
+        .role = "worker",
+        .cwd = "/work",
+        .home = "/home",
+        .search_path = "/bin",
+        .adapter = "/bundle/adapter",
+        .adapter_request = "{}",
+        .developer_instructions_arg = "",
+        .listener = @enumFromInt(1),
+        .deadline_ms = 100,
+    });
+    defer request.release();
+    const newer = try ManagedSeatLaunch.Request.create(request.scope);
+    defer newer.release();
+
+    const wake = try std.heap.page_allocator.create(ManagedSeatWake);
+    wake.* = .{ .notify_main = &Fixture.notify };
+    defer wake.unlink();
+    defer wake.release();
+    var job: ManagedSeatJob = .{
+        .request = request,
+        .prepare = &Fixture.prepare,
+        .arena = .init(t.allocator),
+        .io_impl = undefined,
+        .wake = wake,
+    };
+    defer job.arena.deinit();
+    try t.expect(job.completion(request, t.io) == null);
+    job.result = error.FixturePreparationFailed;
+    try t.expect(ManagedSeatJob.publishReady(&job.state));
+    try t.expect(job.completion(newer, t.io) == null);
+    try t.expect(job.completion(null, t.io) == null);
+    try t.expectError(error.FixturePreparationFailed, job.completion(request, t.io).?);
+    job.result = .{
+        .request = newer,
+        .adapter = "",
+        .native_executable = "",
+        .launch = .{ .argv = &.{}, .env = &.{}, .summary = null, .notes = &.{}, .hooks = false, .hooks_heard = .startup },
+    };
+    try t.expectError(error.ManagedPreparationStale, job.completion(request, t.io).?);
+    var app: App = undefined;
+    app.managed_seat_jobs_closed = false;
+    app.managed_cli_evidence = null;
+    app.managed_seat_preparing = null;
+    app.managed_seat_opening = request;
+    app.managed_seat_job = null;
+    app.shutdownManagedSeatJobs();
+    app.shutdownManagedSeatJobs();
+    try t.expect(app.managed_seat_opening == null);
+    try t.expect(!app.managedTabSubmissionOpen());
+    try t.expect(request.cancelled.load(.acquire));
+    try t.expect(!newer.cancelled.load(.acquire));
+    try t.expectError(error.ManagedPreparationCancelled, job.completion(request, t.io).?);
+}
+
+test "3928: managed seat wake delivers only an armed tick hint" {
+    const t = std.testing;
+    const Fixture = struct {
+        var calls: usize = 0;
+
+        fn notify() callconv(.c) void {
+            calls += 1;
+        }
+    };
+    Fixture.calls = 0;
+    const live = try std.heap.page_allocator.create(ManagedSeatWake);
+    live.* = .{ .notify_main = &Fixture.notify };
+    ManagedSeatWake.deliver(live);
+    live.unlink();
+    try t.expectEqual(@as(usize, 1), Fixture.calls);
+
+    const revoked = try std.heap.page_allocator.create(ManagedSeatWake);
+    revoked.* = .{ .notify_main = &Fixture.notify };
+    revoked.unlink();
+    ManagedSeatWake.deliver(revoked);
+    try t.expectEqual(@as(usize, 1), Fixture.calls);
+}
+
+test "3928: managed seat worker and shutdown hand off reclamation once" {
+    const t = std.testing;
+    var closing_first: std.atomic.Value(ManagedSeatJob.State) = .init(.running);
+    try t.expect(!ManagedSeatJob.retire(&closing_first));
+    try t.expect(!ManagedSeatJob.publishReady(&closing_first));
+    try t.expectEqual(ManagedSeatJob.State.retired, closing_first.load(.acquire));
+
+    var ready_first: std.atomic.Value(ManagedSeatJob.State) = .init(.running);
+    try t.expect(ManagedSeatJob.publishReady(&ready_first));
+    try t.expect(ManagedSeatJob.retire(&ready_first));
+    try t.expectEqual(ManagedSeatJob.State.retired, ready_first.load(.acquire));
 }

@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Polter Web Debugger",
+  "version": "0.2.1",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuUYm0Nb9aIMCwuBVJnikTvX5A12tpvx9p+H4l5jODJEXjxw5EQRudNr5Dsg7HfrOOb50ecHkOBKvgUQzoOLksR2Ezw/Le9P/yj5oeJgGDgpa5e7GppzSrJqRluk7tz078t+gAf0F/iS3SRAF5o+UUMInl5Bv2sbyYF4dY/Z9KUQQGVDCTGhi9EwbAIey72MWbZ3PO+NcT/cKeYR6n0ctH4WGkJcGOIBrHBmnYyM7ZPQ46OUJEGA9OOwXZJRqvi+bmw9XRWejHpRjDPE03miq8GK/3E5H7wxqUViquHOL5FfEVtpiRzLR2zU0cxuWFLMUZcOPsAjoLpd4aB78tycupQIDAQAB",
+  "description": "手动检查当前网页，查看检查期间发生的错误次数。",
+  "minimum_chrome_version": "106",
+  "permissions": ["activeTab", "scripting", "debugger"],
+  "optional_permissions": ["nativeMessaging"],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_title": "Polter Web Debugger",
+    "default_popup": "popup.html"
+  }
+}

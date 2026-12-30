@@ -2030,6 +2030,12 @@ pub struct Api {
     /// has no such export, and every other symbol missing stops the host
     /// (`load_api`). Without it the pages say nothing; the host still runs.
     pub app_control_page: Option<unsafe extern "C" fn(App, *const u8, usize, *mut u8, usize) -> usize>,
+
+    // Native Web Debugger consent. All four exports are optional and app-thread only.
+    pub app_web_debugger_pending: Option<unsafe extern "C" fn(App, *mut u8, usize) -> usize>,
+    pub app_web_debugger_status: Option<unsafe extern "C" fn(App, u64) -> u32>,
+    pub app_web_debugger_confirm: Option<unsafe extern "C" fn(App, u64, u64) -> bool>,
+    pub app_web_debugger_revoke: Option<unsafe extern "C" fn(App, u64) -> bool>,
     /// `ghostty_surface_persona_launch(surface, key, len, cli, len, err, cap)`.
     pub surface_persona_launch:
         unsafe extern "C" fn(Surface, *const u8, usize, *const u8, usize, *mut u8, usize) -> bool,

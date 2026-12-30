@@ -24,6 +24,7 @@ const shell_busy = @import("shell_busy.zig");
 const terminal = @import("../terminal/main.zig");
 const termio = @import("../termio.zig");
 const Command = @import("../Command.zig");
+const ManagedLaunch = @import("../poltergeist/WebDebuggerLaunch.zig");
 const ptypkg = @import("../pty.zig");
 const Pty = ptypkg.Pty;
 const EnvMap = std.process.Environ.Map;
@@ -45,9 +46,10 @@ const FlatpakHostCommand = if (!build_config.flatpak) struct {
 
 /// The subprocess state for our exec backend.
 subprocess: Subprocess,
+managed_cli_key: ?ManagedLaunch.Key = null,
 
-/// Initialize the exec state. This will NOT start it, this only sets
-/// up the internal state necessary to start it later.
+/// Initialize the exec state without starting the subprocess. Takes
+/// ownership of cfg.env on entry, including on error.
 pub fn init(
     alloc: Allocator,
     cfg: Config,
@@ -55,7 +57,7 @@ pub fn init(
     var subprocess = try Subprocess.init(alloc, cfg);
     errdefer subprocess.deinit();
 
-    return .{ .subprocess = subprocess };
+    return .{ .subprocess = subprocess, .managed_cli_key = cfg.managed_cli_key };
 }
 
 pub fn deinit(self: *Exec) void {
@@ -91,8 +93,20 @@ pub fn threadEnter(
     io: *termio.Termio,
     td: *termio.Termio.ThreadData,
 ) !void {
+    // Reserve a reaping owner before fork. A post-launch wait or kill
+    // error must not require spawning a fresh worker during teardown.
+    if (comptime builtin.os.tag.isDarwin()) {
+        if (self.subprocess.managed_direct) self.subprocess.managed_reaper = try ManagedChildReaper.init();
+    }
+    errdefer self.subprocess.stop();
+
     // Start our subprocess
-    const pty_fds = self.subprocess.start(alloc) catch |err| {
+    const rollback = &td.surface_mailbox.surface.managed_tab_rollback;
+    const boundary = if (comptime builtin.os.tag.isDarwin())
+        if (self.managed_cli_key != null) &rollback.spawn_boundary else null
+    else
+        null;
+    const pty_fds = self.subprocess.start(alloc, boundary) catch |err| {
         // If we specifically got this error then we are in the forked
         // process and our child failed to execute. If we DIDN'T
         // get this specific error then we're in the parent and
@@ -103,7 +117,17 @@ pub fn threadEnter(
         // The Command will output some additional information.
         std.process.exit(1);
     };
-    errdefer self.subprocess.stop();
+
+    if (boundary != null and rollback.closing.load(.acquire)) return error.ManagedSpawnClosed;
+
+    if (self.managed_cli_key) |key| {
+        // The command still owns its child and no exit waiter is armed.
+        // Never capture a PID supplied by the terminal or the sidecar.
+        var child = self.subprocess.captureManagedChild();
+        defer if (child) |*ref| ref.deinit();
+        if (!td.surface_mailbox.surface.app.attachManagedCliProcess(key, &child))
+            markManagedCliEnded(td.surface_mailbox, key);
+    }
 
     // Watcher to detect subprocess exit
     var process: ?xev.Process = if (self.subprocess.process) |v| switch (v) {
@@ -149,6 +173,7 @@ pub fn threadEnter(
     // Setup our threadata backend state to be our own
     td.backend = .{ .exec = .{
         .start = process_start,
+        .managed_cli_key = self.managed_cli_key,
         .write_stream = stream,
         .process = process,
         .read_thread = read_thread,
@@ -214,6 +239,7 @@ pub fn threadExit(self: *Exec, td: *termio.Termio.ThreadData) void {
     assert(td.backend == .exec);
     const exec = &td.backend.exec;
 
+    if (self.managed_cli_key != null) td.surface_mailbox.surface.managed_tab_rollback.closing.store(true, .release);
     if (exec.exited) self.subprocess.externalExit();
     self.subprocess.stop();
 
@@ -228,17 +254,22 @@ pub fn threadExit(self: *Exec, td: *termio.Termio.ThreadData) void {
     // signal that reports success and delivers nothing is worse than no quit
     // signal, because the code downstream is written as if it worked.
     if (comptime builtin.os.tag != .windows) {
-        switch (posix.errno(posix.system.write(exec.read_thread_pipe, "x", 1))) {
-            .SUCCESS => {},
+        if (builtin.os.tag.isDarwin() and self.managed_cli_key != null) {
+            closePipeEnd(exec.read_thread_pipe.?);
+            exec.read_thread_pipe = null;
+        } else {
+            switch (posix.errno(posix.system.write(exec.read_thread_pipe.?, "x", 1))) {
+                .SUCCESS => {},
 
-            // EPIPE means that our read thread is closed already, which is
-            // completely fine since that is what we were trying to achieve.
-            .PIPE => {},
+                // EPIPE means that our read thread is closed already, which is
+                // completely fine since that is what we were trying to achieve.
+                .PIPE => {},
 
-            else => |e| log.warn(
-                "error writing to read thread quit pipe err=E{s}",
-                .{@tagName(e)},
-            ),
+                else => |e| log.warn(
+                    "error writing to read thread quit pipe err=E{s}",
+                    .{@tagName(e)},
+                ),
+            }
         }
     }
 
@@ -407,10 +438,18 @@ pub fn resize(
     return try self.subprocess.resize(grid_size, screen_size);
 }
 
+pub fn markManagedCliEnded(mailbox: apprt.surface.Mailbox, key: ManagedLaunch.Key) void {
+    if (mailbox.surface.app.markManagedCliEnded(key)) mailbox.app.rt_app.wakeup();
+}
+
 fn processExitCommon(td: *termio.Termio.ThreadData, exit_code: u32) void {
     assert(td.backend == .exec);
     const execdata = &td.backend.exec;
     execdata.exited = true;
+    if (execdata.managed_cli_key) |key| {
+        markManagedCliEnded(td.surface_mailbox, key);
+        if (td.surface_mailbox.surface.managed_tab_rollback.closing.load(.acquire)) return;
+    }
 
     // Determine how long the process was running for.
     const runtime_ms: u64 = @max(
@@ -421,12 +460,19 @@ fn processExitCommon(td: *termio.Termio.ThreadData, exit_code: u32) void {
 
     // We always notify the surface immediately that the child has
     // exited and some metadata about the exit.
-    _ = td.surface_mailbox.push(.{
-        .child_exited = .{
-            .exit_code = exit_code,
-            .runtime_ms = runtime_ms,
-        },
-    }, .{ .forever = {} });
+    postProcessMessage(td, .{ .child_exited = .{
+        .exit_code = exit_code,
+        .runtime_ms = runtime_ms,
+    } });
+}
+
+fn postProcessMessage(td: *termio.Termio.ThreadData, msg: apprt.surface.Message) void {
+    if (td.backend.exec.managed_cli_key != null) {
+        const closing = &td.surface_mailbox.surface.managed_tab_rollback.closing;
+        while (!closing.load(.acquire)) {
+            if (td.surface_mailbox.push(msg, .{ .ns = 10 * std.time.ns_per_ms }) != 0) return;
+        }
+    } else _ = td.surface_mailbox.push(msg, .{ .forever = {} });
 }
 
 fn processExit(
@@ -435,8 +481,16 @@ fn processExit(
     _: *xev.Completion,
     r: xev.Process.WaitError!u32,
 ) xev.CallbackAction {
-    const exit_code = r catch unreachable;
-    processExitCommon(td_.?, exit_code);
+    const td = td_.?;
+    const exit_code = r catch |err| {
+        if (td.backend.exec.managed_cli_key == null) unreachable;
+        log.err("managed process watcher failed err={}", .{err});
+        // Do not mark the child reaped on an error. The stopped loop's
+        // teardown probes the original child before any signal or handoff.
+        td.loop.stop();
+        return .disarm;
+    };
+    processExitCommon(td, exit_code);
     return .disarm;
 }
 
@@ -516,9 +570,7 @@ fn termiosTimer(
         // We have to notify the surface that we're in password input.
         // We must block on this because the balanced true/false state
         // of this is critical to apprt behavior.
-        _ = td.surface_mailbox.push(.{
-            .password_input = password_input,
-        }, .{ .forever = {} });
+        postProcessMessage(td, .{ .password_input = password_input });
     }
 
     // Repeat the timer
@@ -646,6 +698,7 @@ pub const ThreadData = struct {
     /// Process start time and boolean of whether its already exited.
     start: std.Io.Timestamp,
     exited: bool = false,
+    managed_cli_key: ?ManagedLaunch.Key = null,
 
     /// The data stream is the main IO for the pty.
     write_stream: xev.Stream,
@@ -670,7 +723,7 @@ pub const ThreadData = struct {
 
     /// Reader thread state
     read_thread: std.Thread,
-    read_thread_pipe: posix.fd_t,
+    read_thread_pipe: ?posix.fd_t,
     read_thread_fd: posix.fd_t,
 
     /// The timer to detect termios state changes.
@@ -683,7 +736,7 @@ pub const ThreadData = struct {
     termios_mode: ptypkg.Mode = .{},
 
     pub fn deinit(self: *ThreadData, alloc: Allocator) void {
-        closePipeEnd(self.read_thread_pipe);
+        if (self.read_thread_pipe) |fd| closePipeEnd(fd);
 
         // Clear our write pool. We know we aren't ever going to do
         // any more IO since we stop our data stream below so we can just
@@ -703,6 +756,8 @@ pub const ThreadData = struct {
 
 pub const Config = struct {
     command: ?configpkg.Command = null,
+    managed_cli_key: ?ManagedLaunch.Key = null,
+    /// Consumed by init on success and failure.
     env: EnvMap,
     env_override: configpkg.RepeatableStringMap = .{},
     shell_integration: configpkg.Config.ShellIntegration = .detect,
@@ -733,6 +788,137 @@ pub const Config = struct {
     rt_post_fork_info: Command.RtPostForkInfo,
 };
 
+const ManagedChildStatus = enum { running, reaped, no_child, unknown };
+const ManagedChildHandoff = enum { done, probe_before_signal, reap_only };
+
+/// kqueue's process watcher reaps on the owning IO loop. After stopping
+/// that loop, WNOHANG=0 pins the direct child PID until our own wait.
+/// Unknown wait results never authorize a signal.
+fn stopManagedDarwinChild(pid: c_int, sys: anytype) ManagedChildHandoff {
+    if (pid <= 0) return .done;
+    return switch (sys.probe(pid)) {
+        .reaped, .no_child => .done,
+        .unknown => .probe_before_signal,
+        .running => blk: {
+            sys.killChild(pid);
+            break :blk switch (sys.probe(pid)) {
+                .reaped, .no_child => .done,
+                .running, .unknown => .reap_only,
+            };
+        },
+    };
+}
+
+const ManagedChildSyscalls = struct {
+    fn killChild(_: ManagedChildSyscalls, pid: c_int) void {
+        switch (posix.errno(std.c.kill(pid, posix.SIG.KILL))) {
+            .SUCCESS, .SRCH => {},
+            else => |err| log.err("managed child SIGKILL failed err={}", .{err}),
+        }
+    }
+
+    fn probe(_: ManagedChildSyscalls, pid: c_int) ManagedChildStatus {
+        const rc = posix.system.waitpid(pid, null, std.c.W.NOHANG);
+        return switch (posix.errno(rc)) {
+            .SUCCESS => if (rc == 0) .running else .reaped,
+            .CHILD => .no_child,
+            .INTR => .unknown,
+            else => |err| blk: {
+                log.err("managed child waitpid failed err={}", .{err});
+                break :blk .unknown;
+            },
+        };
+    }
+};
+
+/// No Surface, App or runtime IO reference survives handoff. The detached
+/// worker uses nonblocking waits. It only signals if the original
+/// owner made no attempt and a new probe proves child ownership.
+const ManagedChildReaper = struct {
+    // -1 means the IO owner has not handed off yet. 0 means there is
+    // nothing left to reap.
+    pid: std.atomic.Value(c_int) = .init(-1),
+    read_fd: posix.fd_t,
+    write_fd: posix.fd_t,
+    needs_signal: bool = false,
+
+    fn init() !*ManagedChildReaper {
+        const pipe = try internal_os.pipe();
+        errdefer closePipeEnd(pipe[0]);
+        errdefer closePipeEnd(pipe[1]);
+        const self = try std.heap.page_allocator.create(ManagedChildReaper);
+        errdefer std.heap.page_allocator.destroy(self);
+        self.* = .{ .read_fd = pipe[0], .write_fd = pipe[1] };
+        (try std.Thread.spawn(.{}, run, .{self})).detach();
+        return self;
+    }
+
+    fn release(self: *ManagedChildReaper, pid: c_int, disposition: ManagedChildHandoff) void {
+        const fd = self.write_fd;
+        self.needs_signal = disposition == .probe_before_signal;
+        self.pid.store(if (disposition == .done) 0 else pid, .release);
+        closePipeEnd(fd);
+    }
+
+    fn run(self: *ManagedChildReaper) void {
+        defer std.heap.page_allocator.destroy(self);
+        var no_fds: [0]posix.pollfd = .{};
+        var wake = [_]posix.pollfd{.{ .fd = self.read_fd, .events = posix.POLL.IN, .revents = 0 }};
+        const pid = while (true) {
+            const published = self.pid.load(.acquire);
+            if (published >= 0) break published;
+            _ = posix.poll(&wake, 100) catch {
+                _ = posix.poll(&no_fds, 100) catch {};
+            };
+        };
+        closePipeEnd(self.read_fd);
+        if (pid == 0) return;
+        const sys: ManagedChildSyscalls = .{};
+        var needs_signal = self.needs_signal;
+        while (true) {
+            switch (sys.probe(pid)) {
+                .reaped, .no_child => return,
+                .unknown => {},
+                .running => if (needs_signal) {
+                    sys.killChild(pid);
+                    needs_signal = false;
+                },
+            }
+            _ = posix.poll(&no_fds, 100) catch {};
+        }
+    }
+};
+
+test "3928: managed child retains unknown or live wait results without signaling unknown ownership" {
+    const Fake = struct {
+        initial: ManagedChildStatus,
+        final: ManagedChildStatus = .reaped,
+        signals: usize = 0,
+
+        fn probe(self: *@This(), _: c_int) ManagedChildStatus {
+            return if (self.signals == 0) self.initial else self.final;
+        }
+
+        fn killChild(self: *@This(), pid: c_int) void {
+            std.debug.assert(pid == 42);
+            self.signals += 1;
+        }
+    };
+    var sys: Fake = .{ .initial = .unknown };
+    try std.testing.expectEqual(ManagedChildHandoff.probe_before_signal, stopManagedDarwinChild(42, &sys));
+    try std.testing.expectEqual(@as(usize, 0), sys.signals);
+    sys.initial = .no_child;
+    try std.testing.expectEqual(ManagedChildHandoff.done, stopManagedDarwinChild(42, &sys));
+    sys.initial = .reaped;
+    try std.testing.expectEqual(ManagedChildHandoff.done, stopManagedDarwinChild(42, &sys));
+    try std.testing.expectEqual(@as(usize, 0), sys.signals);
+    sys.initial = .running;
+    sys.final = .running;
+    try std.testing.expectEqual(ManagedChildHandoff.done, stopManagedDarwinChild(-42, &sys));
+    try std.testing.expectEqual(ManagedChildHandoff.reap_only, stopManagedDarwinChild(42, &sys));
+    try std.testing.expectEqual(@as(usize, 1), sys.signals);
+}
+
 const Subprocess = struct {
     const c = @import("posix_c");
 
@@ -744,6 +930,8 @@ const Subprocess = struct {
     screen_size: renderer.ScreenSize,
     pty: ?Pty = null,
     process: ?Process = null,
+    managed_direct: bool = false,
+    managed_reaper: ?*ManagedChildReaper = null,
 
     rt_pre_exec_info: Command.RtPreExecInfo,
     rt_post_fork_info: Command.RtPostForkInfo,
@@ -771,15 +959,19 @@ const Subprocess = struct {
     /// Initialize the subprocess. This will NOT start it, this only sets
     /// up the internal state necessary to start it later.
     pub fn init(gpa: Allocator, cfg: Config) !Subprocess {
+        // This function owns the map even if validation or argv copying
+        // fails. The caller no longer frees its moved value.
+        var env = cfg.env;
+        errdefer env.deinit();
+
         // We have a lot of maybe-allocations that all share the same lifetime
         // so use an arena so we don't end up in an accounting nightmare.
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const alloc = arena.allocator();
 
-        // Get our env. If a default env isn't provided by the caller
-        // then we get it ourselves.
-        var env = cfg.env;
+        // Reject or copy the managed argv before modifying the environment.
+        const managed_args = if (cfg.managed_cli_key != null) try managedDirectArgs(alloc, cfg.command) else null;
 
         // If we have a resources dir then set our env var.
         //
@@ -929,7 +1121,7 @@ const Subprocess = struct {
         var detected_shell: ?shell_integration.Shell = null;
 
         // Setup our shell integration, if we can.
-        const shell_command: configpkg.Command = shell: {
+        const shell_command: configpkg.Command = if (managed_args) |args| .{ .direct = args } else shell: {
             // **The Windows arm below is unreachable today, and changed
             // anyway.**
             //
@@ -1015,7 +1207,7 @@ const Subprocess = struct {
         // **After the integration, because it depends on it**: PowerShell
         // switches to UTF-8 from inside the integration script, so whether
         // that script was injected decides what can be done (task 1778).
-        const command: configpkg.Command = if (comptime builtin.os.tag == .windows) utf8: {
+        const command: configpkg.Command = if (managed_args != null) shell_command else if (comptime builtin.os.tag == .windows) utf8: {
             const r = try console_utf8.apply(
                 alloc,
                 shell_command,
@@ -1131,7 +1323,7 @@ const Subprocess = struct {
         }
 
         // Build our args list
-        const args: []const [:0]const u8 = execCommand(
+        const args: []const [:0]const u8 = if (managed_args) |direct| direct else execCommand(
             alloc,
             command,
             internal_os.passwd,
@@ -1177,6 +1369,7 @@ const Subprocess = struct {
             .env = env,
             .cwd = cwd,
             .args = args,
+            .managed_direct = managed_args != null,
 
             .rt_pre_exec_info = cfg.rt_pre_exec_info,
             .rt_post_fork_info = cfg.rt_post_fork_info,
@@ -1196,13 +1389,28 @@ const Subprocess = struct {
         self.* = undefined;
     }
 
+    fn managedSpawnDirectory(proposed: ?[:0]const u8) ![:0]const u8 {
+        const cwd = proposed orelse return error.ManagedCliWorkingDirectoryRequired;
+        if (!std.fs.path.isAbsolute(cwd) or std.mem.indexOfScalar(u8, cwd, 0) != null)
+            return error.ManagedCliWorkingDirectoryRequired;
+        // Check early so an invalid plan fails before allocating a PTY.
+        // Command still enforces the final change in the child.
+        const io = global.io();
+        var dir = try std.Io.Dir.openDirAbsolute(io, cwd, .{});
+        defer dir.close(io);
+        var inside = try dir.openDir(io, ".", .{});
+        inside.close(io);
+        return cwd;
+    }
+
     /// Start the subprocess. If the subprocess is already started this
     /// will crash.
-    pub fn start(self: *Subprocess, alloc: Allocator) !struct {
+    pub fn start(self: *Subprocess, alloc: Allocator, boundary: ?*Command.SpawnBoundary) !struct {
         read: Pty.Fd,
         write: Pty.Fd,
     } {
         assert(self.pty == null and self.process == null);
+        const managed_cwd: ?[:0]const u8 = if (self.managed_direct) try managedSpawnDirectory(self.cwd) else null;
 
         // This function is funny because on POSIX systems it can
         // fail in the forked process. This is flipped to true if
@@ -1219,25 +1427,15 @@ const Subprocess = struct {
         });
         self.pty = pty;
         errdefer if (!in_child) {
-            if (comptime builtin.os.tag != .windows) {
-                _ = posix.system.close(pty.slave);
-            }
-
             pty.deinit();
             self.pty = null;
         };
-
-        // Cleanup we only run in our parent when we successfully start
-        // the process.
+        // One parent owner regardless of whether a post-fork hook failed
+        // after publishing the child into self.process.
+        defer if (comptime builtin.os.tag != .windows) {
+            if (!in_child) _ = posix.system.close(pty.slave);
+        };
         defer if (!in_child and self.process != null) {
-            if (comptime builtin.os.tag != .windows) {
-                // Once our subcommand is started we can close the slave
-                // side. This prevents the slave fd from being leaked to
-                // future children.
-                _ = posix.system.close(pty.slave);
-            }
-
-            // Successful start we can clear out some memory.
             if (self.env) |*env| {
                 env.deinit();
                 self.env = null;
@@ -1246,10 +1444,9 @@ const Subprocess = struct {
 
         log.debug("starting command command={f}", .{ArgsFormatter{ .args = self.args }});
 
-        // If we can't access the cwd, then don't set any cwd and inherit.
-        // This is important because our cwd can be set by the shell (OSC 7)
-        // and we don't want to break new windows.
-        const cwd: ?[:0]const u8 = if (self.cwd) |proposed| cwd: {
+        // Ordinary terminals may inherit the current directory if their
+        // shell-provided OSC 7 directory has gone away.
+        const cwd: ?[:0]const u8 = if (managed_cwd) |required| required else if (self.cwd) |proposed| cwd: {
             if ((comptime build_config.flatpak) and internal_os.isFlatpak()) {
                 // Flatpak sandboxing prevents access to certain reserved paths
                 // regardless of configured permissions. Perform a test spawn
@@ -1326,8 +1523,11 @@ const Subprocess = struct {
         var cmd: Command = .{
             .path = self.args[0],
             .args = self.args,
+            .exact_executable = self.managed_direct,
             .env = if (self.env) |*env| env else null,
             .cwd = cwd,
+            .cwd_required = self.managed_direct,
+            .spawn_boundary = boundary,
             .stdin = if (builtin.os.tag == .windows) null else .{
                 .handle = pty.slave,
                 .flags = .{ .nonblocking = false },
@@ -1376,7 +1576,13 @@ const Subprocess = struct {
                     return err;
                 },
 
-                else => return err,
+                else => {
+                    // A parent post-fork hook may fail after Command has
+                    // recorded its child. Keep exact ownership for the
+                    // outer IO error cleanup.
+                    if (boundary != null and cmd.pid != null) self.process = .{ .fork_exec = cmd };
+                    return err;
+                },
             }
         };
         errdefer killCommand(&cmd) catch |err| {
@@ -1412,11 +1618,22 @@ const Subprocess = struct {
         self.process = null;
     }
 
-    /// Stop the subprocess. This is safe to call anytime. This will wait
-    /// for the subprocess to register that it has been signalled, but not
-    /// for it to terminate, so it will not block.
-    /// This does not close the pty.
+    /// Stop and reap the subprocess on the owning thread. Does not close
+    /// the PTY. After a managed launch, this runs on the IO worker.
     pub fn stop(self: *Subprocess) void {
+        if (comptime builtin.os.tag.isDarwin()) {
+            if (self.managed_reaper) |reaper| {
+                self.managed_reaper = null;
+                const pid = if (self.process) |process| switch (process) {
+                    .fork_exec => |cmd| cmd.pid orelse 0,
+                    .flatpak => unreachable,
+                } else 0;
+                self.process = null;
+                const disposition = stopManagedDarwinChild(pid, ManagedChildSyscalls{});
+                reaper.release(pid, disposition);
+                return;
+            }
+        }
         switch (self.process orelse return) {
             .fork_exec => |*cmd| {
                 // Note: this will also wait for the command to exit, so
@@ -1620,6 +1837,44 @@ const Subprocess = struct {
         const pids = internal_os.job.stoppable(alloc, members, internal_os.job.win.pidOf(shell)) catch return null;
         defer alloc.free(pids);
         return internal_os.job.win.stop(pids);
+    }
+
+    fn captureManagedChild(self: *const Subprocess) ?ManagedLaunch.ProcessRef {
+        const proc = switch (self.process orelse return null) {
+            .fork_exec => |cmd| cmd,
+            .flatpak => return null,
+        };
+        const child = proc.pid orelse return null;
+        if (comptime builtin.os.tag == .windows) {
+            const k32 = struct {
+                extern "kernel32" fn DuplicateHandle(
+                    windows.HANDLE,
+                    windows.HANDLE,
+                    windows.HANDLE,
+                    *windows.HANDLE,
+                    windows.DWORD,
+                    windows.BOOL,
+                    windows.DWORD,
+                ) callconv(.winapi) windows.BOOL;
+            };
+            const own_process = windows.exp.kernel32.GetCurrentProcess();
+            var duplicate: windows.HANDLE = undefined;
+            if (k32.DuplicateHandle(
+                own_process,
+                child,
+                own_process,
+                &duplicate,
+                0,
+                windows.FALSE,
+                std.os.windows.DUPLICATE_SAME_ACCESS,
+            ) == windows.FALSE) return null;
+            var owned: ?windows.HANDLE = duplicate;
+            defer if (owned) |handle| {
+                _ = windows.exp.kernel32.CloseHandle(handle);
+            };
+            return ManagedLaunch.ProcessRef.takeWindowsChild(&owned);
+        }
+        return ManagedLaunch.ProcessRef.capturePosix(@intCast(child));
     }
 
     pub fn childPid(self: *const Subprocess) ?u64 {
@@ -1840,10 +2095,14 @@ pub const ReadThread = struct {
             compat_fd.close(pipeline.idle_write_fd);
         };
 
+        const rollback = if (io.surface_mailbox.surface.managed_cli_key != null)
+            &io.surface_mailbox.surface.managed_tab_rollback.closing
+        else
+            null;
         const gather_thread = std.Thread.spawn(
             .{},
             gatherMainPosix,
-            .{ fd, quit, &pipeline },
+            .{ fd, quit, &pipeline, rollback },
         ) catch |err| {
             // If we can't spawn a thread the process is already
             // doomed (every surface spawns several), so don't try
@@ -1920,7 +2179,12 @@ pub const ReadThread = struct {
     /// bridging the kernel queue's refill gaps for saturated streams,
     /// and publishes each batch to the parse stage. This thread owns
     /// all fd monitoring, including the quit fd.
-    fn gatherMainPosix(fd: posix.fd_t, quit: posix.fd_t, pipeline: *Pipeline) void {
+    fn gatherMainPosix(
+        fd: posix.fd_t,
+        quit: posix.fd_t,
+        pipeline: *Pipeline,
+        rollback: ?*const std.atomic.Value(bool),
+    ) void {
         if (builtin.os.tag.isDarwin()) {
             internal_os.macos.pthread_setname_np(&"io-gather".*);
             setQosClass();
@@ -1945,7 +2209,15 @@ pub const ReadThread = struct {
             .{ .fd = pipeline.idle_read_fd, .events = posix.POLL.IN, .revents = undefined },
         };
 
+        const quit_events: @FieldType(posix.pollfd, "revents") = if (rollback != null)
+            posix.POLL.IN | posix.POLL.HUP
+        else
+            posix.POLL.IN;
+
         while (true) {
+            if (rollback) |requested| {
+                if (requested.load(.acquire)) return;
+            }
             // Claim the next free buffer. This blocks only when the
             // parse stage is a full ring behind, which is exactly when
             // we should stop reading and let the kernel queue exert
@@ -2031,7 +2303,7 @@ pub const ReadThread = struct {
 
                         // On a quit signal we deliver what we have
                         // and stop.
-                        if (pollfds[1].revents & posix.POLL.IN != 0) {
+                        if (pollfds[1].revents & quit_events != 0) {
                             log.info("read thread got quit signal", .{});
                             fatal = true;
                             break :gather;
@@ -2109,13 +2381,15 @@ pub const ReadThread = struct {
 
             // Wait for data. The idle fd is sliced off: the parse
             // stage only writes to it while we're bridging.
-            _ = posix.poll(pollfds[0..2], -1) catch |err| {
+            // Observe managed rollback even if another fork temporarily
+            // inherited the quit pipe before its close-on-exec took effect.
+            _ = posix.poll(pollfds[0..2], if (rollback != null) 100 else -1) catch |err| {
                 log.warn("poll failed on read thread, exiting early err={}", .{err});
                 return;
             };
 
             // If our quit fd is set, we're done.
-            if (pollfds[1].revents & posix.POLL.IN != 0) {
+            if (pollfds[1].revents & quit_events != 0) {
                 log.info("read thread got quit signal", .{});
                 return;
             }
@@ -2348,6 +2622,61 @@ fn splitWindowsShell(
     if (any) try args.append(alloc, try alloc.dupeZ(u8, cur.items));
 
     return try args.toOwnedSlice(alloc);
+}
+
+/// The native managed entry checks this before reserving a surface. Exec
+/// checks it again before taking a private copy of argv.
+pub fn validateManagedDirect(argv: []const [:0]const u8) !void {
+    if (argv.len == 0 or !managedExecutablePath(builtin.os.tag == .windows, argv[0]))
+        return error.ManagedCliRequiresDirectCommand;
+    for (argv) |arg| {
+        if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.ManagedCliRequiresDirectCommand;
+    }
+    if (internal_os.isFlatpak()) return error.ManagedCliUnavailableInFlatpak;
+}
+
+fn managedExecutablePath(is_windows: bool, path: []const u8) bool {
+    if (!is_windows) return std.fs.path.isAbsolutePosix(path);
+    // Only drive-qualified native .exe paths. In particular reject UNC,
+    // device paths, current-drive roots, ADS and Win32-trimmed components.
+    if (path.len < 8 or !std.ascii.isAlphabetic(path[0]) or path[1] != ':' or path[2] != '\\')
+        return false;
+    if (!std.ascii.endsWithIgnoreCase(path, ".exe") or
+        std.mem.indexOfAny(u8, path[3..], "/:\"<>|?*") != null)
+        return false;
+    for (path) |byte| {
+        if (byte < 0x20) return false;
+    }
+    var components = std.mem.splitScalar(u8, path[3..], '\\');
+    while (components.next()) |component| {
+        if (component.len == 0 or std.mem.endsWith(u8, component, " ") or
+            std.mem.endsWith(u8, component, ".") or windowsDeviceComponent(component)) return false;
+    }
+    return true;
+}
+
+fn windowsDeviceComponent(component: []const u8) bool {
+    const dot = std.mem.indexOfScalar(u8, component, '.') orelse component.len;
+    const stem = std.mem.trimEnd(u8, component[0..dot], " ");
+    for ([_][]const u8{ "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" }) |reserved| {
+        if (std.ascii.eqlIgnoreCase(stem, reserved)) return true;
+    }
+    if (stem.len < 4) return false;
+    if (!std.ascii.eqlIgnoreCase(stem[0..3], "COM") and !std.ascii.eqlIgnoreCase(stem[0..3], "LPT")) return false;
+    const suffix = stem[3..];
+    return (suffix.len == 1 and suffix[0] >= '0' and suffix[0] <= '9') or
+        std.mem.eql(u8, suffix, "¹") or std.mem.eql(u8, suffix, "²") or std.mem.eql(u8, suffix, "³");
+}
+
+fn managedDirectArgs(alloc: Allocator, command: ?configpkg.Command) ![]const [:0]const u8 {
+    const direct = switch (command orelse return error.ManagedCliRequiresDirectCommand) {
+        .direct => |args| args,
+        .shell => return error.ManagedCliRequiresDirectCommand,
+    };
+    try validateManagedDirect(direct);
+    const owned = try alloc.alloc([:0]const u8, direct.len);
+    for (direct, owned) |arg, *out| out.* = try alloc.dupeZ(u8, arg);
+    return owned;
 }
 
 fn execCommand(
@@ -2911,4 +3240,89 @@ test "splitWindowsShell: an empty quoted run is still an argument" {
     try std.testing.expectEqualStrings("prog", out[0]);
     try std.testing.expectEqualStrings("", out[1]);
     try std.testing.expectEqualStrings("tail", out[2]);
+}
+
+test "3928: managed direct spawn never uses a shell command or PATH lookup" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    try t.expectError(error.ManagedCliRequiresDirectCommand, managedDirectArgs(alloc, .{ .shell = "claude arg" }));
+    try t.expectError(error.ManagedCliRequiresDirectCommand, managedDirectArgs(alloc, .{ .direct = &.{"claude"} }));
+    if (internal_os.isFlatpak()) return;
+    const absolute: [:0]const u8 = if (builtin.os.tag == .windows) "C:\\tools\\claude.exe" else "/opt/tools/claude";
+    const argv = try managedDirectArgs(alloc, .{ .direct = &.{ absolute, "single argument" } });
+    try t.expectEqual(@as(usize, 2), argv.len);
+    try t.expectEqualStrings(absolute, argv[0]);
+    try t.expectEqualStrings("single argument", argv[1]);
+}
+
+test "3928: managed exec consumes environment on early and later startup errors" {
+    const t = std.testing;
+    const launch_key: ManagedLaunch.Key = .{
+        .listener_id = @enumFromInt(1),
+        .terminal_id = 42,
+        .launch_id = @enumFromInt(1),
+    };
+    inline for (.{ false, true }) |direct| {
+        var env = EnvMap.init(t.allocator);
+        env.put("MANAGED_ENV_TEST", "owned") catch |err| {
+            env.deinit();
+            return err;
+        };
+        const absolute: [:0]const u8 = if (builtin.os.tag == .windows) "C:\\tools\\claude.exe" else "/opt/tools/claude";
+        const long_resource_dir = "/" ++ ("x" ** (std.fs.max_path_bytes + 32)) ++ "/resources";
+        // The second failure occurs after mutating env when TERMINFO no
+        // longer fits. testing.allocator checks both consumed maps for leaks.
+        const expected = if (!direct) error.ManagedCliRequiresDirectCommand else if (internal_os.isFlatpak())
+            error.ManagedCliUnavailableInFlatpak
+        else
+            error.NoSpaceLeft;
+        try t.expectError(expected, Exec.init(t.allocator, .{
+            .command = if (direct) .{ .direct = &.{absolute} } else .{ .shell = "claude" },
+            .managed_cli_key = launch_key,
+            .env = env,
+            .console_utf8 = false,
+            .resources_dir = long_resource_dir,
+            .term = "xterm-256color",
+            .rt_pre_exec_info = undefined,
+            .rt_post_fork_info = undefined,
+        }));
+    }
+}
+
+test "3928: managed Windows executable must be a drive-qualified native path" {
+    const t = std.testing;
+    try t.expect(managedExecutablePath(true, "C:\\Program Files\\Claude\\claude.EXE"));
+    for ([_][]const u8{
+        "\\tools\\claude.exe",
+        "C:claude.exe",
+        "\\\\host\\share\\claude.exe",
+        "\\\\?\\C:\\claude.exe",
+        "C:\\tools\\..\\claude.exe",
+        "C:\\tools \\claude.exe",
+        "C:\\tools\\claude:alt.exe",
+        "C:\\tools\\claude.cmd",
+        "C:\\tools\\NUL.exe",
+        "C:\\tools\\COM¹.exe",
+    }) |path| try t.expect(!managedExecutablePath(true, path));
+}
+
+test "3928: managed spawn rejects a missing or non-directory working directory" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = try tmp.dir.realPathFileAlloc(t.io, ".", alloc);
+    const missing = try std.fs.path.joinZ(alloc, &.{ root, "missing" });
+    const regular_file = try std.fs.path.joinZ(alloc, &.{ root, "file" });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "" });
+
+    try t.expectError(error.ManagedCliWorkingDirectoryRequired, Subprocess.managedSpawnDirectory(null));
+    try t.expectError(error.FileNotFound, Subprocess.managedSpawnDirectory(missing));
+    // The system's error for opening a regular file as a directory can
+    // vary, but the managed path must never accept it or inherit a cwd.
+    if (Subprocess.managedSpawnDirectory(regular_file)) |_| return error.TestUnexpectedResult else |_| {}
 }

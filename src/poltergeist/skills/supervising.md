@@ -1476,6 +1476,8 @@ authorises you now. Say what you would write.
 
 ## Plugins: what one is
 
+For Polter Web Debugger installation or updates, read `skill_read("web-debugger")`.
+
 A plugin is a program installed beside Polter. It subscribes to events and
 **calls the same tools you do, over the same wire** — there is no second
 vocabulary. **It is never a supervisor**: it gets what an *unmarked* terminal

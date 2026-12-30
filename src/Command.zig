@@ -57,6 +57,9 @@ const PostForkFn = fn (*Command) PostForkError!void;
 /// adding a null terminator since POSIX systems are so common.
 path: [:0]const u8,
 
+/// An explicitly managed absolute executable bypasses Windows name search.
+exact_executable: bool = false,
+
 /// Command-line arguments. It is the responsibility of the caller to set
 /// args[0] to the command. If args is empty then args[0] will automatically
 /// be set to equal path.
@@ -70,6 +73,10 @@ env: ?*const EnvMap = null,
 /// Working directory to change to in the child process. If not set, the
 /// working directory of the calling process is preserved.
 cwd: ?[:0]const u8 = null,
+
+/// Abort before executing if the selected working directory cannot be used.
+cwd_required: bool = false,
+spawn_boundary: ?*SpawnBoundary = null,
 
 /// The file handle to set for stdin/out/err. If this isn't set, we do
 /// nothing explicitly so it is up to the behavior of the operating system.
@@ -164,10 +171,29 @@ pub const RtPostForkInfo = if (@hasDecl(apprt.runtime, "post_fork")) apprt.runti
     }
 };
 
+/// A single owner's fork and close arbitration. After begin wins, the
+/// existing child owner must finish that attempt and clean up its PID.
+pub const SpawnBoundary = struct {
+    const State = enum(u8) { available, starting, closed };
+    state: std.atomic.Value(State) = .init(.available),
+
+    pub fn begin(self: *SpawnBoundary) bool {
+        return self.state.cmpxchgStrong(.available, .starting, .acq_rel, .acquire) == null;
+    }
+
+    pub fn close(self: *SpawnBoundary) void {
+        self.state.store(.closed, .release);
+    }
+};
+
 /// Start the subprocess. This returns immediately once the child is started.
 ///
 /// After this is successful, self.pid is available.
 pub fn start(self: *Command, alloc: Allocator) !void {
+    if (self.cwd_required) {
+        const cwd = self.cwd orelse return error.WorkingDirectoryRequired;
+        if (cwd.len == 0) return error.WorkingDirectoryRequired;
+    }
     // Use an arena allocator for the temporary allocations we need in this func.
     // IMPORTANT: do all allocation prior to the fork(). I believe it is undefined
     // behavior if you malloc between fork and exec. The source of the Zig
@@ -195,7 +221,10 @@ fn startPosix(self: *Command, arena: Allocator) !void {
     else
         @compileError("missing env vars");
 
-    // Fork.
+    // Linearize with close after all fallible pre-fork preparation.
+    if (self.spawn_boundary) |boundary| {
+        if (!boundary.begin()) return error.ManagedSpawnClosed;
+    }
     const pid = try fork();
 
     if (pid != 0) {
@@ -215,13 +244,10 @@ fn startPosix(self: *Command, arena: Allocator) !void {
     if (self.stderr) |f| setupFd(f.handle, posix.STDERR_FILENO) catch
         return error.ExecFailedInChild;
 
-    // Setup our working directory.
-    //
-    // NOTE: this can fail if we don't have permission to go to this directory
-    // or if due to race conditions it doesn't exist or any various other
-    // reasons. We don't want to crash the entire process if this fails so we
-    // ignore it. We don't log because that'll show up in the output.
-    if (self.cwd) |cwd| _ = posix.system.chdir(cwd);
+    // Keep the existing best-effort directory change for ordinary tabs.
+    if (!self.cwd_required) {
+        if (self.cwd) |cwd| _ = posix.system.chdir(cwd);
+    }
 
     // Restore any rlimits that were set by Ghostty. This might fail but
     // any failures are ignored (its best effort).
@@ -230,6 +256,17 @@ fn startPosix(self: *Command, arena: Allocator) !void {
     // If there are pre exec callbacks, call them now.
     if (self.os_pre_exec) |f| if (f(self)) |exitcode| posix.system.exit(exitcode);
     if (self.rt_pre_exec) |f| if (f(self)) |exitcode| posix.system.exit(exitcode);
+
+    // Managed children must enter the planned directory at the final
+    // exec boundary, even if the parent's check previously succeeded.
+    if (self.cwd_required) {
+        const entered = if (self.cwd) |cwd| posix.system.chdir(cwd) == 0 else false;
+        if (!entered) {
+            const message = "Polter: could not enter the managed CLI working directory.\n";
+            _ = posix.system.write(posix.STDERR_FILENO, message, message.len);
+            return error.ExecFailedInChild;
+        }
+    }
 
     const err: posix.E = execve: {
         // This functionality has been taken from Zig stdlib, a simplified
@@ -316,13 +353,17 @@ fn fork() !posix.pid_t {
 fn startWindows(self: *Command, arena: Allocator) !void {
     const cwd_w = if (self.cwd) |cwd| try std.unicode.utf8ToUtf16LeAllocZ(arena, cwd) else null;
 
-    // Pass null for lpApplicationName and put the program as the first
-    // token of lpCommandLine. This lets CreateProcessW perform the
+    // Ordinary terminals pass null for lpApplicationName and put the
+    // program in the first token of lpCommandLine. This lets CreateProcessW perform the
     // standard program search (parent-app dir, CWD, system dirs, PATH)
     // and append ".exe" when the name has no extension, which is what
     // users expect for bare commands like `wsl ~` or `pwsh.exe`.
     // It also preserves the child's argv[0] as written by the caller
     // rather than replacing it with the resolved absolute path.
+    const application_w = if (self.exact_executable)
+        try std.unicode.utf8ToUtf16LeAllocZ(arena, self.path)
+    else
+        null;
     const command_line = if (self.args.len > 0)
         try windowsCreateCommandLine(arena, self.args)
     else
@@ -504,7 +545,7 @@ fn startWindows(self: *Command, arena: Allocator) !void {
     windows.lockSpawn(global.io());
     windows.spawnTrace("shell CreateProcessW", .begin, 0);
     const created = windows.exp.kernel32.CreateProcessW(
-        null,
+        if (application_w) |application| application.ptr else null,
         command_line_w.ptr,
         null,
         null,
@@ -1672,4 +1713,70 @@ test "spawnError names the code CreateProcessW reported" {
     // `unexpectedError` -- a mapping that quietly named everything would pass
     // every assertion above and would be a different bug.
     try testing.expectEqual(error.Unexpected, spawnError(.INVALID_FUNCTION));
+}
+
+test "3928: final POSIX chdir failure aborts the managed child only" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    var td = try TempDir.init();
+    defer td.deinit();
+    var child_stderr = try createTestStderr(testing.io, td.dir);
+    defer child_stderr.close(testing.io);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const root = try td.dir.realPathFileAlloc(testing.io, ".", alloc);
+    const cwd = try std.fs.path.joinZ(alloc, &.{ root, "gone" });
+    try td.dir.createDir(testing.io, "gone", .default_dir);
+    try td.dir.deleteDir(testing.io, "gone");
+
+    for ([_]bool{ true, false }) |required| {
+        var cmd: Command = .{
+            .path = "/bin/sh",
+            .args = &.{ "/bin/sh", "-c", "exit 42" },
+            .cwd = cwd,
+            .cwd_required = required,
+            .stderr = child_stderr,
+            .os_pre_exec = null,
+            .rt_pre_exec = null,
+            .rt_post_fork = null,
+            .rt_pre_exec_info = undefined,
+            .rt_post_fork_info = undefined,
+        };
+        try cmd.testingStart();
+        const status = try cmd.wait(true);
+        try testing.expect(status == .Exited);
+        try testing.expectEqual(@as(u8, if (required) 1 else 42), status.Exited);
+    }
+}
+
+test "3928: managed close and fork grant one startup attempt" {
+    const t = std.testing;
+    var closed_first: SpawnBoundary = .{};
+    closed_first.close();
+    try t.expect(!closed_first.begin());
+    if (comptime builtin.os.tag == .macos) {
+        var command: Command = .{
+            .path = "/usr/bin/true",
+            .args = &.{"/usr/bin/true"},
+            .spawn_boundary = &closed_first,
+            .os_pre_exec = null,
+            .rt_pre_exec = null,
+            .rt_pre_exec_info = undefined,
+            .rt_post_fork = null,
+            .rt_post_fork_info = undefined,
+        };
+        if (command.start(t.allocator)) |_| {
+            _ = try command.wait(true);
+            return error.ManagedForkAfterClose;
+        } else |err| {
+            try t.expect(err == error.ManagedSpawnClosed);
+            try t.expect(command.pid == null);
+        }
+    }
+
+    var fork_first: SpawnBoundary = .{};
+    try t.expect(fork_first.begin());
+    try t.expect(!fork_first.begin());
+    fork_first.close();
+    try t.expect(!fork_first.begin());
 }

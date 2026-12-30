@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Polter Web Debugger P0",
+  "version": "0.1.0",
+  "minimum_chrome_version": "118",
+  "incognito": "not_allowed",
+  "permissions": ["activeTab", "debugger", "nativeMessaging"],
+  "background": { "service_worker": "worker.js" },
+  "action": { "default_popup": "popup.html" }
+}

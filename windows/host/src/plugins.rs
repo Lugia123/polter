@@ -248,6 +248,13 @@ fn parse_manifest(key: &str, dir: &Path, text: &str) -> Option<Plugin> {
         .map_err(|e| plogf!("[plug] {}: manifest will not parse: {}", key, e))
         .ok()?;
 
+    // Match the core's discovery key for Web Debugger, including a user
+    // copy installed under a different folder name.
+    let key = match v.get("key").and_then(serde_json::Value::as_str) {
+        Some(declared) if declared == "web-debugger" || key == "web-debugger" => declared,
+        _ => key,
+    };
+
     let name = v
         .get("name")
         .map(as_str)
@@ -907,12 +914,12 @@ fn parse_settings(key: &str, text: &str) -> (bool, BTreeMap<String, String>) {
 
 /// Every plugin this build can see, shipped first, then the user's own.
 pub fn catalog() -> Vec<Plugin> {
-    let mut out: Vec<Plugin> = Vec::new();
     // Asked once for the whole listing rather than once per plugin: it is a
     // property of the window, not of any plugin.
     let prefs = interface_languages();
 
-    if let Some(d) = user_dir() {
+    let user = user_dir();
+    if let Some(d) = &user {
         // process-wide: the directory the catalog is read from: one per process
         plogf!("[plug] config dir {}", d.display());
     }
@@ -923,7 +930,16 @@ pub fn catalog() -> Vec<Plugin> {
     // process-wide: which of the three catalog cases holds; a fact about a directory
     plogf!("[plug] {}", shipped_note());
 
-    for base in [shipped_dir(), user_dir()].into_iter().flatten() {
+    let plugins = catalog_at(shipped_dir(), user, &prefs);
+    // process-wide: the plugin catalog, built from disk and shared by every window
+    plogf!("[plug] catalog: {} plugins", plugins.len());
+    plugins
+}
+
+fn catalog_at(shipped: Option<PathBuf>, user: Option<PathBuf>, prefs: &[String]) -> Vec<Plugin> {
+    let mut out: Vec<Plugin> = Vec::new();
+    for (base, user) in [(shipped, false), (user, true)] {
+        let Some(base) = base else { continue };
         let Ok(entries) = std::fs::read_dir(&base) else {
             continue;
         };
@@ -940,28 +956,34 @@ pub fn catalog() -> Vec<Plugin> {
             if key.starts_with('_') {
                 continue;
             }
-            if out.iter().any(|p| p.key == key) {
-                continue;
-            }
             let Ok(text) = std::fs::read_to_string(dir.join("plugin.json")) else {
                 continue;
             };
             if let Some(mut p) = parse_manifest(key, &dir, &text) {
+                let previous = out.iter().position(|entry| entry.key == p.key);
+                if let Some(index) = previous {
+                    // Keep the first user copy, matching core discovery order.
+                    if !user || p.key != "web-debugger" || out[index].dir.parent() == Some(base.as_path()) {
+                        continue;
+                    }
+                }
                 // The plugin's own translations, if it carries any for this
                 // person's language. Read here, next to the manifest, so the
                 // page never has to know that two files were involved.
-                apply_text(&mut p, load_text(&dir, &prefs));
-                let (enabled, values) = read_settings(key, &dir);
+                apply_text(&mut p, load_text(&dir, prefs));
+                let (enabled, values) = read_settings(&p.key, &dir);
                 p.enabled = enabled;
                 p.values = values;
-                out.push(p);
+                if let Some(index) = previous {
+                    out[index] = p;
+                } else {
+                    out.push(p);
+                }
             }
         }
     }
 
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
-    // process-wide: the plugin catalog, built from disk and shared by every window
-    plogf!("[plug] catalog: {} plugins", out.len());
     out
 }
 
@@ -1192,6 +1214,30 @@ mod shipped_tests {
                 None => std::env::remove_var("POLTER_RESOURCES_DIR"),
             }
         }
+    }
+
+    #[test]
+    fn web_debugger_user_override_is_found_under_either_directory_name() {
+        let tmp = std::env::temp_dir().join(format!("polter-web-debugger-catalog-{}", std::process::id()));
+        let shipped = tmp.join("shipped");
+        let user = tmp.join("user");
+        let bundled = shipped.join("web-debugger");
+        let manifest = r#"{"key":"web-debugger","name":"Web Debugger"}"#;
+        std::fs::create_dir_all(&bundled).unwrap();
+        std::fs::write(bundled.join("plugin.json"), manifest).unwrap();
+
+        for folder in ["web-debugger", "my-local-debugger"] {
+            let local = user.join(folder);
+            std::fs::create_dir_all(&local).unwrap();
+            std::fs::write(local.join("plugin.json"), manifest).unwrap();
+            let catalog = catalog_at(Some(shipped.clone()), Some(user.clone()), &[]);
+            std::fs::remove_dir_all(&local).unwrap();
+            assert_eq!(catalog.len(), 1);
+            assert_eq!(catalog[0].key, "web-debugger");
+            assert_eq!(catalog[0].dir, local);
+        }
+
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     /// **The defect this replaces.** The shipped directory has to be the one

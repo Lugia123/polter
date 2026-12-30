@@ -995,6 +995,20 @@ typedef struct {
   ghostty_action_new_tab_by_e by;
 } ghostty_action_new_tab_s;
 
+// macOS only. An opaque plan for synchronous main-thread consumption.
+// A host that cannot create the requested tab must refuse the action.
+typedef struct {
+  uint64_t plan_id;
+} ghostty_action_poltergeist_new_managed_tab_s;
+
+// Synchronous main-thread finalization. The action target is the precise
+// new surface. A refused commit leaves it pending for rollback. The host
+// owns the handle returned by ghostty_surface_new_managed_cli.
+typedef struct {
+  uint64_t plan_id;
+  bool commit;
+} ghostty_action_poltergeist_finish_managed_tab_s;
+
 // apprt.action.OpenConfig
 typedef enum {
   // Open the config in the OS default editor.
@@ -1580,6 +1594,8 @@ typedef enum {
   GHOSTTY_ACTION_POLTERGEIST_PANE,
   GHOSTTY_ACTION_POLTERGEIST_NEW_STACKED,
   GHOSTTY_ACTION_POLTERGEIST_MOVE_PANE,
+  GHOSTTY_ACTION_POLTERGEIST_NEW_MANAGED_TAB,
+  GHOSTTY_ACTION_POLTERGEIST_FINISH_MANAGED_TAB,
 } ghostty_action_tag_e;
 
 typedef union {
@@ -1639,6 +1655,8 @@ typedef union {
   ghostty_action_poltergeist_pane_s poltergeist_pane;
   ghostty_action_poltergeist_new_stacked_s poltergeist_new_stacked;
   ghostty_action_poltergeist_move_pane_s poltergeist_move_pane;
+  ghostty_action_poltergeist_new_managed_tab_s poltergeist_new_managed_tab;
+  ghostty_action_poltergeist_finish_managed_tab_s poltergeist_finish_managed_tab;
 } ghostty_action_u;
 
 typedef struct {
@@ -1760,6 +1778,9 @@ GHOSTTY_API ghostty_app_t ghostty_app_new(const ghostty_runtime_config_s*,
                                              ghostty_config_t);
 GHOSTTY_API void ghostty_app_free(ghostty_app_t);
 GHOSTTY_API void ghostty_app_quitting(ghostty_app_t);
+// macOS main thread only. Synchronously cancels and disables managed tab
+// submissions for this App. The host retains ownership of the handle.
+GHOSTTY_API void ghostty_app_cancel_managed_tabs(ghostty_app_t app);
 // The personas the user has defined, for building a menu from. Same "write
 // what fits, return the real total" rule as above; `buf` may be NULL when
 // `cap` is 0. The strings belong to the core and are valid until the next
@@ -1795,6 +1816,39 @@ GHOSTTY_API bool ghostty_app_control_act(ghostty_app_t, const char*, uintptr_t, 
 // length first. Zero bytes means the core has no answer yet: draw nothing.
 // App thread only.
 GHOSTTY_API uintptr_t ghostty_app_control_page(ghostty_app_t, const char*, uintptr_t, char*, uintptr_t);
+
+// Web Debugger consent for native UI only. Call on the app thread.
+// Pending copies a JSON snapshot using the control snapshot buffer rule.
+// Zero means no available request or insufficient buffer. Supply room for
+// a trailing NUL in addition to the reported size. A snapshot contains opaque
+// request and candidate IDs plus task, seat, terminal and session/dispatch
+// generations. Integers are JSON integer tokens and must be decoded as u64.
+GHOSTTY_API uintptr_t ghostty_app_web_debugger_pending(ghostty_app_t, char*, uintptr_t);
+// Status values: 0 invalid, 1 pending, 2 awaiting redemption, 3 sharing.
+GHOSTTY_API uint32_t ghostty_app_web_debugger_status(ghostty_app_t, uint64_t);
+GHOSTTY_API bool ghostty_app_web_debugger_confirm(ghostty_app_t, uint64_t, uint64_t);
+GHOSTTY_API bool ghostty_app_web_debugger_revoke(ghostty_app_t, uint64_t);
+// Independent native authorization for browser attach. The pending snapshot
+// carries a mandatory scope string: observe, control, or interact.
+// Interact permits requests for per-operation confirmation in Chrome.
+// Same snapshot buffer rule as error-count consent. Status is 0 invalid,
+// 1 pending, or 3 active. Call on the app thread.
+GHOSTTY_API uintptr_t ghostty_app_attach_debugger_pending(ghostty_app_t, char*, uintptr_t);
+GHOSTTY_API uint32_t ghostty_app_attach_debugger_status(ghostty_app_t, uint64_t);
+GHOSTTY_API bool ghostty_app_attach_debugger_confirm(ghostty_app_t, uint64_t, uint64_t);
+GHOSTTY_API bool ghostty_app_attach_debugger_revoke(ghostty_app_t, uint64_t);
+// Native instance selection before a task's browser authorization. Zero
+// means no offer. Roles are 1 error count, 2 DOM summary, 3 browser debugging.
+// Only a user action on the App thread may call choose.
+GHOSTTY_API uint64_t ghostty_app_web_host_offer(ghostty_app_t, uint32_t*);
+GHOSTTY_API bool ghostty_app_web_host_choose(ghostty_app_t, uint64_t, bool);
+// Expensive signature check. Call off the App thread; the static basename
+// is returned only for a sealed, configured release.
+GHOSTTY_API const char* ghostty_web_host_agent_plist_name(void);
+// App thread. Pass true only after the system reports the service enabled.
+// A global disable must wait for stopped before unregistering the agent.
+GHOSTTY_API void ghostty_app_web_host_service_enabled(ghostty_app_t, bool);
+GHOSTTY_API bool ghostty_app_web_host_service_stopped(ghostty_app_t);
 // The five `files_*` requests, for a host and not for an agent: reading and
 // editing one file of a working directory through a capability ticket
 // (src/poltergeist/files/Tickets.zig, task 2573; the hosts' own door is
@@ -1996,6 +2050,21 @@ GHOSTTY_API bool ghostty_surface_set_scrollback_journal(ghostty_surface_t, const
 
 GHOSTTY_API ghostty_surface_t ghostty_surface_new(ghostty_app_t,
                                                      const ghostty_surface_config_s*);
+// macOS main thread only, during the managed-tab action. The options
+// describe a tab view, with no command, input, environment, cwd, restore, or
+// wait_after_command overrides. A failed claim returns NULL without fallback.
+GHOSTTY_API ghostty_surface_t ghostty_surface_new_managed_cli(
+    ghostty_app_t, const ghostty_surface_config_s*, uint64_t plan_id);
+// Main-thread only, after publishing the exact provisional surface and
+// before returning from FINISH_MANAGED_TAB(commit=true). On false, keep
+// the host's pending transaction for rollback. Does not call the host.
+GHOSTTY_API bool ghostty_surface_confirm_managed_tab(
+    ghostty_surface_t, uint64_t plan_id);
+// Main thread, with the host still owning the exact surface handle.
+// 0: no matching rollback. 1: detach UI and retain the handle.
+// 2: detach UI if needed and release the handle once on the main thread.
+GHOSTTY_API uint8_t ghostty_surface_managed_rollback_state(
+    ghostty_surface_t, uint64_t plan_id);
 // Why the last ghostty_surface_new on this app returned NULL, as text an apprt
 // can show a person: the error's name, then what the failing code knew (for
 // OpenGL on Windows, the driver that was there and the version it offered).

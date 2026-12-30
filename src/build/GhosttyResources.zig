@@ -255,6 +255,7 @@ pub fn init(b: *std.Build, cfg: *const Config, deps: *const SharedDeps) !Ghostty
             // Read-only: the manifest declares no `edits`.
             "view-sheet",
             "web-agent",
+            "web-debugger",
         };
 
         for (shipped) |key| {

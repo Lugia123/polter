@@ -994,9 +994,9 @@ struct RoleLibraryView: View {
                 let p = editor.draft?.polter ?? RolePolter()
                 if p.supervisor {
                     formControl {
-                        Toggle(String(localized: "Skip Codex MCP confirmation by default"),
+                        Toggle(String(localized: "Allow Codex supervisor prompts automatically", comment: "角色库：Polter 选项，Codex 总管默认全放行并尊重显式选择"),
                                isOn: polterBinding.codexMcpAutoApprove)
-                            .help(String(localized: "Applies to supported MCP servers at the next Codex launch. Tool-specific rules still apply."))
+                            .help(String(localized: "Enabled by default for Codex supervisors. Uses bypass mode unless you pick an approval/sandbox option or extra args, approves supported user/profile MCP servers, and auto-answers plugin-declared prompts while awaiting approval.", comment: "角色库：Codex 总管默认全放行的范围说明"))
                     }
                 }
                 formControl {

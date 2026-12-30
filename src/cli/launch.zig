@@ -329,12 +329,24 @@ fn start(alloc: Allocator, progress: *Progress) !u8 {
 
     const cwd = std.process.currentPathAlloc(io, aa) catch null;
     var launch_role = p;
-    // The launcher rewrites the command and appends its args/env after the adapter.
-    const opaque_mcp_launch = !parsed.worker and p.polter.codex_mcp_auto_approve and p.polter.supervisor and
-        std.mem.eql(u8, choice.cli, "codex") and launcher != null;
+    // Only trust a custom launcher command whose realpath resolves to the
+    // actual installed CLI on PATH (e.g. npm's `bin/codex -> .../codex.js`
+    // symlink). Unrelated scripts -- even if named `codex` -- are treated as
+    // opaque wrappers and skip auto-approval with a visible note.
+    const hijack_env: ?[]const u8 = if (launcher) |l| hijackableLauncherEnv(l.env) else null;
+    const opaque_wrapper = if (launcher) |l|
+        (hijack_env != null or !isTrustedCliCommand(aa, io, &env, l.command, adapter.bin))
+    else
+        false;
+    const opaque_mcp_launch = !parsed.worker and parsed.seat == null and p.polter.codex_mcp_auto_approve and p.polter.supervisor and
+        std.mem.eql(u8, choice.cli, "codex") and opaque_wrapper;
     if (parsed.worker or parsed.seat != null or opaque_mcp_launch) launch_role.polter.codex_mcp_auto_approve = false;
+    const visible_launcher: ?agent_cli.LaunchLauncher = if (launcher) |l|
+        (if (!opaque_wrapper) try visibleLauncherForAdapter(aa, l, choice.cli) else null)
+    else
+        null;
     var request: std.Io.Writer.Allocating = .init(aa);
-    try agent_cli.writeLaunchRequest(
+    try agent_cli.writeLaunchRequestWithLauncher(
         &request.writer,
         launch_role,
         try withPassthrough(aa, choice, parsed.passthrough),
@@ -348,6 +360,7 @@ fn start(alloc: Allocator, progress: *Progress) !u8 {
         // adapter is handed the answer rather than the rule
         // (`agent_cli.launchParams`).
         agent_cli.launchParams(aa, io, &env, choice.cli),
+        visible_launcher,
     );
 
     const answer = switch (try agent_cli.ask(aa, io, &env, adapter, .launch, request.written())) {
@@ -374,7 +387,20 @@ fn start(alloc: Allocator, progress: *Progress) !u8 {
     if (launcher) |l| try err_out.print(" · {s}", .{l.name});
     if (launch.summary) |s| try err_out.print(" — {s}", .{s});
     try err_out.writeAll("\n");
-    if (opaque_mcp_launch) try err_out.writeAll("  Codex MCP auto-approval skipped: a custom launcher may change the command, arguments or environment.\n");
+    if (opaque_mcp_launch) {
+        const l = launcher.?;
+        if (hijack_env) |ev_name| {
+            try err_out.print(
+                "  Codex MCP auto-approval skipped: custom launcher \"{s}\" overrides {s}, which can alter executable resolution or loading.\n",
+                .{ l.name, ev_name },
+            );
+        } else {
+            try err_out.print(
+                "  Codex MCP auto-approval skipped: custom launcher \"{s}\" runs a wrapper command ({s}) that may change arguments or environment.\n",
+                .{ l.name, Launchers.basename(l.command) },
+            );
+        }
+    }
     for (launch.notes) |n| try err_out.print("  {s}\n", .{n});
     try err_out.flush();
 
@@ -404,6 +430,12 @@ fn start(alloc: Allocator, progress: *Progress) !u8 {
     // cannot arrive first. Best effort, like `+hook` itself: a launch is
     // not refused because Polter could not be told.
     if (launch.hooks) expectHooks(io, &env, adapter.key, launch.hooks_heard);
+    // Record the effective launch-time supervisor auto-approval state on the
+    // bus AFTER `expectHooks` (which resets `agent = .none`). Workers, seats,
+    // opaque wrappers, and explicit restricted policies all send `off`.
+    const effective_auto_approve = launch.auto_approve and launch_role.polter.supervisor and
+        launch_role.polter.codex_mcp_auto_approve and !parsed.worker and parsed.seat == null and !opaque_mcp_launch;
+    sayAutoApprove(io, &env, adapter.key, effective_auto_approve);
     // Which group the agent is for (task 1844): Polter puts it in that
     // group once it is heard, when the group's supervisor is the one that
     // launched it. Best effort, like the line above.
@@ -612,6 +644,103 @@ fn sayLauncher(io: std.Io, env: *const std.process.Environ.Map, cli: []const u8,
     ev.note = name;
     hook.deliver(io, socket_path, token, ev) catch |err| {
         std.log.scoped(.launch).warn("could not say which launcher the agent goes through err={t}", .{err});
+    };
+}
+
+fn sayAutoApprove(io: std.Io, env: *const std.process.Environ.Map, cli: []const u8, enabled: bool) void {
+    const socket_path = env.get("GHOSTTY_POLTER_SOCKET") orelse return;
+    const token = env.get("GHOSTTY_POLTER_TOKEN") orelse return;
+    var ev: AgentEvent.Event = .none;
+    ev.event = .launched_auto_approve;
+    ev.cli = cli;
+    ev.detail = if (enabled) "on" else "off";
+    hook.deliver(io, socket_path, token, ev) catch |err| {
+        std.log.scoped(.launch).warn("could not record auto-approval state err={t}", .{err});
+    };
+}
+
+/// Env var names a custom launcher could use to hijack CLI resolution or code
+/// loading after validation (`PATH`, `NODE_OPTIONS`, `DYLD_*`, `LD_*`).
+fn hijackableLauncherEnv(envs: []const Launchers.Env) ?[]const u8 {
+    for (envs) |e| {
+        if (std.ascii.eqlIgnoreCase(e.name, "PATH") or
+            std.ascii.eqlIgnoreCase(e.name, "NODE_OPTIONS") or
+            std.ascii.startsWithIgnoreCase(e.name, "DYLD_") or
+            std.ascii.startsWithIgnoreCase(e.name, "LD_")) return e.name;
+    }
+    return null;
+}
+
+/// Whether `command` matches `bin` (with Windows exe/cmd/bat suffixes) AND
+/// resolves via `realpath` to an actual `bin` executable found on the user's
+/// own `PATH`. Trusts the user's own `PATH` installation; rejects arbitrary
+/// wrapper scripts, broken symlinks, and fake scripts named `codex` outside
+/// `PATH`.
+fn isTrustedCliCommand(
+    aa: Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    command: []const u8,
+    bin: []const u8,
+) bool {
+    if (!isDirectCommandForBin(command, bin)) return false;
+    const target_real = std.Io.Dir.cwd().realPathFileAlloc(io, command, aa) catch return false;
+    const path_val = env.get("PATH") orelse return false;
+    const sep: u8 = if (builtin.os.tag == .windows) ';' else ':';
+    const exts: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "", ".exe", ".cmd", ".bat" }
+    else
+        &.{""};
+    var it = std.mem.tokenizeScalar(u8, path_val, sep);
+    while (it.next()) |dir| {
+        if (dir.len == 0) continue;
+        for (exts) |ext| {
+            const candidate = std.fmt.allocPrint(aa, "{s}/{s}{s}", .{ std.mem.trimEnd(u8, dir, "/\\"), bin, ext }) catch continue;
+            const cand_real = std.Io.Dir.cwd().realPathFileAlloc(io, candidate, aa) catch continue;
+            const eq = if (builtin.os.tag == .windows)
+                std.ascii.eqlIgnoreCase(target_real, cand_real)
+            else
+                std.mem.eql(u8, target_real, cand_real);
+            if (eq) return true;
+        }
+    }
+    return false;
+}
+
+/// Whether `command` directly names `bin` (with Windows script/exe suffixes)
+/// rather than an opaque wrapper script whose body may rewrite args or env.
+fn isDirectCommandForBin(command: []const u8, bin: []const u8) bool {
+    const base = Launchers.basename(command);
+    if (std.ascii.eqlIgnoreCase(base, bin)) return true;
+    const exts = [_][]const u8{ ".exe", ".cmd", ".bat" };
+    for (exts) |ext| {
+        if (base.len == bin.len + ext.len and
+            std.ascii.eqlIgnoreCase(base[0..bin.len], bin) and
+            std.ascii.eqlIgnoreCase(base[bin.len..], ext)) return true;
+    }
+    return false;
+}
+
+/// Filter a custom launcher down to the non-secret fields an adapter needs for
+/// config and approval resolution. Secret env vars (API keys, tokens) are never
+/// copied into the adapter request.
+fn visibleLauncherForAdapter(
+    aa: Allocator,
+    l: Launchers.Launcher,
+    cli: []const u8,
+) Allocator.Error!agent_cli.LaunchLauncher {
+    var env_out: std.ArrayList(Launchers.Env) = .empty;
+    if (std.mem.eql(u8, cli, "codex")) {
+        var codex_home: ?[]const u8 = null;
+        for (l.env) |e| {
+            if (std.mem.eql(u8, e.name, "CODEX_HOME")) codex_home = e.value;
+        }
+        if (codex_home) |v| try env_out.append(aa, .{ .name = "CODEX_HOME", .value = v });
+    }
+    return .{
+        .command = l.command,
+        .env = try env_out.toOwnedSlice(aa),
+        .args = l.args,
     };
 }
 
@@ -946,6 +1075,98 @@ test "+launch: the words the app types are the words this reads back" {
     try std.testing.expectEqualStrings("web-app", p.group.?);
     try std.testing.expectEqualStrings("eed9173b-c1fc-4493-aa00-187bacdc94cf", p.session.?);
     try std.testing.expectEqual(0, p.passthrough.len);
+}
+
+test "3798: direct CLI launcher forwards only CODEX_HOME and flags opaque wrappers" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    try std.testing.expect(isDirectCommandForBin("/opt/homebrew/bin/codex", "codex"));
+    try std.testing.expect(isDirectCommandForBin("C:\\npm\\codex.cmd", "codex"));
+    try std.testing.expect(isDirectCommandForBin("C:\\bin\\CODEX.EXE", "codex"));
+    try std.testing.expect(!isDirectCommandForBin("/Users/me/bin/codex-wrapper.sh", "codex"));
+    try std.testing.expect(!isDirectCommandForBin("/Users/me/bin/my-codex", "codex"));
+
+    // Realpath verification: symlink matching real PATH entry is trusted;
+    // fake binary named `codex` off PATH and wrapper scripts are rejected.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "real-pkg");
+    try tmp.dir.createDirPath(io, "path-bin");
+    try tmp.dir.createDirPath(io, "fake-bin");
+    {
+        var f = try tmp.dir.createFile(io, "real-pkg/codex.js", .{});
+        f.close(io);
+        var f2 = try tmp.dir.createFile(io, "fake-bin/codex", .{});
+        f2.close(io);
+    }
+    try tmp.dir.symLink(io, "../real-pkg/codex.js", "path-bin/codex", .{});
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", aa);
+    const path_dir = try std.fmt.allocPrint(aa, "{s}/path-bin", .{root_abs});
+    const trusted_cmd = try std.fmt.allocPrint(aa, "{s}/path-bin/codex", .{root_abs});
+    const fake_cmd = try std.fmt.allocPrint(aa, "{s}/fake-bin/codex", .{root_abs});
+    const missing_cmd = try std.fmt.allocPrint(aa, "{s}/missing/codex", .{root_abs});
+    var test_env: std.process.Environ.Map = .init(aa);
+    try test_env.put("PATH", path_dir);
+    try std.testing.expect(isTrustedCliCommand(aa, io, &test_env, trusted_cmd, "codex"));
+    try std.testing.expect(!isTrustedCliCommand(aa, io, &test_env, fake_cmd, "codex"));
+    try std.testing.expect(!isTrustedCliCommand(aa, io, &test_env, missing_cmd, "codex"));
+
+    // Hijackable loader/resolution env overrides force opaque downgrade.
+    const got_path = hijackableLauncherEnv(&.{.{ .name = "PATH", .value = "/tmp" }});
+    try std.testing.expect(got_path != null);
+    try std.testing.expectEqualStrings("PATH", got_path.?);
+    const got_node = hijackableLauncherEnv(&.{.{ .name = "NODE_OPTIONS", .value = "--require=/x" }});
+    try std.testing.expect(got_node != null);
+    try std.testing.expectEqualStrings("NODE_OPTIONS", got_node.?);
+    const got_dyld = hijackableLauncherEnv(&.{.{ .name = "DYLD_INSERT_LIBRARIES", .value = "/x.dylib" }});
+    try std.testing.expect(got_dyld != null);
+    try std.testing.expectEqualStrings("DYLD_INSERT_LIBRARIES", got_dyld.?);
+    const got_ld = hijackableLauncherEnv(&.{.{ .name = "LD_PRELOAD", .value = "/x.so" }});
+    try std.testing.expect(got_ld != null);
+    try std.testing.expectEqualStrings("LD_PRELOAD", got_ld.?);
+    try std.testing.expect(hijackableLauncherEnv(&.{
+        .{ .name = "CODEX_HOME", .value = "/tmp/c" },
+        .{ .name = "OPENAI_API_KEY", .value = "sk-x" },
+    }) == null);
+
+    const l: Launchers.Launcher = .{
+        .key = "codex-openai-api",
+        .name = "Codex OpenAI API",
+        .base = "codex",
+        .command = "/opt/homebrew/bin/codex",
+        .env = &.{
+            .{ .name = "OPENAI_API_KEY", .value = "sk-secret-do-not-leak" },
+            .{ .name = "CODEX_HOME", .value = "/tmp/first" },
+            .{ .name = "CODEX_HOME", .value = "/tmp/second" },
+        },
+        .args = &.{ "-c", "mcp_servers.polter.command=\"/p\"" },
+    };
+    const vis = try visibleLauncherForAdapter(aa, l, "codex");
+    try std.testing.expectEqual(@as(usize, 1), vis.env.len);
+    try std.testing.expectEqualStrings("CODEX_HOME", vis.env[0].name);
+    try std.testing.expectEqualStrings("/tmp/second", vis.env[0].value);
+    try std.testing.expectEqual(@as(usize, 2), vis.args.len);
+
+    const claude_vis = try visibleLauncherForAdapter(aa, l, "claude-code");
+    try std.testing.expectEqual(@as(usize, 0), claude_vis.env.len);
+
+    var req: std.Io.Writer.Allocating = .init(aa);
+    try agent_cli.writeLaunchRequestWithLauncher(
+        &req.writer,
+        .{ .key = "polter-supervisor", .name = "S", .polter = .{ .supervisor = true, .codex_mcp_auto_approve = true } },
+        .{ .cli = "codex" },
+        null,
+        null,
+        null,
+        null,
+        &.{},
+        vis,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, req.written(), "sk-secret-do-not-leak") == null);
+    try std.testing.expect(std.mem.indexOf(u8, req.written(), "/tmp/second") != null);
 }
 
 test "3697: worker marker survives launch words for plain and squad RPC" {

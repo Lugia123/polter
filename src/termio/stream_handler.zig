@@ -183,7 +183,18 @@ pub const StreamHandler = struct {
         if (self.surface_mailbox.push(msg, .{ .instant = {} }) == 0) {
             self.renderer_state.mutex.unlock(global.io());
             defer self.renderer_state.mutex.lockUncancelable(global.io());
-            _ = self.surface_mailbox.push(msg, .{ .forever = {} });
+            if (self.termio_mailbox.spsc.managed) |managed| {
+                while (!managed.closing.load(.acquire)) {
+                    if (self.surface_mailbox.push(msg, .{ .ns = 10 * std.time.ns_per_ms }) != 0) return;
+                }
+                switch (msg) {
+                    .kitty_clipboard_read => |req| req.destroy(),
+                    .kitty_clipboard_write => |req| req.destroy(),
+                    .clipboard_write => |v| v.req.deinit(),
+                    .pwd_change => |v| v.deinit(),
+                    else => {},
+                }
+            } else _ = self.surface_mailbox.push(msg, .{ .forever = {} });
         }
     }
 
@@ -221,7 +232,12 @@ pub const StreamHandler = struct {
                 .{err},
             );
         };
-        _ = self.renderer_mailbox.push(msg, .{ .forever = {} });
+        if (self.termio_mailbox.spsc.managed) |managed| {
+            while (!managed.closing.load(.acquire)) {
+                if (self.renderer_mailbox.push(msg, .{ .ns = 10 * std.time.ns_per_ms }) != 0) return;
+            }
+            msg.deinit();
+        } else _ = self.renderer_mailbox.push(msg, .{ .forever = {} });
     }
 
     pub fn vt(

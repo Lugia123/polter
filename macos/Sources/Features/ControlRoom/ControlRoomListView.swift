@@ -997,36 +997,93 @@ final class ControlRoomScroller {
 /// selection was brought into sight from was stale (task 1654, measured
 /// off screen: the second row from the bottom scrolled to although in
 /// sight, and the first row never scrolled back to).
-private struct ControlRoomScrollReader: NSViewRepresentable {
+struct ControlRoomScrollReader: NSViewRepresentable {
     var scroller: ControlRoomScroller
+    var restore: CGFloat?
     var onScroll: (CGFloat) -> Void
 
     final class Reader: NSView {
         var onScroll: (CGFloat) -> Void = { _ in }
         var scroller: ControlRoomScroller?
-        private var watched: NSClipView?
+        var restoration = ControlRoomWorkdirs.ScrollRestore()
+        private weak var watched: NSClipView?
+        private weak var document: NSView?
+        private var attemptingRestore = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            watch(enclosingScrollView?.contentView)
+            watch(window == nil ? nil : enclosingScrollView?.contentView)
         }
 
-        private func watch(_ clip: NSClipView?) {
-            guard clip !== watched else { return }
-            if let watched { NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: watched) }
+        fileprivate func watch(_ clip: NSClipView?) {
+            guard clip !== watched || clip?.documentView !== document else { return }
+            if let old = watched {
+                NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: old)
+                if let scrollView = old.enclosingScrollView {
+                    NotificationCenter.default.removeObserver(self, name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
+                }
+                if scroller?.clip === old { scroller?.clip = nil }
+            }
+            if let document {
+                NotificationCenter.default.removeObserver(self, name: NSView.frameDidChangeNotification, object: document)
+            }
             watched = clip
-            scroller?.clip = clip
+            document = clip?.documentView
+            if let clip { scroller?.clip = clip }
             guard let clip else { return }
             clip.postsBoundsChangedNotifications = true
             NotificationCenter.default.addObserver(self, selector: #selector(moved),
                                                    name: NSView.boundsDidChangeNotification, object: clip)
+            if let document {
+                document.postsFrameChangedNotifications = true
+                NotificationCenter.default.addObserver(self, selector: #selector(contentChanged),
+                                                       name: NSView.frameDidChangeNotification, object: document)
+            }
+            if let scrollView = clip.enclosingScrollView {
+                NotificationCenter.default.addObserver(self, selector: #selector(userStartedScrolling),
+                                                       name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
+            }
+            contentChanged()
+        }
+
+        // A lazy tree can initially be shorter than the saved offset. Retry
+        // as its document grows, and keep the saved target until it is reached.
+        @objc private func contentChanged() {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let clip = self.watched else { return }
+                if let target = self.restoration.target {
+                    var proposed = clip.bounds
+                    proposed.origin.y = target
+                    // Layout may still report a short document. Wait before
+                    // asking AppKit to scroll, then check its actual offset.
+                    let constrained = clip.constrainBoundsRect(proposed)
+                    guard abs(constrained.origin.y - target) <= 1 else { return }
+                    self.attemptingRestore = true
+                    clip.scroll(to: proposed.origin)
+                    clip.enclosingScrollView?.reflectScrolledClipView(clip)
+                    self.attemptingRestore = false
+                    guard self.restoration.observed(clip.bounds.origin.y) != nil else { return }
+                }
+                self.moved()
+            }
+        }
+
+        @objc private func userStartedScrolling() {
+            restoration.target = nil
             moved()
         }
 
         @objc private func moved() {
-            guard let watched else { return }
+            guard !attemptingRestore, let watched else { return }
+            if restoration.target != nil {
+                contentChanged()
+                return
+            }
             let y = watched.bounds.origin.y
-            DispatchQueue.main.async { [onScroll] in onScroll(y) }
+            DispatchQueue.main.async { [weak self, weak watched] in
+                guard let self, let watched, self.watched === watched, self.restoration.target == nil else { return }
+                self.onScroll(y)
+            }
         }
     }
 
@@ -1034,13 +1091,14 @@ private struct ControlRoomScrollReader: NSViewRepresentable {
         let view = Reader()
         view.onScroll = onScroll
         view.scroller = scroller
+        view.restoration.target = restore
         return view
     }
 
     func updateNSView(_ view: Reader, context: Context) {
         view.onScroll = onScroll
         view.scroller = scroller
-        if let clip = view.enclosingScrollView?.contentView, clip !== scroller.clip { scroller.clip = clip }
+        view.watch(view.enclosingScrollView?.contentView)
     }
 }
 

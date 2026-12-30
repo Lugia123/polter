@@ -109,3 +109,70 @@ pub const Message = union(enum) {
         }
     }
 };
+
+/// The latest managed search update for each kind. Updates (including
+/// explicit nulls) survive a full renderer mailbox and failed wakeups.
+pub const SearchUpdates = struct {
+    mutex: std.Io.Mutex = .init,
+    pending: Batch = .{},
+
+    fn Update(comptime T: type) type {
+        return union(enum) { unchanged, set: ?T };
+    }
+
+    pub const Batch = struct {
+        viewport: Update(Message.SearchMatches) = .unchanged,
+        selected: Update(Message.SearchMatch) = .unchanged,
+
+        pub fn deinit(self: *Batch) void {
+            if (self.viewport == .set) if (self.viewport.set) |value| {
+                var arena = value.arena;
+                arena.deinit();
+            };
+            if (self.selected == .set) if (self.selected.set) |value| {
+                var arena = value.arena;
+                arena.deinit();
+            };
+        }
+    };
+
+    pub fn publish(self: *SearchUpdates, io: std.Io, update: Batch) void {
+        var displaced: Batch = .{};
+        self.mutex.lockUncancelable(io);
+        if (update.viewport == .set) {
+            displaced.viewport = self.pending.viewport;
+            self.pending.viewport = update.viewport;
+        }
+        if (update.selected == .set) {
+            displaced.selected = self.pending.selected;
+            self.pending.selected = update.selected;
+        }
+        self.mutex.unlock(io);
+        displaced.deinit();
+    }
+
+    pub fn clear(self: *SearchUpdates, io: std.Io) void {
+        self.publish(io, .{ .viewport = .{ .set = null }, .selected = .{ .set = null } });
+    }
+
+    pub fn take(self: *SearchUpdates, io: std.Io) Batch {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const pending = self.pending;
+        self.pending = .{};
+        return pending;
+    }
+};
+
+test "3928: managed search clear persists without a renderer wakeup" {
+    const t = std.testing;
+    var updates: SearchUpdates = .{};
+    var arena = ArenaAllocator.init(t.allocator);
+    _ = try arena.allocator().alloc(u8, 8);
+    updates.publish(t.io, .{ .viewport = .{ .set = .{ .arena = arena, .matches = &.{} } } });
+    updates.clear(t.io);
+    const pending = updates.take(t.io);
+    try t.expect(pending.viewport == .set and pending.viewport.set == null);
+    try t.expect(pending.selected == .set and pending.selected.set == null);
+    try t.expect(updates.take(t.io).viewport == .unchanged);
+}

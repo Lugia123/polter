@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Save quantity fixture</title>
+<button type="button" id="save">Save</button>
+<p id="result" role="status"></p>
+<script>
+  const result = document.querySelector("#result");
+  document.querySelector("#save").addEventListener("click", async () => {
+    const response = await fetch("/save", { method: "GET", cache: "no-store" });
+    const requestId = response.headers.get("X-Request-Id");
+    if (response.status !== 422 || !/^p0-[0-9]{1,12}$/.test(requestId)) {
+      result.textContent = "Unexpected response";
+      return;
+    }
+    await response.json();
+    result.textContent = `HTTP 422 · ${requestId}`;
+    console.error("HTTP_422", requestId);
+    debugger;
+  });
+</script>
+</html>

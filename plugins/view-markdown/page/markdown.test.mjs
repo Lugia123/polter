@@ -327,7 +327,7 @@ test("the page asks the host for its look and loads the pure half", () => {
   // The call, not just the word: the page still mentions "look" in prose.
   assert.match(page, /await\s+window\.polter\.look\(\)/);
   assert.match(page, /src="markdown\.js"/);
-  assert.match(page, /max-width:\s*var\(--pv-measure\b/);
+  assert.match(page, /article\s*\{\s*width:\s*100%/);
   assert.match(page, /line-height:\s*var\(--pv-line-body\b/);
   assert.match(page, /var\(--pv-h1\b/);
   assert.match(page, /line-height:\s*var\(--pv-source-line\)/);
@@ -349,4 +349,49 @@ test("the page paints no hex colour outside a var() fallback", () => {
   const withoutFallbacks = page.replace(/var\([^)]*\)/g, "");
   const hex = withoutFallbacks.match(/#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})\b/g) || [];
   assert.deepEqual(hex, []);
+});
+
+// Exercise the actual page's visibility routine and layout declaration.
+test("outline preference controls both layouts and the rendered pane fills its width", () => {
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const showToc = html.match(/function showToc\(\) \{[\s\S]*?\n  \}/)[0];
+  const el = {
+    btnToc: { hidden: false, setAttribute() {}, classList: { toggle() {} } },
+    tocWide: {}, tocNarrow: {}
+  };
+  const render = new Function("el", "view", "tocCount", "outlineVisible",
+    showToc + "\nshowToc();");
+  render(el, "render", 2, false);
+  assert.equal(el.tocWide.hidden, true);
+  assert.equal(el.tocNarrow.hidden, true);
+  assert.equal(el.btnToc.hidden, false);
+  render(el, "render", 2, true);
+  assert.equal(el.tocWide.hidden, false);
+  assert.equal(el.tocNarrow.hidden, false);
+  render(el, "source", 2, true);
+  assert.equal(el.btnToc.hidden, true);
+  assert.equal(el.tocWide.hidden, true);
+  render(el, "render", 1, true);
+  assert.equal(el.btnToc.hidden, true);
+  const article = html.match(/\n  article \{([^}]+)\}/)[1];
+  assert.match(article, /width:\s*100%/);
+  assert.doesNotMatch(article, /max-width:/);
+});
+
+test("outline toggle sends the new preference to the host and stores a browser fallback", async () => {
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const listener = html.match(/el\.btnToc\.addEventListener\("click", function \(\) \{[\s\S]*?\n  \}\);/)[0];
+  let click, saved, hostChoice, shown;
+  const el = { btnToc: { addEventListener(_event, callback) { click = callback; } } };
+  const localStorage = { setItem(key, value) { saved = [key, value]; } };
+  const window = { polter: { async look(options) { hostChoice = options.markdownOutlineVisible; } } };
+  new Function("el", "localStorage", "window", "showToc", "requestAnimationFrame",
+    "var outlineVisible = true;\n" + listener)(el, localStorage, window, () => { shown = true; }, () => {});
+  click();
+  assert.deepEqual(saved, ["markdownOutlineVisible", "false"]);
+  assert.equal(hostChoice, false);
+  assert.equal(shown, true);
+  click();
+  assert.deepEqual(saved, ["markdownOutlineVisible", "true"]);
+  assert.equal(hostChoice, true);
 });

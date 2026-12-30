@@ -37,6 +37,11 @@ pub const Kind = enum {
     /// for `terminal_list`, the session record and the line a supervisor
     /// types to bring the agent back.
     launched_with,
+    /// Not a hook either: `+launch` saying whether supervisor auto-approval
+    /// actually took effect for this launch (`detail`: `"on"` / `"off"`), so
+    /// runtime approval scheduling never re-reads the role library or overrides
+    /// an opaque launcher, worker, seat, or explicit restricted policy.
+    launched_auto_approve,
     session_started,
     turn_started,
     turn_ended,

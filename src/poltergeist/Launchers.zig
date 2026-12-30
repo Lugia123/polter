@@ -129,6 +129,15 @@ pub fn validate(l: Launcher, bases: []const []const u8) Error!void {
 
 pub const Os = enum { posix, windows };
 
+/// The final path component of `path` across POSIX and Windows separators.
+pub fn basename(path: []const u8) []const u8 {
+    var i = path.len;
+    while (i > 0) : (i -= 1) {
+        if (path[i - 1] == '/' or path[i - 1] == '\\') return path[i..];
+    }
+    return path;
+}
+
 /// The words that run `command` on `os`, before the CLI's own arguments.
 /// A script on Windows cannot be started as a program: a `.ps1` is handed
 /// to PowerShell and a `.cmd` or `.bat` to `cmd /c`. Anything else -- an

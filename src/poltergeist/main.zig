@@ -108,6 +108,11 @@ pub const skill = @import("skill.zig");
 pub const skill_store = @import("skill_store.zig");
 pub const Transcript = @import("Transcript.zig");
 pub const Watcher = @import("Watcher.zig");
+pub const WebDebugger = @import("WebDebugger.zig");
+pub const WebDebuggerLaunch = @import("WebDebuggerLaunch.zig");
+pub const ManagedSeatLaunch = @import("ManagedSeatLaunch.zig");
+pub const ManagedSeatPreparer = @import("ManagedSeatPreparer.zig");
+pub const WebDebuggerPairing = @import("WebDebuggerPairing.zig");
 pub const wire = @import("wire.zig");
 pub const screen = @import("screen.zig");
 
@@ -219,6 +224,11 @@ test {
     _ = official;
     _ = Transcript;
     _ = Watcher;
+    _ = WebDebugger;
+    _ = WebDebuggerLaunch;
+    _ = ManagedSeatLaunch;
+    _ = ManagedSeatPreparer;
+    _ = WebDebuggerPairing;
     _ = wire;
     _ = screen;
     _ = screenshot;

@@ -459,6 +459,7 @@ config: Config,
 
 /// Keyed by name, which is what agents use to refer to one.
 groups: std.StringHashMapUnmanaged(Group) = .empty,
+membership_revision: u64 = 0,
 
 pub fn init(alloc: Allocator, config: Config) Chat {
     return .{ .alloc = alloc, .config = config };
@@ -499,6 +500,7 @@ pub fn create(self: *Chat, name: []const u8, by: Id) Error!void {
     try group.members.put(self.alloc, by, .{});
 
     try self.groups.put(self.alloc, owned, group);
+    self.membership_revision +%= 1;
 }
 
 /// Put back a group that existed before the restart -- its name, its note,
@@ -795,6 +797,7 @@ pub fn destroy(self: *Chat, name: []const u8) Error!void {
     const entry = self.groups.fetchRemove(name) orelse return error.NoSuchGroup;
     var group = entry.value;
     group.deinit(self.alloc);
+    self.membership_revision +%= 1;
 }
 
 /// Give a group a new name. It is the same group: its members, what each
@@ -823,6 +826,7 @@ pub fn rename(self: *Chat, old: []const u8, new: []const u8) Error!void {
     self.alloc.free(group.name);
     group.name = owned;
     self.groups.putAssumeCapacity(owned, group);
+    self.membership_revision +%= 1;
 }
 
 /// Put a terminal in a group, deciding what it sees of what came before.
@@ -866,6 +870,7 @@ pub fn add(
         // Everything, and all of it unread and worth fetching.
         .all => .{ .floor = 0, .cursor = 0, .footing = owned },
     });
+    self.membership_revision +%= 1;
 }
 
 /// Where a member was working, or null if it is not in this group.
@@ -891,9 +896,31 @@ pub fn setFooting(self: *Chat, name: []const u8, id: Id, footing: Footing) Error
     m.footing = owned;
 }
 
+pub const ManagedMemberReservation = struct {
+    group: []const u8,
+    id: Id,
+    revision: u64,
+    already_member: bool,
+};
+
+/// The App holds this snapshot off the live membership table until the
+/// host has published the exact tab and synchronously confirmed it.
+pub fn reserveManagedMember(self: *const Chat, group: []const u8, id: Id) Error!ManagedMemberReservation {
+    const room = self.groups.getPtr(group) orelse return error.NoSuchGroup;
+    return .{ .group = group, .id = id, .revision = self.membership_revision, .already_member = room.members.contains(id) };
+}
+
+pub fn commitManagedMember(self: *Chat, reserve: ManagedMemberReservation, footing: Footing) !bool {
+    if (self.membership_revision != reserve.revision) return error.ManagedMembershipChanged;
+    if (reserve.already_member) return false;
+    try self.add(reserve.group, reserve.id, .all, footing);
+    return true;
+}
+
 pub fn remove(self: *Chat, name: []const u8, id: Id) Error!void {
     const group = self.groups.getPtr(name) orelse return error.NoSuchGroup;
     if (group.members.fetchRemove(id)) |kv| {
+        self.membership_revision +%= 1;
         var m = kv.value;
         m.footing.deinit(self.alloc);
     }
@@ -1619,6 +1646,7 @@ pub fn forget(self: *Chat, id: Id) void {
     var it = self.groups.valueIterator();
     while (it.next()) |g| {
         if (g.members.fetchRemove(id)) |kv| {
+            self.membership_revision +%= 1;
             var m = kv.value;
             m.footing.deinit(self.alloc);
         }
@@ -5229,4 +5257,23 @@ fn countFor(chat: *Chat, alloc: Allocator, reader: Id) usize {
         return 0;
     defer alloc.free(pass.messages);
     return pass.messages.len;
+}
+
+test "3928: pending managed membership is hidden and rejects a reentrant replacement" {
+    var chat = Chat.init(testing.allocator, .{});
+    defer chat.deinit();
+    try testing.expectError(error.NoSuchGroup, chat.reserveManagedMember("missing", 7));
+    try chat.create("work", 7);
+    const existing = try chat.reserveManagedMember("work", 7);
+    try testing.expect(!try chat.commitManagedMember(existing, .{}));
+
+    const pending = try chat.reserveManagedMember("work", 8);
+    try testing.expect(!chat.hasMember("work", 8));
+    try chat.add("work", 8, .none, .{});
+    try testing.expectError(error.ManagedMembershipChanged, chat.commitManagedMember(pending, .{}));
+    try testing.expect(chat.hasMember("work", 8));
+
+    const accepted = try chat.reserveManagedMember("work", 9);
+    try testing.expect(try chat.commitManagedMember(accepted, .{}));
+    try testing.expect(chat.hasMember("work", 9));
 }

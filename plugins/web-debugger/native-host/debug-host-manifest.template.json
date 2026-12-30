@@ -1,0 +1,7 @@
+{
+  "name": "com.polter.web_debugger.debug",
+  "description": "Polter Web Debugger read-only DOM host (registration template)",
+  "path": "/ABSOLUTE/PATH/TO/polter-web-debugger-debug-native-host",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://ndopgobkodggfeacepanidgncdbbcjid/"]
+}

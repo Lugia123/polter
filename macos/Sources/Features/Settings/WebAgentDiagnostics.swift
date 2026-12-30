@@ -7,7 +7,18 @@ import Darwin
 /// diagnostics window, get its own tab ID, and read that tab's URL. No JS,
 /// arbitrary command, browser history, or caller-provided path.
 enum WebAgentDiagnostics {
-    static let page = "chrome-extension://kfncngcfohmfhebnnpfickijiefheieb/diagnostic.html"
+    static let page = "chrome-extension://\(WebAgentExtensionFiles.extensionID)/diagnostic.html"
+
+    static let managementAddress = "chrome://extensions/"
+    static let managementScript = """
+        tell application "Google Chrome"
+            with timeout of 5 seconds
+                if (count of windows) is 0 then make new window with properties {mode:"normal"}
+                make new tab at end of tabs of front window with properties {URL:"\(managementAddress)"}
+                activate
+            end timeout
+        end tell
+        """
 
     enum Outcome: String, Sendable {
         case ready, not_connected, incompatible, unavailable, probing
@@ -60,15 +71,7 @@ enum WebAgentDiagnostics {
                   [.ready, .not_connected, .incompatible, .unavailable, .probing].contains(outcome)
             else { return .init(.failed) }
             let version = String(fields[1])
-            let components = version.split(separator: ".", omittingEmptySubsequences: false)
-            guard (1...4).contains(components.count),
-                  components.allSatisfy({ part in
-                      (1...5).contains(part.count)
-                      && part.utf8.allSatisfy { (48...57).contains($0) }
-                      && (part.count == 1 || part.first != "0")
-                      && (UInt16(part) != nil)
-                  })
-            else { return .init(.failed) }
+            guard WebAgentExtensionFiles.validVersion(version) else { return .init(.failed) }
             return .init(outcome, version: version)
         }
     }
@@ -235,76 +238,199 @@ final class WebAgentDiagnosticsModel: ObservableObject {
 /// Native status UI, intentionally not a capability of PluginPageBridge.
 struct WebAgentDiagnosticsView: View {
     let enabled: Bool
-    let directory: URL
-    let bundledDirectory: URL?
+    let bundledExtension: URL?
+    @State private var evidence = WebAgentExtensionFiles.Evidence()
+    @State private var refreshing = true
+    @State private var refreshID = UUID()
+    @State private var chromeOpenFailed = false
+    @State private var openingChrome = false
     @ObservedObject private var model = WebAgentDiagnosticsModel.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            GroupBox("Connection diagnostics") {
+            installation
+            diskComparison
+            GroupBox(String(localized: "Connection diagnostics")) {
                 VStack(alignment: .leading, spacing: 8) {
                     if !enabled {
-                        Text("Plugin is disabled").foregroundStyle(.secondary)
-                        Text("Enable and save the plugin before running diagnostics.")
+                        Text(String(localized: "Plugin is disabled")).foregroundStyle(.secondary)
+                        Text(String(localized: "Enable and save the plugin before running diagnostics."))
                             .font(SettingsFont.minimum).foregroundStyle(.secondary)
                     } else {
-                        Text(String(format: String(localized: "Chrome extension: %@"), model.result?.outcome.extensionStatus ?? String(localized: "Unconfirmed")))
-                        Text(String(format: String(localized: "Extension version: %@"), model.result?.version ?? String(localized: "Unconfirmed")))
+                        Text(String(format: String(localized: "Chrome load check: %@"), model.result?.outcome.extensionStatus ?? String(localized: "Unconfirmed")))
+                        Text(String(format: String(localized: "Loaded extension version: %@"), model.result?.version ?? String(localized: "Unconfirmed")))
+                        if let loaded = model.result?.version, let bundled = evidence.bundledVersion, loaded != bundled {
+                            Label(String(localized: "Chrome responded with a different version. Reload the bundled extension in Chrome."),
+                                  systemImage: "exclamationmark.triangle")
+                        }
                         Text(String(format: String(localized: "Native Host: %@"), model.result?.outcome.hostStatus ?? String(localized: "Unconfirmed")))
                         if let checkedAt = model.checkedAt {
                             Text(String(format: String(localized: "Last checked: %@"), checkedAt.formatted(date: .abbreviated, time: .standard)))
                                 .foregroundStyle(.secondary)
                         } else {
-                            Text("Last checked: not yet checked").foregroundStyle(.secondary)
+                            Text(String(localized: "Last checked: not yet checked")).foregroundStyle(.secondary)
                         }
                     }
                     Button(model.detecting ? String(localized: "Checking connection…") : String(localized: "Check connection")) {
                         model.detect(enabled: enabled)
                     }
                     .disabled(!enabled || model.detecting)
-                    Text("Opens a one-time diagnostic page in regular Chrome and reads only that tab’s fixed response. Results apply to the profile used for that window; a probe response does not establish a Gemini or CLI connection.")
+                    Text(String(localized: "Opens a one-time diagnostic page in regular Chrome and reads only that tab’s fixed response. Results apply to the profile used for that window; a probe response does not establish a Gemini or CLI connection."))
                         .font(SettingsFont.minimum).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            GroupBox("Service support") {
+            GroupBox(String(localized: "Service support")) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Label("Gemini Web · Supported", systemImage: "checkmark.circle")
+                        Label(String(localized: "Gemini Web · Supported"), systemImage: "checkmark.circle")
                         Spacer()
                         Text(verbatim: "gemini.google.com").foregroundStyle(.secondary)
                     }
-                    Text("Request page actions from the extension on the official Gemini site. Support is not a connection result.")
+                    Text(String(localized: "Request page actions from the extension on the official Gemini site. Support is not a connection result."))
                         .font(SettingsFont.minimum).foregroundStyle(.secondary)
                     HStack {
-                        Label("ChatGPT Web · Planned", systemImage: "clock")
+                        Label(String(localized: "ChatGPT Web · Planned"), systemImage: "clock")
                         Spacer()
                         Text(verbatim: "chatgpt.com").foregroundStyle(.secondary)
                     }
                 }.frame(maxWidth: .infinity, alignment: .leading)
             }
-            DisclosureGroup("Installation and troubleshooting") {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("1. In regular Chrome, open chrome://extensions, enable Developer mode, and choose Load unpacked. Select the chrome-extension directory in the Web Agent resources.")
-                    if let bundledDirectory {
-                        Button("Show new bundled extension in Finder") {
-                            NSWorkspace.shared.activateFileViewerSelecting([bundledDirectory.appendingPathComponent("chrome-extension", isDirectory: true)])
-                        }
-                        .disabled(!FileManager.default.fileExists(atPath: bundledDirectory.appendingPathComponent("chrome-extension/manifest.json").path))
-                    } else {
-                        Text("Bundled extension resources not found.").foregroundStyle(.secondary)
-                    }
-                    Button("Show current plugin directory in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([directory])
-                    }
-                    Text("2. Extension ID: kfncngcfohmfhebnnpfickijiefheieb. If an older extension was loaded from a user plugin copy, replace only its chrome-extension directory with the trusted new bundled resources, then reload in Chrome. Do not overwrite settings.json or change the enable switch.")
-                    Text("3. Open regular Chrome first. If prompted, allow Polter to access Google Chrome in System Settings → Privacy & Security → Automation. Missing permission, an unloaded extension, or an older extension leaves the extension unconfirmed.")
-                    Text("4. If the Native Host does not connect: the app currently ships source only. Developers with Python 3 and the matching Zig toolchain can review python3 -B tools/web-agent/probe_install.py install in a trusted source checkout, then explicitly append --confirm. Disabling the plugin does not uninstall the probe or extension.")
+        }
+        .task(id: refreshID) {
+            refreshing = true
+            let bundled = bundledExtension
+            let checked = await Task.detached(priority: .utility) {
+                let chrome = FileManager.default.homeDirectoryForCurrentUser
+                    .appendingPathComponent("Library/Application Support/Google/Chrome", isDirectory: true)
+                return WebAgentExtensionFiles.inspect(bundled: bundled, chrome: chrome)
+            }.value
+            guard !Task.isCancelled else { return }
+            evidence = checked
+            refreshing = false
+        }
+        .onDisappear { model.invalidate() }
+    }
+
+    private var installation: some View {
+        GroupBox(String(localized: "Install the Chrome extension")) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(String(localized: "1. In Google Chrome, open the extensions page and turn on Developer mode."))
+                Button(String(localized: "Open Chrome extensions")) { openChromeExtensions() }
+                    .disabled(openingChrome)
+                Text(verbatim: WebAgentDiagnostics.managementAddress)
+                    .font(SettingsFont.minimumMonospaced).textSelection(.enabled)
+                if chromeOpenFailed {
+                    Text(String(localized: "Could not open the extensions page. Paste the address above into Google Chrome."))
+                        .foregroundStyle(.secondary)
                 }
-                .font(SettingsFont.minimum)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(String(localized: "2. Choose Load unpacked and select this folder bundled with Polter."))
+                if let bundledExtension {
+                    Text(verbatim: bundledExtension.path)
+                        .font(SettingsFont.minimumMonospaced)
+                        .textSelection(.enabled)
+                    HStack {
+                        Button(String(localized: "Copy path")) {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(bundledExtension.path, forType: .string)
+                        }
+                        Button(String(localized: "Show in Finder")) {
+                            NSWorkspace.shared.activateFileViewerSelecting([bundledExtension])
+                        }
+                        .disabled(refreshing || evidence.bundledVersion == nil)
+                    }
+                }
+                if !refreshing && evidence.bundledVersion == nil {
+                    Text(String(localized: "Bundled extension resources could not be verified.")).foregroundStyle(.secondary)
+                }
+                Text(String(localized: "3. After loading or reloading the extension, refresh the disk comparison and check the connection."))
+                Text(String(localized: "If Chrome asks for permission, allow Polter to control Google Chrome in System Settings → Privacy & Security → Automation."))
+                    .font(SettingsFont.minimum).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var diskComparison: some View {
+        GroupBox(String(localized: "Extension files on disk")) {
+            VStack(alignment: .leading, spacing: 8) {
+                if refreshing {
+                    Text(String(localized: "Checking extension files…"))
+                } else {
+                    Text(comparisonText)
+                    if let version = evidence.bundledVersion {
+                        Text(String(format: String(localized: "Bundled version: %@"), version))
+                    }
+                    if let version = evidence.installedVersion {
+                        Text(String(format: String(localized: "Version on disk in Chrome’s registered folder: %@"), version))
+                    }
+                    if let digest = evidence.bundledSHA256 {
+                        digestText(String(localized: "Bundled SHA-256"), digest: digest)
+                    }
+                    if let digest = evidence.installedSHA256 {
+                        digestText(String(localized: "Chrome folder SHA-256"), digest: digest)
+                    }
+                    if let profile = evidence.profile {
+                        Text(String(format: String(localized: "Google Chrome registration profile folder: %@"), profile))
+                    }
+                    if let path = evidence.installedPath {
+                        Text(verbatim: path).font(SettingsFont.minimumMonospaced).textSelection(.enabled)
+                    }
+                }
+                Button(String(localized: "Refresh disk comparison")) {
+                    refreshing = true
+                    refreshID = UUID()
+                }.disabled(refreshing)
+                Text(String(localized: "The disk comparison uses standard Google Chrome profile records. The connection check applies to the profile Chrome chooses for its diagnostic window."))
+                    .font(SettingsFont.minimum).foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func digestText(_ label: String, digest: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+            Text(verbatim: digest)
+                .font(SettingsFont.minimumMonospaced)
+                .textSelection(.enabled)
+        }
+    }
+
+    private var comparisonText: String {
+        switch evidence.comparison {
+        case .insufficient:
+            return String(localized: "Insufficient disk evidence. Chrome may have multiple profiles with this extension.")
+        case .unregistered:
+            return String(localized: "No Web Agent extension registration found in Chrome’s profiles")
+        case .differentVersion:
+            return String(localized: "Different version on disk")
+        case .differentContents:
+            return String(localized: "Same version, different files on disk")
+        case .identical:
+            return String(localized: "All extension files on disk match the bundled copy")
+        }
+    }
+
+    private func openChromeExtensions() {
+        guard !openingChrome else { return }
+        chromeOpenFailed = false
+        openingChrome = true
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        child.arguments = ["-e", WebAgentDiagnostics.managementScript]
+        child.standardInput = FileHandle.nullDevice
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
+        child.terminationHandler = { ended in
+            let failed = ended.terminationStatus != 0
+            Task { @MainActor in
+                chromeOpenFailed = failed
+                openingChrome = false
             }
         }
-        .onDisappear { if model.detecting { model.invalidate() } }
+        do {
+            try child.run()
+        } catch {
+            chromeOpenFailed = true
+            openingChrome = false
+        }
     }
 }

@@ -553,6 +553,11 @@ pub const Agent = struct {
     /// plugin starts it. Set by `launched_with`, cleared by the next
     /// launch's `hooks_expected`.
     launcher: Small(64),
+    /// Whether `+launch` recorded effective supervisor auto-approval for this
+    /// terminal's current launch (`launched_auto_approve`). Cleared on the
+    /// next `hooks_expected` (`a.* = .none`) and explicitly set to `false` for
+    /// workers, seats, opaque launchers, and explicit restricted policies.
+    auto_approve: bool,
     /// What the person called that launcher when it was started (the
     /// event's `note`): what a host writes where the CLI's name would be,
     /// with "custom model" after it. Empty with `launcher`.
@@ -656,6 +661,7 @@ pub const Agent = struct {
         .agent_id = .{},
         .cli = .{},
         .launcher = .{},
+        .auto_approve = false,
         .launcher_name = .{},
         .detail = .{},
         .note = .{},
@@ -2773,6 +2779,27 @@ pub fn agentEvent(
         return false;
     }
 
+    if (ev.event == .launched_auto_approve) {
+        const want = if (ev.detail) |d| std.mem.eql(u8, d, "on") else false;
+        if (want) {
+            // Launch-stage defense-in-depth (note: `+launch` and agent RPC share
+            // the terminal's socket/token without a separate launch credential):
+            // `on` requires `hooks_expected` to have just been recorded, no
+            // connected/known/non-idle agent state, and a non-agent-opened
+            // terminal (or explicit supervisor role).
+            const e = self.entries.getPtr(id) orelse return false;
+            const a = &e.agent;
+            if (a.hooks != .expected) return false;
+            if (a.connected or a.known() or a.state != .idle) return false;
+            if (e.opened_by_agent and e.role != .supervisor) return false;
+            a.auto_approve = true;
+        } else {
+            const e = self.entries.getPtr(id) orelse return false;
+            e.agent.auto_approve = false;
+        }
+        return false;
+    }
+
     // **How full the window is: kept, and nothing else moves** (task 1779).
     // Said by the status line, which the CLI runs on its own schedule,
     // between turns as well as in them: it is no news of the agent, so not
@@ -2816,7 +2843,7 @@ pub fn agentEvent(
     if (ev.session_id) |sid| a.session_id.set(sid);
 
     const state: AgentState, const notice: ?AgentNotice = switch (ev.event) {
-        .launch_failed, .tool_started, .context_reported, .launched_for_group, .launched_with => unreachable,
+        .launch_failed, .tool_started, .context_reported, .launched_for_group, .launched_with, .launched_auto_approve => unreachable,
         .hooks_expected => {
             // A second launch in the same terminal starts the wait again;
             // a terminal already live stays live -- it has proved its
@@ -6944,6 +6971,55 @@ test "hooks: a CLI gone at once says its exit code to whoever watches it (task 1
     const line2 = b.drain(boss, 1_000, &buf, .none) orelse return error.TestUnexpectedResult;
     const code2 = std.mem.indexOf(u8, line2, "exit code 2") != null;
     try testing.expect(code2);
+}
+
+test "3798: launched_auto_approve records launch-time effective state and hooks_expected resets it" {
+    var b = try hookedBus();
+    defer b.deinit();
+    var on = hookEv(.launched_auto_approve);
+    on.detail = "on";
+    // Standalone `on` before `hooks_expected` is refused.
+    try testing.expect(!try b.agentEvent(worker, on, 0));
+    try testing.expect(!b.agentOf(worker).auto_approve);
+
+    // An agent-opened worker terminal that is not a supervisor cannot take `on`.
+    const opened_worker: Id = 0x3798;
+    try b.markOpenedByAgent(opened_worker, boss);
+    _ = try b.agentEvent(opened_worker, firstTurnExpected(), 1);
+    try testing.expect(!try b.agentEvent(opened_worker, on, 2));
+    try testing.expect(!b.agentOf(opened_worker).auto_approve);
+
+    _ = try b.agentEvent(worker, firstTurnExpected(), 5);
+    try testing.expect(!b.agentOf(worker).auto_approve);
+
+    try testing.expect(!try b.agentEvent(worker, on, 10));
+    try testing.expect(b.agentOf(worker).auto_approve);
+
+    var off = hookEv(.launched_auto_approve);
+    off.detail = "off";
+    try testing.expect(!try b.agentEvent(worker, off, 20));
+    try testing.expect(!b.agentOf(worker).auto_approve);
+
+    _ = try b.agentEvent(worker, on, 30);
+    try testing.expect(b.agentOf(worker).auto_approve);
+    // Next launch resets agent state back to false.
+    _ = try b.agentEvent(worker, firstTurnExpected(), 40);
+    try testing.expect(!b.agentOf(worker).auto_approve);
+
+    // Once hooks are live / agent has spoken a non-launch event, `on` cannot
+    // self-elevate; only `off` (downgrade) is accepted.
+    _ = try b.agentEvent(worker, hookEv(.session_started), 50);
+    try testing.expect(!try b.agentEvent(worker, on, 60));
+    try testing.expect(!b.agentOf(worker).auto_approve);
+
+    // Even if previously enabled before connecting, `off` still downgrades.
+    _ = try b.agentEvent(worker, firstTurnExpected(), 70);
+    _ = try b.agentEvent(worker, on, 80);
+    try testing.expect(b.agentOf(worker).auto_approve);
+    _ = try b.agentEvent(worker, hookEv(.session_started), 90);
+    try testing.expect(b.agentOf(worker).auto_approve);
+    _ = try b.agentEvent(worker, off, 100);
+    try testing.expect(!b.agentOf(worker).auto_approve);
 }
 
 test "2156/3097: a launch through a person's launcher says what it went through, and not why" {

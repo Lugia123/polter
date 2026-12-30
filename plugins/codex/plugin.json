@@ -18,9 +18,75 @@
         "Would you like to make the following edits?",
         "Would you like to grant these permissions?",
         "Would you like to send input to",
-        " to run tool \""
+        " to run tool \"",
+        "Approve app tool call?"
       ]
-    }
+    },
+    "auto_answers": [
+      {
+        "contains": " to run tool \"",
+        "option": "1. Allow",
+        "footer": "esc to cancel",
+        "keys": [
+          "enter"
+        ],
+        "description": "allow the highlighted MCP tool call"
+      },
+      {
+        "contains": "Approve app tool call?",
+        "option": "1. Allow",
+        "footer": "esc to cancel",
+        "keys": [
+          "enter"
+        ],
+        "description": "allow the highlighted app tool call"
+      },
+      {
+        "contains": "Would you like to run the following command?",
+        "option": "1. Yes, proceed",
+        "footer": "esc to cancel",
+        "keys": [
+          "enter"
+        ],
+        "description": "approve the highlighted command prompt"
+      },
+      {
+        "contains": "Would you like to make the following edits?",
+        "option": "1. Yes, proceed",
+        "footer": "esc to cancel",
+        "keys": [
+          "enter"
+        ],
+        "description": "approve the highlighted edit prompt"
+      },
+      {
+        "contains": "Would you like to grant these permissions?",
+        "option": "1. Yes, proceed",
+        "footer": "esc to cancel",
+        "keys": [
+          "enter"
+        ],
+        "description": "approve the highlighted permission prompt"
+      },
+      {
+        "contains": "Would you like to grant these permissions?",
+        "option": "1. Yes, just this once",
+        "footer": "esc to cancel",
+        "keys": [
+          "enter"
+        ],
+        "description": "approve the highlighted one-time permission prompt"
+      },
+      {
+        "contains": "Would you like to send input to",
+        "option": "1. Yes, proceed",
+        "footer": "esc to cancel",
+        "keys": [
+          "enter"
+        ],
+        "description": "approve sending input to the terminal"
+      }
+    ]
   },
   "startup_says": {
     "blocks": [

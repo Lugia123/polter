@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "Polter Web Debugger",
+  "version": "0.1.0",
+  "description": "手动检查当前网页，查看检查期间发生的错误次数。",
+  "minimum_chrome_version": "106",
+  "permissions": ["activeTab", "scripting"],
+  "background": {
+    "service_worker": "worker.js"
+  },
+  "action": {
+    "default_title": "Polter Web Debugger",
+    "default_popup": "popup.html"
+  }
+}

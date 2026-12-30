@@ -278,13 +278,13 @@ pub const App = struct {
     }
 
     /// Create a new surface for the app.
-    fn newSurface(self: *App, opts: Surface.Options) !*Surface {
+    fn newSurface(self: *App, opts: Surface.Options, managed: ?CoreApp.ManagedCliTab.Claim) !*Surface {
         // Grab a surface allocation because we're going to need it.
         var surface = try self.core_app.alloc.create(Surface);
         errdefer self.core_app.alloc.destroy(surface);
 
         // Create the surface
-        try surface.init(self, opts);
+        try surface.initWithManagedCli(self, opts, managed);
         errdefer surface.deinit();
 
         return surface;
@@ -723,6 +723,10 @@ pub const Surface = struct {
     };
 
     pub fn init(self: *Surface, app: *App, opts: Options) !void {
+        return self.initWithManagedCli(app, opts, null);
+    }
+
+    fn initWithManagedCli(self: *Surface, app: *App, opts: Options, managed: ?CoreApp.ManagedCliTab.Claim) !void {
         self.* = .{
             .app = app,
             .platform = try .init(opts.platform_tag, opts.platform),
@@ -753,6 +757,13 @@ pub const Surface = struct {
         // Shallow copy the config so that we can modify it.
         var config = try apprt.surface.newConfig(app.core_app, &app.config, opts.context);
         defer config.deinit();
+
+        if (managed) |claim| {
+            const wd = try poltergeistpkg.workdir.check(config.arenaAlloc(), global.io(), claim.cwd);
+            var wd_val: configpkg.WorkingDirectory = .{ .path = wd };
+            try wd_val.finalize(config.arenaAlloc());
+            config.@"working-directory" = wd_val;
+        }
 
         // If we have a working directory from the options then we set it.
         if (opts.working_directory) |c_wd| {
@@ -863,13 +874,11 @@ pub const Surface = struct {
 
         // Initialize our surface right away. We're given a view that is
         // ready to use.
-        try self.core_surface.init(
-            app.core_app.alloc,
-            &config,
-            app.core_app,
-            app,
-            self,
-        );
+        if (managed) |claim| {
+            try self.core_surface.initManagedCli(app.core_app.alloc, &config, app.core_app, app, self, claim.argv);
+        } else {
+            try self.core_surface.init(app.core_app.alloc, &config, app.core_app, app, self);
+        }
         errdefer self.core_surface.deinit();
 
         // Now that the core surface has an id, tell the app this one is
@@ -2218,6 +2227,148 @@ pub const CAPI = struct {
         return copyJsonOut(app.core_app.controlPage(req[0..len], room), buf, cap);
     }
 
+    // App-thread-only native consent. An older core has no trusted request.
+    export fn ghostty_app_web_debugger_pending(app: *App, buf: ?[*]u8, cap: usize) usize {
+        if (comptime @hasDecl(CoreApp, "webDebuggerPending") and
+            @hasDecl(CoreApp, "webDebuggerStatus") and
+            @hasDecl(CoreApp, "webDebuggerConfirm") and
+            @hasDecl(CoreApp, "webDebuggerRevoke"))
+        {
+            var arena = std.heap.ArenaAllocator.init(app.core_app.alloc);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            const pending = (app.core_app.webDebuggerPending(alloc) catch return 0) orelse return 0;
+            return copyWebDebuggerPending(alloc, pending, buf, cap);
+        }
+        return 0;
+    }
+
+    fn copyWebDebuggerPending(alloc: std.mem.Allocator, pending: anytype, buf: ?[*]u8, cap: usize) usize {
+        const Candidate = struct {
+            candidate_id: u64,
+            task: u64,
+            seat: []const u8,
+            terminal: u64,
+            session_generation: u64,
+            dispatch_generation: u64,
+        };
+        const candidates = alloc.alloc(Candidate, pending.candidates.len) catch return 0;
+        for (candidates, pending.candidates) |*dest, src| dest.* = .{
+            .candidate_id = src.candidate_id,
+            .task = src.task,
+            .seat = src.seat,
+            .terminal = src.terminal,
+            .session_generation = src.session_generation,
+            .dispatch_generation = src.dispatch_generation,
+        };
+        const json = std.json.Stringify.valueAlloc(alloc, .{
+            .request_id = pending.request_id,
+            .candidates = candidates,
+            .scope = pending.scope,
+        }, .{}) catch return 0;
+        if (buf != null and cap <= json.len) return 0;
+        return copyJsonOut(json, buf, cap);
+    }
+
+    fn browserDebuggerPending(app: *App, buf: ?[*]u8, cap: usize, attach: bool) usize {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerPending")) return 0;
+        var arena = std.heap.ArenaAllocator.init(app.core_app.alloc);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const pending = (app.core_app.browserDebuggerPending(if (attach) .attach else .dom, alloc) catch return 0) orelse return 0;
+        return copyWebDebuggerPending(alloc, pending, buf, cap);
+    }
+
+    export fn ghostty_app_dom_debugger_pending(app: *App, buf: ?[*]u8, cap: usize) usize {
+        return browserDebuggerPending(app, buf, cap, false);
+    }
+
+    export fn ghostty_app_dom_debugger_status(app: *App, request: u64) u32 {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerStatus")) return 0;
+        return app.core_app.browserDebuggerStatus(.dom, request);
+    }
+
+    export fn ghostty_app_dom_debugger_confirm(app: *App, request: u64, candidate: u64) bool {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerConfirm")) return false;
+        return app.core_app.browserDebuggerConfirm(.dom, request, candidate);
+    }
+
+    export fn ghostty_app_dom_debugger_revoke(app: *App, request: u64) bool {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerRevoke")) return false;
+        return app.core_app.browserDebuggerRevoke(.dom, request);
+    }
+
+    export fn ghostty_app_attach_debugger_pending(app: *App, buf: ?[*]u8, cap: usize) usize {
+        return browserDebuggerPending(app, buf, cap, true);
+    }
+
+    export fn ghostty_app_attach_debugger_status(app: *App, request: u64) u32 {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerStatus")) return 0;
+        return app.core_app.browserDebuggerStatus(.attach, request);
+    }
+
+    export fn ghostty_app_attach_debugger_confirm(app: *App, request: u64, candidate: u64) bool {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerConfirm")) return false;
+        return app.core_app.browserDebuggerConfirm(.attach, request, candidate);
+    }
+
+    export fn ghostty_app_attach_debugger_revoke(app: *App, request: u64) bool {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerRevoke")) return false;
+        return app.core_app.browserDebuggerRevoke(.attach, request);
+    }
+
+    export fn ghostty_app_web_host_offer(app: *App, role: ?*u32) u64 {
+        const out = role orelse return 0;
+        out.* = 0;
+        if (comptime !@hasDecl(CoreApp, "webHostOffer")) return 0;
+        return app.core_app.webHostOffer(out);
+    }
+
+    export fn ghostty_app_web_host_choose(app: *App, request: u64, accept: bool) bool {
+        if (comptime !@hasDecl(CoreApp, "webHostChoose")) return false;
+        return app.core_app.webHostChoose(request, accept);
+    }
+
+    export fn ghostty_web_host_agent_plist_name() ?[*:0]const u8 {
+        if (comptime !@hasDecl(CoreApp, "webHostAgentPlistName")) return null;
+        return CoreApp.webHostAgentPlistName();
+    }
+
+    export fn ghostty_app_web_host_service_enabled(app: *App, enabled: bool) void {
+        if (comptime @hasDecl(CoreApp, "webHostServiceEnabled")) app.core_app.webHostServiceEnabled(enabled);
+    }
+
+    export fn ghostty_app_web_host_service_stopped(app: *App) bool {
+        if (comptime !@hasDecl(CoreApp, "webHostServiceStopped")) return true;
+        return app.core_app.webHostServiceStopped();
+    }
+
+    export fn ghostty_app_web_debugger_status(app: *App, request_id: u64) u32 {
+        if (comptime @hasDecl(CoreApp, "webDebuggerStatus")) {
+            return switch (app.core_app.webDebuggerStatus(request_id)) {
+                .invalid => 0,
+                .pending => 1,
+                .awaiting_redeem => 2,
+                .active => 3,
+            };
+        }
+        return 0;
+    }
+
+    export fn ghostty_app_web_debugger_confirm(app: *App, request_id: u64, candidate_id: u64) bool {
+        if (comptime @hasDecl(CoreApp, "webDebuggerConfirm")) {
+            return app.core_app.webDebuggerConfirm(request_id, candidate_id);
+        }
+        return false;
+    }
+
+    export fn ghostty_app_web_debugger_revoke(app: *App, request_id: u64) bool {
+        if (comptime @hasDecl(CoreApp, "webDebuggerRevoke")) {
+            return app.core_app.webDebuggerRevoke(request_id);
+        }
+        return false;
+    }
+
     /// **The size probe is not a second execution** (task 3493). The one
     /// slot and the decision live in `poltergeist.files.Door`; a probe runs
     /// `filesExecute` once, and the matching buffer call copies the cached
@@ -2918,6 +3069,12 @@ pub const CAPI = struct {
         v.core_app.writeDownBeforeQuit();
     }
 
+    export fn ghostty_app_cancel_managed_tabs(v: ?*App) void {
+        if (!CoreApp.isManagedCliTabThread()) return;
+        const app = v orelse return;
+        app.core_app.shutdownManagedSeatJobs();
+    }
+
     export fn ghostty_app_free(v: *App) void {
         const core_app = v.core_app;
         v.terminate();
@@ -3045,6 +3202,38 @@ pub const CAPI = struct {
         };
     }
 
+    /// macOS native main-thread entry. Never fall back to an ordinary surface.
+    export fn ghostty_surface_new_managed_cli(
+        app: *App,
+        opts: *const apprt.Surface.Options,
+        plan_id: u64,
+    ) ?*Surface {
+        if (!CoreApp.isManagedCliTabThread()) return null;
+        app.last_error_len = 0;
+        apprt.failure.clearDetail();
+        return managedSurfaceNew(app, opts.*, plan_id) catch |err| {
+            log.err("error initializing managed surface err={}", .{err});
+            const text = apprt.failure.describe(&app.last_error_buf, @errorName(err), apprt.failure.detail());
+            app.last_error_len = text.len;
+            return null;
+        };
+    }
+
+    fn managedSurfaceNew(app: *App, opts: apprt.Surface.Options, plan_id: u64) !*Surface {
+        const claim = try app.core_app.claimManagedCliTab(plan_id);
+        errdefer app.core_app.failManagedCliTab(plan_id);
+        if (opts.platform_tag != @intFromEnum(PlatformTag.macos) or opts.context != .tab or
+            opts.command != null or opts.initial_input != null or opts.working_directory != null or
+            opts.env_var_count != 0 or opts.poltergeist_chat or opts.wait_after_command or
+            opts.history_restore != null or opts.scrollback_restore != null)
+            return error.ManagedTabInvalidSurfaceOptions;
+
+        const surface = try app.newSurface(opts, claim);
+        errdefer app.closeSurface(surface);
+        try app.core_app.recordManagedCliTab(plan_id, &surface.core_surface);
+        return surface;
+    }
+
     /// Why the last `ghostty_surface_new` on this app returned null, as text
     /// an apprt can put in front of a person: the error's name, then what the
     /// failing code knew (for OpenGL on Windows, the driver that was there and
@@ -3059,7 +3248,18 @@ pub const CAPI = struct {
         app: *App,
         opts: *const apprt.Surface.Options,
     ) !*Surface {
-        return try app.newSurface(opts.*);
+        return try app.newSurface(opts.*, null);
+    }
+
+    export fn ghostty_surface_confirm_managed_tab(surface: ?*Surface, plan_id: u64) bool {
+        if (!CoreApp.isManagedCliTabThread() or plan_id == 0) return false;
+        const live = surface orelse return false;
+        return live.app.core_app.confirmManagedCliTab(&live.core_surface, plan_id);
+    }
+
+    export fn ghostty_surface_managed_rollback_state(surface: *Surface, plan_id: u64) u8 {
+        if (!CoreApp.isManagedCliTabThread()) return 0;
+        return surface.core_surface.managed_tab_rollback.state(plan_id);
     }
 
     export fn ghostty_surface_free(ptr: *Surface) void {

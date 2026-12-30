@@ -96,6 +96,8 @@ renderer_thread: rendererpkg.Thread,
 
 /// The actual thread
 renderer_thr: std.Thread,
+renderer_start: std.Io.Event = .unset,
+renderer_start_aborted: bool = false,
 
 /// Mouse state.
 mouse: Mouse,
@@ -151,6 +153,13 @@ config_conditional_state: configpkg.ConditionalState,
 /// This is set to true if our IO thread notifies us our child exited.
 /// This is used to determine if we need to confirm, hold open, etc.
 child_exited: bool = false,
+managed_cli_key: ?poltergeistpkg.WebDebuggerLaunch.Key = null,
+managed_tab_rollback: App.ManagedCliTab.Rollback = .{},
+managed_search_updates: @import("renderer/message.zig").SearchUpdates = .{},
+// Written on main after joining search, read by the search producer.
+managed_search_generation: u64 = 1,
+managed_search_stop: std.atomic.Value(bool) = .init(false),
+managed_search_ended: std.atomic.Value(u64) = .init(0),
 
 /// We maintain our focus state and assume we're focused by default.
 /// If we're not initially focused then apprts can call focusCallback
@@ -632,6 +641,35 @@ pub fn init(
     rt_app: *apprt.runtime.App,
     rt_surface: *apprt.runtime.Surface,
 ) !void {
+    return self.initWithManagedCli(alloc, config_original, app, rt_app, rt_surface, null);
+}
+
+/// Internal entry for a native launcher with the finalized argv of an
+/// explicitly managed CLI. Do not pass a shell line or user-config command.
+/// This reserves a process anchor only; the spawned image/session still
+/// needs independent verification before Web Debugger can authorize it.
+pub fn initManagedCli(
+    self: *Surface,
+    alloc: Allocator,
+    config_original: *const configpkg.Config,
+    app: *App,
+    rt_app: *apprt.runtime.App,
+    rt_surface: *apprt.runtime.Surface,
+    argv: []const [:0]const u8,
+) !void {
+    try termio.Exec.validateManagedDirect(argv);
+    return self.initWithManagedCli(alloc, config_original, app, rt_app, rt_surface, argv);
+}
+
+fn initWithManagedCli(
+    self: *Surface,
+    alloc: Allocator,
+    config_original: *const configpkg.Config,
+    app: *App,
+    rt_app: *apprt.runtime.App,
+    rt_surface: *apprt.runtime.Surface,
+    managed_argv: ?[]const [:0]const u8,
+) !void {
     // Apply our conditional state. If we fail to apply the conditional state
     // then we log and attempt to move forward with the old config.
     var config_: ?configpkg.Config = config_original.changeConditionalState(
@@ -641,6 +679,7 @@ pub fn init(
         break :err null;
     };
     defer if (config_) |*c| c.deinit();
+    if (managed_argv != null and config_ == null) config_ = try config_original.clone(alloc);
 
     // We want a config pointer for everything so we get that either
     // based on our conditional state or the original config.
@@ -649,147 +688,169 @@ pub fn init(
         // don't need to dupe memory here because termio will derive
         // it. We preserve this so directory inheritance works.
         c.@"working-directory" = config_original.@"working-directory";
+        if (managed_argv != null) {
+            c.input.list.clearRetainingCapacity();
+            c._history_restore = null;
+            c._scrollback_restore = null;
+            c.@"wait-after-command" = false;
+        }
         break :config c;
     } else config_original;
 
-    // Get our configuration
-    var derived_config = try DerivedConfig.init(alloc, config);
-    errdefer derived_config.deinit();
+    const size, const font_grid = prepared: {
+        // Get our configuration
+        var derived_config = try DerivedConfig.init(alloc, config);
+        errdefer derived_config.deinit();
 
-    // Determine our DPI configurations so we can properly configure
-    // font points to pixels and handle other high-DPI scaling factors.
-    const content_scale = try rt_surface.getContentScale();
-    const x_dpi = content_scale.x * font.face.default_dpi;
-    const y_dpi = content_scale.y * font.face.default_dpi;
-    log.debug("xscale={} yscale={} xdpi={} ydpi={}", .{
-        content_scale.x,
-        content_scale.y,
-        x_dpi,
-        y_dpi,
-    });
-
-    // The font size we desire along with the DPI determined for the surface
-    const font_size: font.face.DesiredSize = .{
-        .points = config.@"font-size",
-        .xdpi = @intFromFloat(x_dpi),
-        .ydpi = @intFromFloat(y_dpi),
-    };
-
-    // Setup our font group. This will reuse an existing font group if
-    // it was already loaded.
-    const font_grid_key, const font_grid = try app.font_grid_set.ref(
-        &derived_config.font,
-        font_size,
-    );
-
-    // Build our size struct which has all the sizes we need.
-    const size: rendererpkg.Size = size: {
-        var size: rendererpkg.Size = .{
-            .screen = screen: {
-                const surface_size = try rt_surface.getSize();
-                break :screen .{
-                    .width = surface_size.width,
-                    .height = surface_size.height,
-                };
-            },
-
-            .cell = font_grid.cellSize(),
-            .padding = .{},
-        };
-
-        const explicit: rendererpkg.Padding = derived_config.scaledPadding(
+        // Determine our DPI configurations so we can properly configure
+        // font points to pixels and handle other high-DPI scaling factors.
+        const content_scale = try rt_surface.getContentScale();
+        const x_dpi = content_scale.x * font.face.default_dpi;
+        const y_dpi = content_scale.y * font.face.default_dpi;
+        log.debug("xscale={} yscale={} xdpi={} ydpi={}", .{
+            content_scale.x,
+            content_scale.y,
             x_dpi,
             y_dpi,
+        });
+
+        // The font size we desire along with the DPI determined for the surface
+        const font_size: font.face.DesiredSize = .{
+            .points = config.@"font-size",
+            .xdpi = @intFromFloat(x_dpi),
+            .ydpi = @intFromFloat(y_dpi),
+        };
+
+        // Setup our font group. This will reuse an existing font group if
+        // it was already loaded.
+        const font_grid_key, const font_grid = try app.font_grid_set.ref(
+            &derived_config.font,
+            font_size,
         );
-        if (derived_config.window_padding_balance != .false) {
-            size.balancePadding(explicit, derived_config.window_padding_balance);
-        } else {
-            size.padding = explicit;
-        }
 
-        break :size size;
+        errdefer app.font_grid_set.deref(font_grid_key);
+
+        // Build our size struct which has all the sizes we need.
+        const size: rendererpkg.Size = size: {
+            var size: rendererpkg.Size = .{
+                .screen = screen: {
+                    const surface_size = try rt_surface.getSize();
+                    break :screen .{
+                        .width = surface_size.width,
+                        .height = surface_size.height,
+                    };
+                },
+
+                .cell = font_grid.cellSize(),
+                .padding = .{},
+            };
+
+            const explicit: rendererpkg.Padding = derived_config.scaledPadding(
+                x_dpi,
+                y_dpi,
+            );
+            if (derived_config.window_padding_balance != .false) {
+                size.balancePadding(explicit, derived_config.window_padding_balance);
+            } else {
+                size.padding = explicit;
+            }
+
+            break :size size;
+        };
+
+        self.* = .{
+            .id = id: {
+                while (true) {
+                    const candidate = candidate: {
+                        const rng_impl: std.Random.IoSource = .{ .io = global.io() };
+                        const rng = rng_impl.interface();
+                        break :candidate rng.int(u64);
+                    };
+                    // Zero is DBus's null. The other one is the id Poltergeist
+                    // uses for "not a terminal at all", which a plugin is; a
+                    // surface that minted it would be reachable as a caller
+                    // that is meant to name nobody. Both are one draw in 2^64,
+                    // and both cost one comparison to make impossible rather
+                    // than merely unlikely.
+                    if (candidate == 0) continue;
+                    if (candidate == poltergeistpkg.Bus.not_a_terminal) continue;
+                    break :id candidate;
+                }
+            },
+            .alloc = alloc,
+            .app = app,
+            .rt_app = rt_app,
+            .rt_surface = rt_surface,
+            .font_grid_key = font_grid_key,
+            .font_size = font_size,
+            .font_size_adjusted = false,
+            .font_metrics = font_grid.metrics,
+            .renderer = undefined,
+            .renderer_thread = undefined,
+            .renderer_state = .{
+                .mutex = undefined,
+                .terminal = &self.io.terminal,
+            },
+            .renderer_thr = undefined,
+            .mouse = .{},
+            .keyboard = .{},
+            .io = undefined,
+            .io_thread = undefined,
+            .io_thr = undefined,
+            .size = size,
+            .config = derived_config,
+
+            // Our conditional state is initialized to the app state. This
+            // lets us get the most likely correct color theme and so on.
+            .config_conditional_state = app.config_conditional_state,
+        };
+        break :prepared .{ size, font_grid };
     };
+    errdefer self.config.deinit();
+    errdefer app.font_grid_set.deref(self.font_grid_key);
 
-    // Create our terminal grid with the initial size
     const app_mailbox: App.Mailbox = .{ .rt_app = rt_app, .mailbox = &app.mailbox };
-    var renderer_impl = try Renderer.init(alloc, .{
-        .config = try .init(alloc, config),
-        .font_grid = font_grid,
-        .size = size,
-        .surface_mailbox = .{ .surface = self, .app = app_mailbox },
-        .rt_surface = rt_surface,
-        .thread = &self.renderer_thread,
-    });
-    errdefer renderer_impl.deinit();
+    self.renderer = renderer: {
+        var renderer_config: Renderer.DerivedConfig = try .init(alloc, config);
+        errdefer renderer_config.deinit();
+        break :renderer try Renderer.init(alloc, .{
+            .config = renderer_config,
+            .font_grid = font_grid,
+            .size = size,
+            .surface_mailbox = .{ .surface = self, .app = app_mailbox },
+            .rt_surface = rt_surface,
+            .thread = &self.renderer_thread,
+        });
+    };
+    errdefer self.renderer.deinit();
 
-    // The mutex used to protect our renderer state.
     const mutex = try alloc.create(std.Io.Mutex);
     mutex.* = .init;
+    self.renderer_state.mutex = mutex;
     errdefer alloc.destroy(mutex);
 
-    // Create the renderer thread
-    var render_thread = try rendererpkg.Thread.init(
+    self.renderer_thread = try rendererpkg.Thread.init(
         alloc,
         config,
         rt_surface,
         &self.renderer,
         &self.renderer_state,
     );
-    errdefer render_thread.deinit();
+    errdefer self.renderer_thread.deinit();
 
-    // Create the IO thread
-    var io_thread = try termio.Thread.init(alloc);
-    errdefer io_thread.deinit();
+    self.io_thread = try termio.Thread.init(alloc);
+    errdefer self.io_thread.deinit();
 
-    self.* = .{
-        .id = id: {
-            while (true) {
-                const candidate = candidate: {
-                    const rng_impl: std.Random.IoSource = .{ .io = global.io() };
-                    const rng = rng_impl.interface();
-                    break :candidate rng.int(u64);
-                };
-                // Zero is DBus's null. The other one is the id Poltergeist
-                // uses for "not a terminal at all", which a plugin is; a
-                // surface that minted it would be reachable as a caller
-                // that is meant to name nobody. Both are one draw in 2^64,
-                // and both cost one comparison to make impossible rather
-                // than merely unlikely.
-                if (candidate == 0) continue;
-                if (candidate == poltergeistpkg.Bus.not_a_terminal) continue;
-                break :id candidate;
-            }
-        },
-        .alloc = alloc,
-        .app = app,
-        .rt_app = rt_app,
-        .rt_surface = rt_surface,
-        .font_grid_key = font_grid_key,
-        .font_size = font_size,
-        .font_size_adjusted = false,
-        .font_metrics = font_grid.metrics,
-        .renderer = renderer_impl,
-        .renderer_thread = render_thread,
-        .renderer_state = .{
-            .mutex = mutex,
-            .terminal = &self.io.terminal,
-        },
-        .renderer_thr = undefined,
-        .mouse = .{},
-        .keyboard = .{},
-        .io = undefined,
-        .io_thread = io_thread,
-        .io_thr = undefined,
-        .size = size,
-        .config = derived_config,
-
-        // Our conditional state is initialized to the app state. This
-        // lets us get the most likely correct color theme and so on.
-        .config_conditional_state = app.config_conditional_state,
-    };
+    errdefer if (app.poltergeist_server) |*srv| srv.revokeTokens(self.id);
+    errdefer if (self.managed_cli_key) |key| app.retireManagedCli(key);
+    errdefer {
+        alloc.free(self.history_token);
+        alloc.free(self.history_dir);
+        alloc.free(self.history_filename);
+    }
 
     // The command we're going to execute
-    const command: ?configpkg.Command = command: {
+    const command: ?configpkg.Command = if (managed_argv) |argv| .{ .direct = argv } else command: {
         if (app.first) {
             if (config.@"initial-command") |command| {
                 break :command command;
@@ -807,7 +868,22 @@ pub fn init(
             log.warn("error getting env map for surface err={}", .{err});
             break :env global.environMap() catch std.process.Environ.Map.init(alloc);
         };
-        errdefer env.deinit();
+        var env_transferred = false;
+        errdefer if (!env_transferred) env.deinit();
+
+        const managed_seat = if (managed_argv != null) app.managed_seat_opening else null;
+        if (managed_seat) |request| {
+            const home = env.get("HOME") orelse return error.ManagedCliEnvironmentUnavailable;
+            const path = env.get("PATH") orelse return error.ManagedCliEnvironmentUnavailable;
+            if (!std.mem.eql(u8, home, request.scope.home) or
+                !std.mem.eql(u8, path, request.scope.search_path)) return error.ManagedCliEnvironmentUnavailable;
+            var overrides = config.env.iterator();
+            if (overrides.next() != null) return error.ManagedCliEnvironmentOverrideUnsupported;
+            var entries = env.iterator();
+            while (entries.next()) |entry| {
+                if (std.mem.startsWith(u8, entry.key_ptr.*, "DYLD_")) return error.ManagedCliEnvironmentOverrideUnsupported;
+            }
+        }
 
         // don't leak GHOSTTY_LOG to any subprocesses
         _ = env.orderedRemove("GHOSTTY_LOG");
@@ -873,9 +949,10 @@ pub fn init(
                 try env.put("GHOSTTY_POLTER_SOCKET", srv.path);
                 try env.put("GHOSTTY_POLTER_TOKEN", token);
             } else |err| {
+                if (managed_seat != null) return err;
                 log.warn("poltergeist: could not issue a token err={}", .{err});
             }
-        }
+        } else if (managed_seat != null) return error.ManagedCliListenerUnavailable;
 
         // Same shape as the Poltergeist token above, for the same reason:
         // command-history capture (OSC 60) needs a value the shell can
@@ -935,9 +1012,6 @@ pub fn init(
                 try CommandHistory.newFilename(alloc, global.io());
             errdefer alloc.free(history_filename);
 
-            self.history_token = token;
-            self.history_dir = history_dir;
-            self.history_filename = history_filename;
             try env.put("GHOSTTY_HISTORY_TOKEN", token);
 
             // This proves the token reached the child's own environment,
@@ -965,11 +1039,19 @@ pub fn init(
                 .history_filename,
                 .{ .filename = history_filename_z },
             );
+
+            self.history_token = token;
+            self.history_dir = history_dir;
+            self.history_filename = history_filename;
         }
 
-        // Initialize our IO backend
+        if (managed_argv != null) self.managed_cli_key = try app.beginManagedCli(self.id);
+
+        // Exec.init now owns the map even when initialization fails.
+        env_transferred = true;
         var io_exec = try termio.Exec.init(alloc, .{
             .command = command,
+            .managed_cli_key = self.managed_cli_key,
             .env = env,
             .env_override = config.env,
             .shell_integration = config.@"shell-integration",
@@ -989,11 +1071,14 @@ pub fn init(
         // Initialize our IO mailbox
         var io_mailbox = try termio.Mailbox.initSPSC(alloc);
         errdefer io_mailbox.deinit(alloc);
+        if (managed_argv != null) io_mailbox.spsc.managed = &self.managed_tab_rollback;
 
+        var io_config = try termio.Termio.DerivedConfig.init(alloc, config);
+        errdefer io_config.deinit();
         try termio.Termio.init(&self.io, alloc, .{
             .size = size,
             .full_config = config,
-            .config = try termio.Termio.DerivedConfig.init(alloc, config),
+            .config = io_config,
             .backend = .{ .exec = io_exec },
             .mailbox = io_mailbox,
             .renderer_state = &self.renderer_state,
@@ -1002,7 +1087,7 @@ pub fn init(
             // nobody. `self.renderer_thread` is already assigned above, and
             // is the same field the renderer was handed a pointer to.
             .renderer_wakeup = &self.renderer_thread.wakeup,
-            .renderer_mailbox = render_thread.mailbox,
+            .renderer_mailbox = self.renderer_thread.mailbox,
             .surface_mailbox = .{ .surface = self, .app = app_mailbox },
             .history_token = self.history_token,
             .history_dir = self.history_dir,
@@ -1042,19 +1127,29 @@ pub fn init(
     // Start our renderer thread
     self.renderer_thr = try std.Thread.spawn(
         .{},
-        rendererpkg.Thread.threadMain,
-        .{&self.renderer_thread},
+        rendererThreadMain,
+        .{self},
     );
     self.renderer_thr.setName(global.io(), "renderer") catch {};
 
     // Start our IO thread
-    self.io_thr = try std.Thread.spawn(
+    self.io_thr = std.Thread.spawn(
         .{},
-        termio.Thread.threadMain,
-        .{ &self.io_thread, &self.io },
-    );
+        ioThreadMain,
+        .{self},
+    ) catch |err| {
+        // The renderer has not entered its loop, so it cannot be waiting
+        // on a mailbox, the UI thread, or a graphics API during rollback.
+        self.renderer_start_aborted = true;
+        self.renderer_start.set(global.io());
+        self.renderer_thr.join();
+        return err;
+    };
+    self.renderer_start.set(global.io());
     self.io_thr.setName(global.io(), "io") catch {};
 
+    // Both workers can now send to the UI mailbox. Treat subsequent UI
+    // actions as best-effort so the UI never has to join them from init.
     // Determine our initial window size if configured. We need to do this
     // quite late in the process because our height/width are in grid dimensions,
     // so we need to know our cell sizes first.
@@ -1069,11 +1164,7 @@ pub fn init(
     };
 
     if (config.title) |title| {
-        _ = try rt_app.performAction(
-            .{ .surface = self },
-            .set_title,
-            .{ .title = title },
-        );
+        self.setInitialTitle(title);
     } else if ((comptime builtin.os.tag == .linux) and
         config.@"_xdg-terminal-exec")
     xdg: {
@@ -1089,20 +1180,12 @@ pub fn init(
             break :xdg;
         };
         defer alloc.free(title);
-        _ = try rt_app.performAction(
-            .{ .surface = self },
-            .set_title,
-            .{ .title = title },
-        );
+        self.setInitialTitle(title);
     } else if (command) |cmd| switch (cmd) {
         // If a user specifies a command it is appropriate to set the title as argv[0]
         // we know in the case of a direct command it has been supplied by the user
         .direct => |cmd_str| if (cmd_str.len != 0) {
-            _ = try rt_app.performAction(
-                .{ .surface = self },
-                .set_title,
-                .{ .title = cmd_str[0] },
-            );
+            self.setInitialTitle(cmd_str[0]);
         },
 
         // We won't set the title in the case the shell expands the command
@@ -1121,7 +1204,7 @@ pub fn init(
     // A role launched into a tab that the runtime made asynchronously has
     // been waiting for this terminal; it is typed in now, for the same
     // reason as the line above.
-    app.claimPendingLaunch(self);
+    if (managed_argv == null) app.claimPendingLaunch(self);
 
     // A terminal the tool surface asked for, made after the request
     // returned: an agent opened it (#989).
@@ -1141,7 +1224,49 @@ pub fn init(
     app.first = false;
 }
 
+fn setInitialTitle(self: *Surface, title: [:0]const u8) void {
+    _ = self.rt_app.performAction(.{ .surface = self }, .set_title, .{ .title = title }) catch |err| {
+        log.warn("unable to set initial title: {}", .{err});
+        return;
+    };
+}
+
+fn ioThreadMain(self: *Surface) void {
+    defer if (self.managed_cli_key != null) self.managed_tab_rollback.io_done.store(true, .release);
+    if (self.managed_cli_key != null and !self.managed_tab_rollback.waitForCommit(global.io())) return;
+    termio.Thread.threadMain(&self.io_thread, &self.io);
+}
+
+fn rendererThreadMain(self: *Surface) void {
+    defer if (self.managed_cli_key != null) self.managed_tab_rollback.renderer_done.store(true, .release);
+    self.renderer_start.waitUncancelable(global.io());
+    if (self.renderer_start_aborted) return;
+    if (self.managed_cli_key != null and !self.managed_tab_rollback.waitForCommit(global.io())) return;
+    rendererpkg.Thread.threadMain(&self.renderer_thread);
+}
+
+pub fn commitManagedTab(self: *Surface) void {
+    self.managed_tab_rollback.commit(global.io());
+}
+
+fn stopIo(self: *Surface) void {
+    self.io_thread.stop.notify() catch |err|
+        log.err("error notifying io thread to stop, may stall err={}", .{err});
+}
+
+fn stopRenderer(self: *Surface) void {
+    self.renderer_thread.stop.notify() catch |err|
+        log.err("error notifying renderer thread to stop, may stall err={}", .{err});
+}
+
 pub fn deinit(self: *Surface) void {
+    if (self.managed_cli_key) |key| {
+        self.managed_tab_rollback.close();
+        self.app.retireManagedCli(key);
+        // NULL return and reentrant native destruction also release the
+        // parked workers. They never enter xev on the cancelled branch.
+        if (!self.managed_tab_rollback.committed.load(.acquire)) self.managed_tab_rollback.cancel(global.io());
+    }
     // Forget this terminal in the Poltergeist bus. Done here rather than in
     // `App.deleteSurface` because both apprts reach that through an
     // `errdefer` that can fire before the core surface exists, where there
@@ -1162,24 +1287,48 @@ pub fn deinit(self: *Surface) void {
     if (self.history_filename.len > 0) self.alloc.free(self.history_filename);
 
     // Stop search thread
-    if (self.search) |*s| s.deinit();
-
-    // Stop rendering thread
-    {
-        self.renderer_thread.stop.notify() catch |err|
-            log.err("error notifying renderer thread to stop, may stall err={}", .{err});
-        self.renderer_thr.join();
+    if (self.search) |*s| {
+        self.managed_search_stop.store(true, .release);
+        s.deinit();
     }
 
-    // Stop our IO thread
-    {
-        self.io_thread.stop.notify() catch |err|
-            log.err("error notifying io thread to stop, may stall err={}", .{err});
+    if (self.managed_cli_key != null) {
+        // Stop the producers before the renderer consumer. On rollback
+        // neither worker entered its loop, so no async wake is necessary.
+        if (self.managed_tab_rollback.committed.load(.acquire)) self.stopIo();
+        self.io_thr.join();
+        self.managed_tab_rollback.renderer_stop.store(true, .release);
+        if (self.managed_tab_rollback.committed.load(.acquire)) self.stopRenderer();
+        self.renderer_thr.join();
+        var pending_search = self.managed_search_updates.take(global.io());
+        pending_search.deinit();
+        // Producers and consumer are all gone. A provisional renderer
+        // never consumed its queue, so release messages it owns here.
+        while (self.renderer_thread.mailbox.pop(global.io())) |msg| switch (msg) {
+            .font_grid => |grid| grid.set.deref(grid.old_key),
+            .search_viewport_matches => |matches| {
+                var arena = matches.arena;
+                arena.deinit();
+            },
+            .search_selected_match => |match| if (match) |m| {
+                var arena = m.arena;
+                arena.deinit();
+            },
+            else => msg.deinit(),
+        };
+    } else {
+        self.stopRenderer();
+        self.renderer_thr.join();
+        self.stopIo();
         self.io_thr.join();
     }
 
     // We need to deinit AFTER everything is stopped, since there are
     // shared values between the two threads.
+    //
+    // Close the macOS display link while the renderer thread's
+    // `draw_now` handle is still valid.
+    self.renderer.closeDisplayLink();
     self.renderer_thread.deinit();
     self.renderer.deinit();
     self.io_thread.deinit();
@@ -1346,6 +1495,17 @@ fn queueIo(
     self.io.queueMessage(msg, mutex);
 }
 
+fn sendRenderer(self: *Surface, msg: rendererpkg.Message) bool {
+    const thread = &self.renderer_thread;
+    if (self.managed_cli_key != null and !self.managed_tab_rollback.committed.load(.acquire)) {
+        // The renderer is parked while the host publishes the view.
+        const result = thread.mailbox.pushCoalescing(global.io(), msg, &.{ .resize, .change_config });
+        if (result.displaced) |old| old.deinit();
+        return result.accepted;
+    }
+    return rendererpkg.Thread.send(thread.mailbox, rendererpkg.Thread.wakerFor(&thread.wakeup), msg);
+}
+
 /// Forces the surface to render. This is useful for when the surface
 /// is in the middle of animation (such as a resize, etc.) or when
 /// the render timer is managed manually by the apprt.
@@ -1378,11 +1538,7 @@ pub fn activateInspector(self: *Surface) !void {
     }
 
     // Notify our components we have an inspector active
-    _ = rendererpkg.Thread.send(
-        self.renderer_thread.mailbox,
-        rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup),
-        .{ .inspector = true },
-    );
+    _ = self.sendRenderer(.{ .inspector = true });
     self.queueIo(.{ .inspector = true }, .unlocked);
 }
 
@@ -1399,11 +1555,7 @@ pub fn deactivateInspector(self: *Surface) void {
     }
 
     // Notify our components we have deactivated inspector
-    _ = rendererpkg.Thread.send(
-        self.renderer_thread.mailbox,
-        rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup),
-        .{ .inspector = false },
-    );
+    _ = self.sendRenderer(.{ .inspector = false });
     self.queueIo(.{ .inspector = false }, .unlocked);
 
     // Deinit the inspector
@@ -1644,7 +1796,7 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
 
         .close => self.close(),
 
-        .child_exited => |v| self.childExited(v),
+        .child_exited => |v| if (!self.managed_tab_rollback.requested.load(.acquire)) self.childExited(v),
 
         .desktop_notification => |notification| {
             if (!self.config.desktop_notifications) {
@@ -1743,22 +1895,25 @@ pub fn handleMessage(self: *Surface, msg: Message) !void {
             };
         },
 
-        .search_total => |v| {
-            _ = try self.rt_app.performAction(
-                .{ .surface = self },
-                .search_total,
-                .{ .total = v },
-            );
+        .managed_search_result => |result| {
+            if (!self.acceptManagedSearchResult(result.generation)) return;
+            switch (result.value) {
+                .total => |total| try self.showSearchTotal(total),
+                .selected => |selected| try self.showSearchSelected(selected),
+            }
         },
 
-        .search_selected => |v| {
-            _ = try self.rt_app.performAction(
-                .{ .surface = self },
-                .search_selected,
-                .{ .selected = v },
-            );
-        },
+        .search_total => |v| try self.showSearchTotal(v),
+        .search_selected => |v| try self.showSearchSelected(v),
     }
+}
+
+fn showSearchTotal(self: *Surface, total: ?usize) !void {
+    _ = try self.rt_app.performAction(.{ .surface = self }, .search_total, .{ .total = total });
+}
+
+fn showSearchSelected(self: *Surface, selected: ?usize) !void {
+    _ = try self.rt_app.performAction(.{ .surface = self }, .search_selected, .{ .selected = selected });
 }
 
 fn selectionScrollTick(self: *Surface) !void {
@@ -2025,30 +2180,16 @@ fn searchCallback_(
     event: terminal.search.Thread.Event,
 ) !void {
     // NOTE: This runs on the search thread.
+    if (self.managed_cli_key != null and self.managed_search_stop.load(.acquire)) return;
 
     switch (event) {
         .viewport_matches => |matches_unowned| {
-            var arena: ArenaAllocator = .init(self.alloc);
-            errdefer arena.deinit();
-            const alloc = arena.allocator();
-
-            const matches = try alloc.dupe(terminal.highlight.Flattened, matches_unowned);
-            for (matches) |*m| m.* = try m.clone(alloc);
-
-            // ⚠️ **This message carries an arena the renderer takes over
-            // and frees.** A delivery that fails hands ownership back here,
-            // and dropping it on the floor would be a leak -- so the bounded
-            // send has to be paired with a release at every site whose
-            // message owns something. Bounded is not free; it is free only
-            // for messages that are pure values.
-            const vp_msg: rendererpkg.Message = .{ .search_viewport_matches = .{
-                .arena = arena,
-                .matches = matches,
-            } };
-            if (!rendererpkg.Thread.send(self.renderer_thread.mailbox, rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup), vp_msg)) {
-                var undelivered = vp_msg.search_viewport_matches;
-                undelivered.arena.deinit();
+            const matches = try self.copySearchViewport(matches_unowned);
+            if (!self.sendSearchRenderer(.{ .search_viewport_matches = matches })) {
+                var arena = matches.arena;
+                arena.deinit();
             }
+
             try self.renderer_thread.wakeup.notify();
         },
 
@@ -2065,7 +2206,7 @@ fn searchCallback_(
                     .arena = arena,
                     .match = match,
                 } };
-                if (!rendererpkg.Thread.send(self.renderer_thread.mailbox, rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup), sel_msg)) {
+                if (!self.sendSearchRenderer(sel_msg)) {
                     if (sel_msg.search_selected_match) |m| {
                         var undelivered = m;
                         undelivered.arena.deinit();
@@ -2073,67 +2214,149 @@ fn searchCallback_(
                 }
 
                 // Send the selected index to the surface mailbox
-                _ = self.surfaceMailbox().push(
-                    .{ .search_selected = sel.idx },
-                    .forever,
-                );
+                self.sendSearchResult(.{ .search_selected = sel.idx });
             } else {
                 // Reset our selected match
-                _ = rendererpkg.Thread.send(
-                    self.renderer_thread.mailbox,
-                    rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup),
-                    .{ .search_selected_match = null },
-                );
+                _ = self.sendSearchRenderer(.{ .search_selected_match = null });
 
                 // Reset the selected index
-                _ = self.surfaceMailbox().push(
-                    .{ .search_selected = null },
-                    .forever,
-                );
+                self.sendSearchResult(.{ .search_selected = null });
             }
 
             try self.renderer_thread.wakeup.notify();
         },
 
         .total_matches => |total| {
-            _ = self.surfaceMailbox().push(
-                .{ .search_total = total },
-                .forever,
-            );
+            self.sendSearchResult(.{ .search_total = total });
         },
 
         // When we quit, tell our renderer to reset any search state.
         .quit => {
-            _ = rendererpkg.Thread.send(
-                self.renderer_thread.mailbox,
-                rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup),
-                .{ .search_selected_match = null },
-            );
+            // The main thread clears a managed search after join. This
+            // worker must not publish a lossy reset or race a new search.
+            if (self.managed_cli_key != null) return;
+            _ = self.sendSearchRenderer(.{ .search_selected_match = null });
             // Owns an arena, same as above.
             const clear_msg: rendererpkg.Message = .{ .search_viewport_matches = .{
                 .arena = .init(self.alloc),
                 .matches = &.{},
             } };
-            if (!rendererpkg.Thread.send(self.renderer_thread.mailbox, rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup), clear_msg)) {
+            if (!self.sendSearchRenderer(clear_msg)) {
                 var undelivered = clear_msg.search_viewport_matches;
                 undelivered.arena.deinit();
             }
             try self.renderer_thread.wakeup.notify();
 
             // Reset search totals in the surface
-            _ = self.surfaceMailbox().push(
-                .{ .search_total = null },
-                .forever,
-            );
-            _ = self.surfaceMailbox().push(
-                .{ .search_selected = null },
-                .forever,
-            );
+            self.sendSearchResult(.{ .search_total = null });
+            self.sendSearchResult(.{ .search_selected = null });
         },
 
         // Unhandled, so far.
         .complete => {},
     }
+}
+
+fn copySearchViewport(self: *Surface, unowned: []const terminal.highlight.Flattened) !rendererpkg.Message.SearchMatches {
+    var arena: ArenaAllocator = .init(self.alloc);
+    errdefer arena.deinit();
+    const alloc = arena.allocator();
+    const matches = try alloc.dupe(terminal.highlight.Flattened, unowned);
+    for (matches) |*match| match.* = try match.clone(alloc);
+    return .{ .arena = arena, .matches = matches };
+}
+
+fn sendSearchRenderer(self: *Surface, message: rendererpkg.Message) bool {
+    if (self.managed_cli_key == null) return self.sendRenderer(message);
+    if (self.managed_tab_rollback.closing.load(.acquire)) return false;
+    self.managed_search_updates.publish(global.io(), switch (message) {
+        .search_viewport_matches => |matches| .{ .viewport = .{ .set = matches } },
+        .search_selected_match => |selected| .{ .selected = .{ .set = selected } },
+        else => unreachable,
+    });
+    return true;
+}
+
+fn sendSearchResult(self: *Surface, message: Message) void {
+    if (self.managed_cli_key == null) {
+        publishSearchResult(self.surfaceMailbox(), message, null);
+        return;
+    }
+    publishSearchResult(self.surfaceMailbox(), .{ .managed_search_result = .{
+        .generation = self.managed_search_generation,
+        .value = switch (message) {
+            .search_total => |total| .{ .total = total },
+            .search_selected => |selected| .{ .selected = selected },
+            else => unreachable,
+        },
+    } }, &self.managed_search_stop);
+}
+
+fn endSearch(self: *Surface, search: *Search) void {
+    if (self.managed_cli_key != null) self.managed_search_stop.store(true, .release);
+    search.deinit();
+    self.search = null;
+    if (self.managed_cli_key == null) return;
+    self.managed_search_generation += 1;
+    self.managed_search_ended.store(0, .release);
+    self.managed_search_updates.clear(global.io());
+    self.renderer_thread.wakeup.notify() catch {};
+    const app = self.app;
+    const id = self.id;
+    const generation = self.managed_search_generation;
+    self.showSearchTotal(null) catch |err|
+        log.warn("failed to clear managed search total err={}", .{err});
+    // A native action can synchronously close the Surface or start a
+    // replacement search. Never send the old reset into that instance.
+    const current = app.findSurfaceByID(id) orelse return;
+    if (current != self or current.search != null or current.managed_search_generation != generation) return;
+    current.showSearchSelected(null) catch |err|
+        log.warn("failed to clear managed search selection err={}", .{err});
+}
+
+fn managedSearchExit(userdata: *anyopaque, generation: u64) void {
+    const self: *Surface = @ptrCast(@alignCast(userdata));
+    self.managed_search_ended.store(generation, .release);
+    self.app.managed_search_end_due.store(true, .release);
+    self.rt_app.wakeup();
+}
+
+pub fn managedSearchEnded(self: *const Surface) bool {
+    return self.managed_cli_key != null and self.search != null and
+        self.managed_search_ended.load(.acquire) == self.managed_search_generation;
+}
+
+pub fn finishEndedManagedSearch(self: *Surface) void {
+    if (!self.managedSearchEnded()) return;
+    if (self.search) |*search| self.endSearch(search);
+}
+
+fn acceptManagedSearchResult(self: *const Surface, generation: u64) bool {
+    return self.managed_cli_key != null and self.search != null and
+        generation == self.managed_search_generation and !self.managedSearchEnded();
+}
+
+fn sendSearchRequest(self: *Surface, search: *Search, request: terminal.search.Thread.Message) bool {
+    if (self.managedSearchEnded()) {
+        request.deinit();
+        return false;
+    }
+    if (search.state.mailbox.push(global.io(), request, if (self.managed_cli_key != null) .instant else .forever) == 0) {
+        request.deinit();
+        return false;
+    }
+    search.state.wakeup.notify() catch {};
+    return true;
+}
+
+fn publishSearchResult(mailbox: anytype, message: Message, closing: ?*const std.atomic.Value(bool)) void {
+    if (closing) |cancelled| {
+        if (cancelled.load(.acquire)) return;
+        // The main thread can join search on both Surface close and
+        // explicit end-search. Neither may depend on it draining this
+        // mailbox, even if only the search itself is stopping.
+        _ = mailbox.push(message, .{ .ns = 10 * std.time.ns_per_ms });
+    } else _ = mailbox.push(message, .forever);
 }
 
 /// Call this when modifiers change. This is safe to call even if modifiers
@@ -2413,11 +2636,7 @@ pub fn updateConfig(
     termio_config_ptr.* = try termio.Termio.DerivedConfig.init(self.alloc, config);
     errdefer termio_config_ptr.deinit();
 
-    _ = rendererpkg.Thread.send(
-        self.renderer_thread.mailbox,
-        rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup),
-        renderer_message,
-    );
+    if (!self.sendRenderer(renderer_message) and self.managed_cli_key != null) renderer_message.deinit();
     self.queueIo(.{
         .change_config = .{
             .alloc = self.alloc,
@@ -3098,19 +3317,16 @@ pub fn setFontSize(self: *Surface, size: font.face.DesiredSize) !void {
 
     // Notify our render thread of the new font stack. The renderer
     // MUST accept the new font grid and deref the old.
-    _ = rendererpkg.Thread.send(
-        self.renderer_thread.mailbox,
-        rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup),
-        .{
-            .font_grid = .{
-                .grid = font_grid,
-                .set = &self.app.font_grid_set,
-                .old_key = self.font_grid_key,
-                .new_key = font_grid_key,
-            },
+    const sent = self.sendRenderer(.{
+        .font_grid = .{
+            .grid = font_grid,
+            .set = &self.app.font_grid_set,
+            .old_key = self.font_grid_key,
+            .new_key = font_grid_key,
         },
-    );
+    });
 
+    if (!sent and self.managed_cli_key != null) return error.ManagedRendererMailboxFull;
     // Once we've sent the key we can replace our key
     self.font_grid_key = font_grid_key;
     self.font_metrics = font_grid.metrics;
@@ -3191,11 +3407,7 @@ fn resize(self: *Surface, size: rendererpkg.ScreenSize) !void {
     // post in this file goes through `Thread.send` with `wakerFor`, because
     // on Windows a by-value copy of the `xev.Async` has no waiter and a
     // blocking push on a full mailbox never gets its consumer woken.
-    _ = rendererpkg.Thread.send(
-        self.renderer_thread.mailbox,
-        rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup),
-        .{ .resize = self.size },
-    );
+    _ = self.sendRenderer(.{ .resize = self.size });
     self.queueRender() catch |err| {
         log.warn("failed to notify renderer of resize err={}", .{err});
     };
@@ -5903,13 +6115,9 @@ pub fn occlusionCallback(self: *Surface, visible: bool) !void {
         } }, .unlocked);
     }
 
-    _ = rendererpkg.Thread.send(
-        self.renderer_thread.mailbox,
-        rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup),
-        .{
-            .visible = visible,
-        },
-    );
+    _ = self.sendRenderer(.{
+        .visible = visible,
+    });
 
     try self.queueRender();
 }
@@ -5928,13 +6136,9 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
     self.focused = focused;
 
     // Notify our render thread of the new state
-    _ = rendererpkg.Thread.send(
-        self.renderer_thread.mailbox,
-        rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup),
-        .{
-            .focus = focused,
-        },
-    );
+    _ = self.sendRenderer(.{
+        .focus = focused,
+    });
 
     if (!focused) unfocused: {
         // If we lost focus and we have a keypress, then we want to send a key
@@ -7562,10 +7766,14 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             // stopped a search, but we also send the apprt end_search so
             // that GUIs can clean up stale stuff.
             const performed = self.search != null;
+            const managed = self.managed_cli_key != null;
+            const app = self.app;
+            const id = self.id;
 
-            if (self.search) |*s| {
-                s.deinit();
-                self.search = null;
+            if (self.search) |*s| self.endSearch(s);
+            if (managed) {
+                const current = app.findSurfaceByID(id) orelse return performed;
+                if (current != self or current.search != null) return performed;
             }
 
             _ = try self.rt_app.performAction(
@@ -7585,8 +7793,15 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
                 // We need to assign directly to self.search because we need
                 // a stable pointer back to the thread state.
+                self.managed_search_stop.store(false, .release);
                 self.search = .{
                     .state = try .init(self.alloc, .{
+                        .managed_stop = if (self.managed_cli_key != null) &self.managed_search_stop else null,
+                        .managed_exit = if (self.managed_cli_key != null) .{
+                            .generation = self.managed_search_generation,
+                            .userdata = self,
+                            .notify = &managedSearchExit,
+                        } else null,
                         .mutex = self.renderer_state.mutex,
                         .terminal = self.renderer_state.terminal,
                         .event_cb = &searchCallback,
@@ -7595,7 +7810,10 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
                     .thread = undefined,
                 };
                 const s: *Search = &self.search.?;
-                errdefer s.state.deinit();
+                errdefer {
+                    s.state.deinit();
+                    self.search = null;
+                }
 
                 s.thread = try .spawn(
                     .{},
@@ -7609,33 +7827,19 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
 
             // Zero-length text means stop searching.
             if (text.len == 0) {
-                s.deinit();
-                self.search = null;
+                self.endSearch(s);
                 break :search;
             }
 
-            _ = s.state.mailbox.push(
-                global.io(),
-                .{ .change_needle = try .init(
-                    self.alloc,
-                    text,
-                ) },
-                .forever,
-            );
-            s.state.wakeup.notify() catch {};
+            if (!self.sendSearchRequest(s, .{ .change_needle = try .init(self.alloc, text) })) return false;
         },
 
         .navigate_search => |nav| {
             const s: *Search = if (self.search) |*s| s else return false;
-            _ = s.state.mailbox.push(
-                global.io(),
-                .{ .select = switch (nav) {
-                    .next => .next,
-                    .previous => .prev,
-                } },
-                .forever,
-            );
-            s.state.wakeup.notify() catch {};
+            if (!self.sendSearchRequest(s, .{ .select = switch (nav) {
+                .next => .next,
+                .previous => .prev,
+            } })) return false;
         },
 
         .copy_to_clipboard => |format| {
@@ -8571,11 +8775,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             .main => @panic("crash binding action, crashing intentionally"),
 
             .render => {
-                _ = rendererpkg.Thread.send(
-                    self.renderer_thread.mailbox,
-                    rendererpkg.Thread.wakerFor(&self.renderer_thread.wakeup),
-                    .{ .crash = {} },
-                );
+                _ = self.sendRenderer(.{ .crash = {} });
                 self.queueRender() catch |err| {
                     // Not a big deal if this fails.
                     log.warn("failed to notify renderer of crash message err={}", .{err});
@@ -9682,4 +9882,27 @@ test "3572: only actual handover refusal changes the box and one-shot stop does 
     try testing.expect(std.mem.indexOf(u8, src, ".poltergeist_handover => |*line| if (try self.typePoltergeistNoticeMode(std.mem.sliceTo(line, 0), .handover))") != null);
     try testing.expect(std.mem.indexOf(u8, src, "return self.typePoltergeistNoticeMode(text, .ordinary);") != null);
     try testing.expect(std.mem.indexOf(u8, src, "return self.typePoltergeistNoticeMode(text, .once);") != null);
+}
+
+test "3928: managed search publication is sealed or bounded for results and quit" {
+    const Timeout = App.Mailbox.Queue.Timeout;
+    const Fake = struct {
+        calls: usize = 0,
+        last: ?Timeout = null,
+
+        fn push(self: *@This(), _: Message, timeout: Timeout) usize {
+            self.calls += 1;
+            self.last = timeout;
+            return 0;
+        }
+    };
+    var mailbox: Fake = .{};
+    var closing: std.atomic.Value(bool) = .init(false);
+    publishSearchResult(&mailbox, .{ .search_selected = 1 }, &closing);
+    try std.testing.expectEqual(@as(usize, 1), mailbox.calls);
+    try std.testing.expectEqual(@as(u64, 10 * std.time.ns_per_ms), mailbox.last.?.ns);
+    closing.store(true, .release);
+    publishSearchResult(&mailbox, .{ .search_selected = null }, &closing);
+    publishSearchResult(&mailbox, .{ .search_total = null }, &closing);
+    try std.testing.expectEqual(@as(usize, 1), mailbox.calls);
 }

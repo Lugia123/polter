@@ -45,6 +45,7 @@ const internal_os = @import("../os/main.zig");
 const Allocator = std.mem.Allocator;
 
 const Plugin = @import("Plugin.zig");
+const Launchers = @import("Launchers.zig");
 const persona = @import("persona.zig");
 const login_path = @import("login_path.zig");
 const reap = @import("reap.zig");
@@ -413,6 +414,412 @@ fn run(
     } };
 }
 
+// Separate from the ordinary adapter runner. The provider must supply a
+// verified interpreter with an identity-continuous spawn, and genuinely
+// private pipe ends. A post-hoc FD_CLOEXEC check cannot prove that another
+// child did not inherit an end during creation.
+const managed_seat = @import("ManagedSeatLaunch.zig");
+const managed_preparer = @import("ManagedSeatPreparer.zig");
+const managed_frame_limit = 65536;
+const managed_source_limit = 256 * 1024;
+
+pub const ManagedPreparationChild = struct {
+    pid: c_int,
+    input: c_int,
+    output: c_int,
+    diagnostics: c_int,
+};
+
+/// Broker-local binding created by authenticated ingress for the exact App job.
+pub const ManagedPreparationJob = struct {
+    request: *const managed_seat.Request,
+    app_deadline: std.Io.Clock.Timestamp,
+
+    /// Call at admission and again when publishing over the authenticated
+    /// channel. Disconnect must cancel this same request.
+    pub fn waitInterval(self: @This(), io: std.Io) !c_int {
+        if (self.app_deadline.clock != .awake) return error.ManagedPreparationEvidenceUnavailable;
+        if (self.request.cancelled.load(.acquire)) return error.ManagedPreparationCancelled;
+        return managedTimeout(.now(io, .awake), self.app_deadline);
+    }
+};
+
+pub const ManagedPreparationProvider = struct {
+    // Constructed in the broker from independently verified immutable
+    // sources, bound to its local Request and the authenticated App job.
+    verification: managed_preparer.VerifiedInput,
+    interpreter: [:0]const u8,
+    loader: []const u8,
+    adapter: []const u8,
+    hooks: []const u8,
+
+    // Trusted provider context, independent of App. Spawn must honor the
+    // absolute, pinned interpreter, exact argv, empty environment and the
+    // original job deadline and cancellation, including during spawn.
+    // No child or endpoint may escape on spawn
+    // failure. Successful spawn transfers three distinct
+    // private nonblocking CLOEXEC parent FDs (>2) with SIGPIPE suppressed
+    // on input, plus exclusive wait ownership of a child leading its own
+    // process group. Spawn owns cleanup on failure.
+    context: *anyopaque,
+    spawn: *const fn (*anyopaque, []const [:0]const u8, ManagedPreparationJob, std.Io) anyerror!ManagedPreparationChild,
+    // Pre-reserved, nonblocking transfer of an unreaped PID to the
+    // provider's deferred reaper. It alone owns termination and wait after
+    // this handoff.
+    adopt_unreaped: *const fn (*anyopaque, c_int) void,
+};
+
+// Five big-endian u32 length-prefixed fields on private stdin. Stdout is
+// exactly one unadorned UTF-8 JSON payload; diagnostics are separate.
+const managed_bootstrap =
+    \\import sys, types
+    \\r = sys.stdin.buffer
+    \\def take(limit):
+    \\    header = r.read(4)
+    \\    if len(header) != 4:
+    \\        raise ValueError("incomplete managed header")
+    \\    size = int.from_bytes(header, "big")
+    \\    if not 0 < size <= limit:
+    \\        raise ValueError("managed field size")
+    \\    data = r.read(size)
+    \\    if len(data) != size:
+    \\        raise ValueError("incomplete managed field")
+    \\    return data
+    \\loader, adapter, hooks = (take(262144) for _ in range(3))
+    \\polter = take(65536).decode("utf-8", "strict")
+    \\request = take(65536)
+    \\if r.read(1):
+    \\    raise ValueError("trailing managed input")
+    \\module = types.ModuleType("_polter_managed_loader")
+    \\exec(compile(loader.decode("utf-8", "strict"), "<managed loader>", "exec", dont_inherit=True), module.__dict__)
+    \\sys.stdout.buffer.write(module.prepare_frame(request, adapter_source=adapter, hooks_source=hooks, polter_executable=polter))
+;
+
+/// Internal transport for an independently authenticated macOS broker.
+/// The App gets only the response bytes, which it must independently
+/// validate with ManagedSeatPreparer against the originating Request.
+/// Broker ingress must carry the original awake deadline and mirror
+/// authenticated job cancellation or disconnect into the local Request.
+/// There is no default provider. Returned bytes are owned by the arena.
+pub fn prepareManagedSeatTransport(
+    request: *const managed_seat.Request,
+    arena: Allocator,
+    io: std.Io,
+    job: ManagedPreparationJob,
+    evidence: ?ManagedPreparationProvider,
+) ![]const u8 {
+    const provider = evidence orelse return error.ManagedPreparationEvidenceUnavailable;
+    if (comptime builtin.os.tag != .macos) return error.ManagedPreparationPlatformUnavailable;
+
+    if (job.request != request) return error.ManagedPreparationEvidenceUnavailable;
+    _ = try job.waitInterval(io);
+    _ = try managed_preparer.validateRequest(arena, request, provider.verification);
+    const interpreter = provider.interpreter;
+    if (!std.fs.path.isAbsolutePosix(interpreter) or std.mem.indexOfScalar(u8, interpreter, 0) != null)
+        return error.ManagedPreparationEvidenceUnavailable;
+    const frame = try managedInputFrame(arena, .{
+        provider.loader,                         provider.adapter,              provider.hooks,
+        provider.verification.polter_executable, request.scope.adapter_request,
+    });
+    _ = try job.waitInterval(io);
+
+    const argv = [_][:0]const u8{ interpreter, "-I", "-B", "-S", "-c", managed_bootstrap };
+    const child = try provider.spawn(provider.context, &argv, job, io);
+    var pid: ?c_int = child.pid;
+    // The exact PID stays exclusively ours until waitpid collects it or
+    // abort transfers it. Avoid registering a reusable POSIX PID globally.
+    defer if (pid) |id| {
+        _ = finishManagedGroup(provider, id, ManagedWaitOps{});
+    };
+    var fds = [_]std.c.pollfd{
+        .{ .fd = child.input, .events = std.c.POLL.OUT, .revents = 0 },
+        .{ .fd = child.output, .events = std.c.POLL.IN, .revents = 0 },
+        .{ .fd = child.diagnostics, .events = std.c.POLL.IN, .revents = 0 },
+    };
+    defer closeManagedPipes(&fds);
+    _ = try job.waitInterval(io);
+    if (child.pid <= 1) return error.ManagedPreparationChildFailed;
+    const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+    for (fds, 0..) |fd, i| {
+        if (fd.fd <= 2) return error.ManagedPreparationInvalidPipe;
+        for (fds[0..i]) |earlier| {
+            if (fd.fd == earlier.fd) return error.ManagedPreparationInvalidPipe;
+        }
+    }
+    for (fds) |fd| {
+        const file_flags = std.c.fcntl(fd.fd, std.c.F.GETFL);
+        const descriptor_flags = std.c.fcntl(fd.fd, std.c.F.GETFD);
+        if (file_flags < 0 or file_flags & nonblock == 0 or descriptor_flags < 0 or descriptor_flags & 1 == 0)
+            return error.ManagedPreparationInvalidPipe;
+    }
+    if (std.c.fcntl(child.input, std.c.F.GETNOSIGPIPE) != 1)
+        return error.ManagedPreparationInvalidPipe;
+
+    const response = try arena.alloc(u8, managed_frame_limit + 1);
+    var offset: usize = 0;
+    var response_len: usize = 0;
+    var diagnostics_len: usize = 0;
+    var diagnostics: [4096]u8 = undefined;
+    while (fds[0].fd >= 0 or fds[1].fd >= 0 or fds[2].fd >= 0) {
+        const wait = try job.waitInterval(io);
+        const ready = std.c.poll(&fds, fds.len, wait);
+        if (ready < 0) {
+            if (std.c.errno(ready) == .INTR) continue;
+            return error.ManagedPreparationIoFailed;
+        }
+        if (ready == 0) continue;
+        _ = try job.waitInterval(io);
+
+        if (fds[0].fd >= 0 and fds[0].revents != 0) {
+            const n = std.c.write(fds[0].fd, frame[offset..].ptr, frame.len - offset);
+            if (n > 0) {
+                offset += @intCast(n);
+                if (offset == frame.len) closeManagedPipe(&fds[0]);
+            } else if (n == 0 or !managedRetryIo(n)) return error.ManagedPreparationIoFailed;
+        }
+        if (fds[1].fd >= 0 and fds[1].revents != 0) {
+            response_len += try readManagedPipe(&fds[1], response[response_len..]);
+            if (response_len > managed_frame_limit) return error.ManagedPreparationFrameTooLarge;
+        }
+        if (fds[2].fd >= 0 and fds[2].revents != 0) {
+            diagnostics_len += try readManagedPipe(&fds[2], &diagnostics);
+            if (diagnostics_len > managed_frame_limit) return error.ManagedPreparationFrameTooLarge;
+        }
+    }
+
+    // Observe exit without consuming the leader's PID. Keep the process
+    // group anchored through response validation and cancellation checks.
+    while (true) {
+        const wait = try job.waitInterval(io);
+        switch (peekManagedChild(child.pid)) {
+            .success => break,
+            .failed, .unavailable => return error.ManagedPreparationChildFailed,
+            .lost => {
+                pid = null;
+                return error.ManagedPreparationChildFailed;
+            },
+            .running, .retry => try io.sleep(.fromMilliseconds(wait), .awake),
+        }
+    }
+    const payload = response[0..response_len];
+    if (payload.len == 0 or !std.unicode.utf8ValidateSlice(payload) or
+        std.mem.indexOfAny(u8, payload, "\r\n") != null)
+        return error.ManagedPreparationInvalidFrame;
+    _ = try job.waitInterval(io);
+    // The interpreter is one-shot. Stop any remaining group members even
+    // on success, before releasing the leader identity. A later publish
+    // cancellation cannot leave descendants behind.
+    const finished = finishManagedGroup(provider, child.pid, ManagedWaitOps{});
+    pid = null;
+    if (!finished) return error.ManagedPreparationChildFailed;
+    _ = try job.waitInterval(io);
+    return payload;
+}
+
+fn managedInputFrame(arena: Allocator, fields: [5][]const u8) ![]const u8 {
+    var total: usize = 0;
+    for (fields, 0..) |field, i| {
+        const limit: usize = if (i < 3) managed_source_limit else managed_frame_limit;
+        if (field.len == 0 or field.len > limit) return error.ManagedPreparationFrameTooLarge;
+        if (!std.unicode.utf8ValidateSlice(field)) return error.ManagedPreparationInvalidFrame;
+        total += 4 + field.len;
+    }
+    const frame = try arena.alloc(u8, total);
+    var pos: usize = 0;
+    for (fields) |field| {
+        std.mem.writeInt(u32, frame[pos..][0..4], @intCast(field.len), .big);
+        pos += 4;
+        @memcpy(frame[pos..][0..field.len], field);
+        pos += field.len;
+    }
+    return frame;
+}
+
+fn managedTimeout(now: std.Io.Clock.Timestamp, deadline: std.Io.Clock.Timestamp) !c_int {
+    const ns = now.durationTo(deadline).raw.nanoseconds;
+    if (ns <= 0) return error.ManagedPreparationCancelled;
+    return @intCast(@min(reap.tick_ms, @divTrunc(ns + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+}
+
+fn managedRetryIo(rc: isize) bool {
+    return switch (std.c.errno(rc)) {
+        .INTR, .AGAIN => true,
+        else => false,
+    };
+}
+
+fn closeManagedPipe(fd: *std.c.pollfd) void {
+    if (fd.fd < 0) return;
+    _ = std.c.close(fd.fd);
+    fd.fd = -1;
+}
+
+fn closeManagedPipes(fds: []std.c.pollfd) void {
+    for (fds, 0..) |*fd, i| {
+        if (fd.fd <= 2) continue;
+        for (fds[i + 1 ..]) |*later| {
+            if (later.fd == fd.fd) later.fd = -1;
+        }
+        closeManagedPipe(fd);
+    }
+}
+
+fn readManagedPipe(fd: *std.c.pollfd, buffer: []u8) !usize {
+    const n = std.c.read(fd.fd, buffer.ptr, buffer.len);
+    if (n > 0) return @intCast(n);
+    if (n == 0) {
+        closeManagedPipe(fd);
+    } else if (!managedRetryIo(n)) return error.ManagedPreparationIoFailed;
+    return 0;
+}
+
+const ManagedChildState = enum { running, success, failed, lost, retry, unavailable };
+const ManagedCollection = enum { collected, lost, pending };
+
+const darwin_wait = struct {
+    // Darwin SDK sys/wait.h and sys/signal.h.
+    const p_pid = 1;
+    const wexited = 0x04;
+    const wnowait = 0x20;
+    const cld_exited = 1;
+    extern "c" fn waitid(c_int, c_uint, *std.c.siginfo_t, c_int) c_int;
+};
+
+fn peekManagedChild(pid: c_int) ManagedChildState {
+    var info: std.c.siginfo_t = std.mem.zeroes(std.c.siginfo_t);
+    const rc = darwin_wait.waitid(darwin_wait.p_pid, @intCast(pid), &info, std.c.W.NOHANG | darwin_wait.wexited | darwin_wait.wnowait);
+    if (rc < 0) return switch (std.c.errno(rc)) {
+        .CHILD => .lost,
+        .INTR => .retry,
+        else => .unavailable,
+    };
+    if (info.pid == 0) return .running;
+    return if (info.code == darwin_wait.cld_exited and info.status == 0) .success else .failed;
+}
+
+const ManagedWaitOps = struct {
+    fn peek(_: @This(), pid: c_int) ManagedChildState {
+        return peekManagedChild(pid);
+    }
+
+    fn stop(_: @This(), pid: c_int) bool {
+        // The negative ID signals the entire process group.
+        reap.kill(-pid) catch |err| {
+            if (err != error.ProcessNotFound) return false;
+        };
+        reap.kill(pid) catch |err| {
+            if (err != error.ProcessNotFound) return false;
+        };
+        return true;
+    }
+
+    fn collect(_: @This(), pid: c_int) ManagedCollection {
+        const got = std.c.waitpid(pid, null, std.c.W.NOHANG);
+        if (got == pid) return .collected;
+        if (got < 0 and std.c.errno(got) == .CHILD) return .lost;
+        return .pending;
+    }
+
+    fn transfer(_: @This(), provider: ManagedPreparationProvider, pid: c_int) void {
+        provider.adopt_unreaped(provider.context, pid);
+    }
+};
+
+fn finishManagedGroup(provider: anytype, pid: c_int, ops: anytype) bool {
+    if (pid <= 1) return false;
+    switch (ops.peek(pid)) {
+        .lost => return false,
+        .retry, .unavailable => {
+            ops.transfer(provider, pid);
+            return false;
+        },
+        .running, .success, .failed => {},
+    }
+    // An exited leader can still anchor a group whose descendants hold
+    // the pipes. Signal before collecting, and transfer only if we still
+    // own an unreaped child. No signal is issued after a consuming wait.
+    if (!ops.stop(pid)) {
+        ops.transfer(provider, pid);
+        return false;
+    }
+    return switch (ops.collect(pid)) {
+        .collected => true,
+        .lost => false,
+        .pending => pending: {
+            ops.transfer(provider, pid);
+            break :pending false;
+        },
+    };
+}
+
+test "3928: timed out descendant is stopped before collecting an exited leader" {
+    const Fixture = struct {
+        state: ManagedChildState = .success,
+        step: u8 = 0,
+
+        fn peek(self: *@This(), _: c_int) ManagedChildState {
+            return self.state;
+        }
+
+        fn stop(self: *@This(), _: c_int) bool {
+            std.debug.assert(self.step == 0);
+            self.step = 1;
+            return true;
+        }
+
+        fn collect(self: *@This(), _: c_int) ManagedCollection {
+            std.debug.assert(self.step == 1);
+            self.step = 2;
+            return .collected;
+        }
+
+        fn transfer(_: *@This(), _: void, _: c_int) void {
+            unreachable;
+        }
+    };
+    var fixture = Fixture{};
+    try std.testing.expect(finishManagedGroup({}, 42, &fixture));
+    try std.testing.expectEqual(@as(u8, 2), fixture.step);
+
+    fixture = .{ .state = .lost };
+    try std.testing.expect(!finishManagedGroup({}, 42, &fixture));
+    try std.testing.expectEqual(@as(u8, 0), fixture.step);
+}
+
+test "3928: broker queue time consumes the original awake budget" {
+    const deadline: std.Io.Clock.Timestamp = .{
+        .clock = .awake,
+        .raw = .{ .nanoseconds = 20 * std.time.ns_per_s },
+    };
+    const admitted = deadline.addDuration(.{ .clock = .awake, .raw = .fromMilliseconds(-1) });
+    try std.testing.expectEqual(@as(c_int, 1), try managedTimeout(admitted, deadline));
+    try std.testing.expectError(error.ManagedPreparationCancelled, managedTimeout(deadline, deadline));
+}
+
+test "3928: managed adapter transport encodes private input and bounds actual UTF-8 bytes" {
+    const fields = [5][]const u8{ "loader", "adapter", "hooks", "/bundle/polter", "任务" };
+    const frame = try managedInputFrame(testing.allocator, fields);
+    defer testing.allocator.free(frame);
+    var offset: usize = 0;
+    for (fields) |field| {
+        const n: usize = std.mem.readInt(u32, frame[offset..][0..4], .big);
+        offset += 4;
+        try testing.expectEqual(field.len, n);
+        try testing.expectEqualStrings(field, frame[offset..][0..n]);
+        offset += n;
+    }
+    try testing.expectEqual(frame.len, offset);
+
+    const oversized = try testing.allocator.alloc(u8, managed_frame_limit + 1);
+    defer testing.allocator.free(oversized);
+    @memset(oversized, 'x');
+    var invalid = fields;
+    invalid[4] = oversized;
+    try testing.expectError(error.ManagedPreparationFrameTooLarge, managedInputFrame(testing.allocator, invalid));
+    invalid[4] = "\xff";
+    try testing.expectError(error.ManagedPreparationInvalidFrame, managedInputFrame(testing.allocator, invalid));
+}
+
 // ------------------------------------------------------------------ launch
 
 /// The request `launch` is sent: the role, and its choices for this CLI.
@@ -434,6 +841,16 @@ fn run(
 /// Required rather than defaulted, on purpose: a call site that forgot it
 /// would be a session started without the switches the person set, and
 /// silence is the one failure this shape cannot show.
+/// Visible, non-secret metadata from a custom launcher handed to the adapter
+/// so config resolution sees the same `CODEX_HOME` and trailing arguments the
+/// launched CLI will receive. `args` are never echoed back into `argv` because
+/// `Launchers.rewrite` appends them after the adapter returns.
+pub const LaunchLauncher = struct {
+    command: []const u8,
+    env: []const Launchers.Env = &.{},
+    args: []const []const u8 = &.{},
+};
+
 pub fn writeLaunchRequest(
     w: *std.Io.Writer,
     p: persona.Persona,
@@ -443,6 +860,20 @@ pub fn writeLaunchRequest(
     polter: ?[]const u8,
     session: ?[]const u8,
     params: []const Plugin.Param,
+) std.Io.Writer.Error!void {
+    return writeLaunchRequestWithLauncher(w, p, choice, cwd, home, polter, session, params, null);
+}
+
+pub fn writeLaunchRequestWithLauncher(
+    w: *std.Io.Writer,
+    p: persona.Persona,
+    choice: persona.CliChoice,
+    cwd: ?[]const u8,
+    home: ?[]const u8,
+    polter: ?[]const u8,
+    session: ?[]const u8,
+    params: []const Plugin.Param,
+    launcher: ?LaunchLauncher,
 ) std.Io.Writer.Error!void {
     try w.print("{{\"version\":{d},\"cwd\":", .{contract_version});
     try writeOptional(w, cwd);
@@ -500,7 +931,21 @@ pub fn writeLaunchRequest(
     // role picked them. Always written, `{}` for none.
     try w.writeAll(",\"options\":");
     try persona.writeOptions(w, choice.options);
-    try w.writeAll("}}");
+    try w.writeAll("}");
+    if (launcher) |l| {
+        try w.print(",\"launcher\":{{\"command\":{f},\"env\":{{", .{std.json.fmt(l.command, .{})});
+        for (l.env, 0..) |kv, i| {
+            if (i > 0) try w.writeAll(",");
+            try w.print("{f}:{f}", .{
+                std.json.fmt(kv.name, .{}),
+                std.json.fmt(kv.value, .{}),
+            });
+        }
+        try w.writeAll("},\"args\":");
+        try writeList(w, l.args);
+        try w.writeAll("}");
+    }
+    try w.writeAll("}");
 }
 
 fn writeOptional(w: *std.Io.Writer, v: ?[]const u8) std.Io.Writer.Error!void {
@@ -618,6 +1063,11 @@ pub const Launch = struct {
 
     /// When the CLI's first hook comes (task 1668). Read only with `hooks`.
     hooks_heard: HooksHeard,
+
+    /// Whether supervisor auto-approval actually took effect for this launch
+    /// (not cleared by worker/seat/opaque launcher, and not restricted by an
+    /// explicit approval/sandbox choice or extra/launcher args).
+    auto_approve: bool = false,
 };
 
 /// When a CLI whose hooks were configured says its first word, as a
@@ -700,6 +1150,7 @@ pub fn parseLaunch(arena: Allocator, answer: []const u8) LaunchError!Launch {
         .notes = try notes.toOwnedSlice(arena),
         .hooks = if (obj.get("hooks")) |h| h == .bool and h.bool else false,
         .hooks_heard = HooksHeard.of(obj.get("hooks_heard")),
+        .auto_approve = if (obj.get("auto_approve")) |a| a == .bool and a.bool else false,
     };
 }
 
@@ -1456,6 +1907,39 @@ test "agent_cli: the launch request carries the role and one CLI's choices" {
     try testing.expectEqualStrings("mcp:argus", cli.get("mcp").?.object.get("except").?.array.items[0].string);
     try testing.expectEqualStrings("sonnet", cli.get("model").?.string);
     try testing.expectEqualStrings("--verbose", cli.get("args").?.array.items[0].string);
+}
+
+test "3798: writeLaunchRequestWithLauncher carries visible metadata without leaking omitted fields" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    const role: persona.Persona = .{
+        .key = "polter-supervisor",
+        .name = "Polter Supervisor",
+        .polter = .{ .supervisor = true, .codex_mcp_auto_approve = true },
+    };
+    const l: LaunchLauncher = .{
+        .command = "/opt/homebrew/bin/codex",
+        .env = &.{.{ .name = "CODEX_HOME", .value = "/tmp/custom-codex" }},
+        .args = &.{ "-c", "mcp_servers.polter.command=\"/x/polter\"" },
+    };
+    var out: std.Io.Writer.Allocating = .init(aa);
+    try writeLaunchRequestWithLauncher(&out.writer, role, .{ .cli = "codex" }, "/tmp/w", null, null, null, &.{}, l);
+    const json = try std.json.parseFromSliceLeaky(std.json.Value, aa, out.written(), .{});
+    const lo = json.object.get("launcher").?.object;
+    try testing.expectEqualStrings("/opt/homebrew/bin/codex", lo.get("command").?.string);
+    try testing.expectEqualStrings("/tmp/custom-codex", lo.get("env").?.object.get("CODEX_HOME").?.string);
+    try testing.expectEqual(@as(usize, 2), lo.get("args").?.array.items.len);
+    try testing.expectEqualStrings("-c", lo.get("args").?.array.items[0].string);
+
+    // parseLaunch parses effective auto_approve only when explicitly true.
+    const on = try parseLaunch(aa, "{\"argv\":[\"codex\"],\"auto_approve\":true}");
+    try testing.expect(on.auto_approve);
+    const off = try parseLaunch(aa, "{\"argv\":[\"codex\"]}");
+    try testing.expect(!off.auto_approve);
+    const explicit_off = try parseLaunch(aa, "{\"argv\":[\"codex\"],\"auto_approve\":false}");
+    try testing.expect(!explicit_off.auto_approve);
 }
 
 test "3697: MCP approval opt-in is sent only to Codex in a supervisor role" {

@@ -120,7 +120,9 @@ pub fn deinit(self: *Thread) void {
     self.wakeup.deinit();
     self.stop.deinit();
     self.loop.deinit();
-    // Nothing can possibly access the mailbox anymore, destroy it.
+    // The owner has joined the worker. Release all unconsumed requests,
+    // including allocations attached to change_needle.
+    while (self.mailbox.pop(global.io())) |message| message.deinit();
     self.mailbox.destroy(self.alloc);
 
     if (self.search) |*s| {
@@ -132,8 +134,13 @@ pub fn deinit(self: *Thread) void {
 
 /// The main entrypoint for the thread.
 pub fn threadMain(self: *Thread) void {
-    // Call child function so we can use errors...
-    self.threadMain_() catch |err| {
+    self.runWithExit(threadMain_);
+}
+
+fn runWithExit(self: *Thread, comptime run: anytype) void {
+    // Cover failures before threadMain_ installs any callback or timer.
+    defer if (self.opts.managed_exit) |exit| exit.notify(exit.userdata, exit.generation);
+    run(self) catch |err| {
         // In the future, we should expose this on the thread struct.
         log.warn("search thread err={}", .{err});
     };
@@ -157,6 +164,16 @@ fn threadMain_(self: *Thread) !void {
         }
     }
 
+    var stop_poll = if (self.opts.managed_stop) |stop|
+        try @import("../../poltergeist/ManagedCliTab.zig").StopPoll.init(stop)
+    else
+        null;
+    defer if (stop_poll) |*poll| {
+        self.loop.stop();
+        poll.timer.deinit();
+    };
+    if (stop_poll) |*poll| poll.arm(&self.loop);
+
     // Start the async handlers
     self.wakeup.wait(&self.loop, &self.wakeup_c, Thread, self, wakeupCallback);
     self.stop.wait(&self.loop, &self.stop_c, Thread, self, stopCallback);
@@ -173,8 +190,8 @@ fn threadMain_(self: *Thread) !void {
         log.debug("starting search thread shutdown", .{});
 
         // Send the quit message
-        if (self.opts.event_cb) |cb| {
-            cb(.quit, self.opts.event_userdata);
+        if (self.opts.managed_exit == null) {
+            if (self.opts.event_cb) |cb| cb(.quit, self.opts.event_userdata);
         }
     }
 
@@ -182,14 +199,8 @@ fn threadMain_(self: *Thread) !void {
     // with our xev loop so that we can try to make forward search progress
     // while also listening for messages.
     while (true) {
-        // If our loop is canceled then we drain our messages and quit.
-        if (self.loop.stopped()) {
-            while (self.mailbox.pop(global.io())) |message| {
-                log.debug("mailbox message ignored during shutdown={}", .{message});
-            }
-
-            return;
-        }
+        // The joined owner's deinit frees everything still in the queue.
+        if (self.loop.stopped()) return;
 
         const s: *TerminalSearch = if (self.search) |*s| s else {
             // If we're not actively searching, we can block the loop
@@ -257,11 +268,9 @@ fn feedLocked(self: *Thread, s: *TerminalSearch) void {
 fn drainMailbox(self: *Thread) !void {
     while (self.mailbox.pop(global.io())) |message| {
         log.debug("mailbox message={}", .{message});
+        defer message.deinit();
         switch (message) {
-            .change_needle => |v| {
-                defer v.deinit();
-                try self.changeNeedle(v.slice());
-            },
+            .change_needle => |v| try self.changeNeedle(v.slice()),
             .select => |v| try self.select(v),
         }
     }
@@ -446,6 +455,12 @@ fn wakeupCallback(
 ) xev.CallbackAction {
     _ = r catch |err| {
         log.warn("error in wakeup err={}", .{err});
+        if (self_) |self| {
+            if (self.opts.managed_exit != null) {
+                self.loop.stop();
+                return .disarm;
+            }
+        }
         return .rearm;
     };
 
@@ -465,8 +480,12 @@ fn stopCallback(
     _: *xev.Completion,
     r: xev.Async.WaitError!void,
 ) xev.CallbackAction {
-    _ = r catch unreachable;
-    self_.?.loop.stop();
+    const self = self_.?;
+    r catch |err| {
+        if (self.opts.managed_exit == null) unreachable;
+        log.warn("managed search stop callback failed err={}", .{err});
+    };
+    self.loop.stop();
     return .disarm;
 }
 
@@ -476,10 +495,16 @@ fn refreshCallback(
     _: *xev.Completion,
     r: xev.Timer.RunError!void,
 ) xev.CallbackAction {
-    _ = r catch unreachable;
     const self: *Thread = self_ orelse {
         // This shouldn't happen so we log it.
         log.warn("refresh callback fired without data set", .{});
+        return .disarm;
+    };
+
+    r catch |err| {
+        if (self.opts.managed_exit == null) unreachable;
+        log.warn("managed search refresh callback failed err={}", .{err});
+        self.loop.stop();
         return .disarm;
     };
 
@@ -516,6 +541,12 @@ pub const Options = struct {
     /// should use our search structures directly then).
     event_cb: ?EventCallback = null,
     event_userdata: ?*anyopaque = null,
+    managed_stop: ?*const std.atomic.Value(bool) = null,
+    managed_exit: ?struct {
+        generation: u64,
+        userdata: *anyopaque,
+        notify: *const fn (*anyopaque, u64) void,
+    } = null,
 };
 
 pub const EventCallback = *const fn (event: Event, userdata: ?*anyopaque) void;
@@ -536,6 +567,13 @@ pub const Message = union(enum) {
 
     /// Select a search result.
     select: ScreenSearch.Select,
+
+    pub fn deinit(self: *const Message) void {
+        switch (self.*) {
+            .change_needle => |needle| needle.deinit(),
+            .select => {},
+        }
+    }
 };
 
 /// Events that can be emitted from the search thread. The caller
@@ -699,4 +737,44 @@ test {
             .y = 0,
         } }, t.screens.active.pages.pointFromPin(.screen, sel.end).?);
     }
+}
+
+test "3928: managed search startup failure publishes its generation and frees unread requests" {
+    const alloc = testing.allocator;
+    const Fixture = struct {
+        generation: ?u64 = null,
+        notifications: usize = 0,
+
+        fn failedStartup(_: *Thread) !void {
+            return error.InjectedSearchStartupFailure;
+        }
+
+        fn ended(userdata: *anyopaque, generation: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata));
+            self.generation = generation;
+            self.notifications += 1;
+        }
+    };
+
+    var terminal = try Terminal.init(testing.io, alloc, .{ .cols = 20, .rows = 2 });
+    defer terminal.deinit(alloc);
+    var mutex: Mutex = .init;
+    var fixture: Fixture = .{};
+    var worker = try Thread.init(alloc, .{
+        .mutex = &mutex,
+        .terminal = &terminal,
+        .managed_exit = .{ .generation = 42, .userdata = &fixture, .notify = &Fixture.ended },
+    });
+    defer worker.deinit();
+    const long_needle: [512]u8 = @splat('x');
+    const needle: Message = .{ .change_needle = try .init(alloc, @as([]const u8, &long_needle)) };
+    const queued = worker.mailbox.push(testing.io, needle, .instant);
+    if (queued == 0) needle.deinit();
+    try testing.expect(queued != 0);
+    try testing.expect(needle.change_needle == .alloc);
+    worker.runWithExit(Fixture.failedStartup);
+    try testing.expectEqual(@as(?u64, 42), fixture.generation);
+    try testing.expectEqual(@as(usize, 1), fixture.notifications);
+    // No callback consumed the long needle. Joined-owner deinit must
+    // release it exactly once, as checked by testing.allocator.
 }

@@ -208,10 +208,16 @@ pub const Dispatch = struct {
     /// strings. Nothing reads a dead mark -- `dispatchCovers` skips it and
     /// the record does not write it -- and `markDispatched` reuses it.
     live: bool = true,
+
+    /// In-process generation for consent. Restored dispatches have no
+    /// generation and cannot authorize a new Web Debugger lease.
+    generation: u64 = 0,
+    web_session: ?[32]u8 = null,
 };
 
 pub const Task = struct {
     id: TaskId,
+    managed_revision: u64 = 0,
 
     /// Owned by the panel.
     group: []const u8,
@@ -430,6 +436,7 @@ list: std.ArrayListUnmanaged(Task) = .empty,
 /// The next number to hand out. Never reused: a number that came back
 /// round would tie a worker's progress report to somebody else's work.
 next_id: TaskId = 1,
+next_dispatch_generation: u64 = 1,
 
 pub fn init(alloc: Allocator, config: Config) Tasks {
     return .{ .alloc = alloc, .config = config };
@@ -776,13 +783,38 @@ pub fn markDispatched(
     session: []const u8,
     at_ms: i64,
 ) Error!void {
+    return self.markDispatchedForSession(id, alias, by, session, null, at_ms);
+}
+
+pub fn markDispatchedForSession(
+    self: *Tasks,
+    id: TaskId,
+    alias: []const u8,
+    by: Id,
+    session: []const u8,
+    full_session: ?[]const u8,
+    at_ms: i64,
+) Error!void {
     const t = try self.find(id);
+    const web_session = if (full_session) |sid| sessionDigest(sid) else null;
     const kept_alias = try self.alloc.dupe(u8, alias);
     errdefer self.alloc.free(kept_alias);
     const kept_session = try self.alloc.dupe(u8, session);
     // Only a failure from here on is `realloc` growing the array; a
     // reused slot stores both and returns without an error.
     errdefer self.alloc.free(kept_session);
+
+    const generation = self.next_dispatch_generation;
+    if (generation != 0) self.next_dispatch_generation = std.math.add(u64, generation, 1) catch 0;
+
+    const mark: Dispatch = .{
+        .alias = kept_alias,
+        .id = by,
+        .session = kept_session,
+        .at_ms = at_ms,
+        .generation = generation,
+        .web_session = web_session,
+    };
 
     // One live mark per seat; a dead one is reused so churn does not grow
     // the array.
@@ -792,7 +824,8 @@ pub fn markDispatched(
             if (!std.mem.eql(u8, d.alias, alias)) continue;
             self.alloc.free(d.alias);
             self.alloc.free(d.session);
-            d.* = .{ .alias = kept_alias, .id = by, .session = kept_session, .at_ms = at_ms };
+            d.* = mark;
+            t.managed_revision +%= 1;
             return;
         }
         if (dead == null) dead = d;
@@ -800,13 +833,45 @@ pub fn markDispatched(
     if (dead) |d| {
         self.alloc.free(d.alias);
         self.alloc.free(d.session);
-        d.* = .{ .alias = kept_alias, .id = by, .session = kept_session, .at_ms = at_ms };
+        d.* = mark;
+        t.managed_revision +%= 1;
         return;
     }
 
     const grown = try self.alloc.realloc(t.dispatched, t.dispatched.len + 1);
     t.dispatched = grown;
-    grown[grown.len - 1] = .{ .alias = kept_alias, .id = by, .session = kept_session, .at_ms = at_ms };
+    grown[grown.len - 1] = mark;
+    t.managed_revision +%= 1;
+}
+
+/// Match the current holder and the exact recorded dispatch, with no
+/// terminal-only or resumed-session fallback. The caller separately checks
+/// full CLI session identity and its connection generation.
+pub fn webDispatchGeneration(t: Task, seat: []const u8, by: Id, session: []const u8, full_session: []const u8) ?u64 {
+    const digest = sessionDigest(full_session) orelse return null;
+    if (t.state != .open or session.len == 0 or by == nobody) return null;
+    if (t.members.len == 0) {
+        if (seat.len != 0 or t.owner != by or !std.mem.eql(u8, t.owner_session, session)) return null;
+    } else {
+        for (t.members) |m| {
+            if (m.slot == .filled and m.id == by and std.mem.eql(u8, m.alias, seat) and
+                std.mem.eql(u8, m.session, session)) break;
+        } else return null;
+    }
+
+    for (t.dispatched) |d| {
+        const recorded = d.web_session orelse continue;
+        if (d.live and d.generation != 0 and d.id == by and std.mem.eql(u8, &recorded, &digest) and
+            std.mem.eql(u8, d.alias, seat) and std.mem.eql(u8, d.session, session)) return d.generation;
+    }
+    return null;
+}
+
+fn sessionDigest(session: []const u8) ?[32]u8 {
+    if (session.len == 0) return null;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(session, &digest, .{});
+    return digest;
 }
 
 /// Whether a successful dispatch covers `by` **now** (task 3499).
@@ -933,6 +998,7 @@ pub fn assign(self: *Tasks, id: TaskId, owner: Id) Error!void {
     const t = try self.find(id);
     if (t.state != .open) return error.NotOpen;
     t.owner = owner;
+    t.managed_revision +%= 1;
 }
 
 /// The supervisor has checked the work and is done with it.
@@ -949,6 +1015,7 @@ pub fn close(self: *Tasks, id: TaskId, conclusion: []const u8) Error!void {
     self.alloc.free(t.conclusion);
     t.conclusion = kept;
     t.state = .closed;
+    t.managed_revision +%= 1;
 }
 
 /// Called off. **The worker must already have been told.**
@@ -967,6 +1034,7 @@ pub fn cancel(self: *Tasks, id: TaskId, reason: []const u8) Error!void {
     self.alloc.free(t.cancel_reason);
     t.cancel_reason = kept;
     t.state = .cancelled;
+    t.managed_revision +%= 1;
 }
 
 /// A worker moving its own task along.
@@ -1026,6 +1094,7 @@ pub fn setProgressRecord(self: *Tasks, id: TaskId, progress: Progress) Error!voi
 pub fn setStateRecord(self: *Tasks, id: TaskId, state: State) Error!void {
     const t = try self.find(id);
     t.state = state;
+    t.managed_revision +%= 1;
 }
 
 /// Forget a terminal's ownership everywhere, because it closed.
@@ -1048,12 +1117,14 @@ pub fn forgetWithoutRecord(self: *Tasks, id: Id, at_ms: i64) void {
     for (self.list.items) |*t| {
         if (t.owner == id) {
             t.owner = nobody;
+            t.managed_revision +%= 1;
             self.dropDispatch(t, "");
         }
         for (t.members) |*m| {
             if (m.slot == .filled and m.id == id) {
                 m.slot = .vacated;
                 m.id = nobody;
+                t.managed_revision +%= 1;
                 self.dropDispatch(t, m.alias);
             }
         }
@@ -1130,6 +1201,7 @@ pub fn setSquad(self: *Tasks, id: TaskId, key: []const u8) Error!void {
     const owned = try self.alloc.dupe(u8, key);
     self.alloc.free(t.squad);
     t.squad = owned;
+    t.managed_revision +%= 1;
 }
 
 /// Put a new place in the task's squad, with nobody in it.
@@ -1150,6 +1222,7 @@ fn newMember(self: *Tasks, t: *Task, alias: []const u8, role: []const u8) Error!
     errdefer self.alloc.free(r);
     const grown = try self.alloc.realloc(t.members, t.members.len + 1);
     t.members = grown;
+    t.managed_revision +%= 1;
     grown[grown.len - 1] = .{ .alias = a, .role = r };
     return grown.len - 1;
 }
@@ -1184,7 +1257,103 @@ pub fn join(
     m.slot = .filled;
     self.pinDispatchSession(t, m.alias, by, session);
     if (lead) t.owner = by;
+    t.managed_revision +%= 1;
     try self.reconcile(t, at_ms);
+}
+
+/// A snapshot held by the App while Swift publishes. Ordinary readers and
+/// accounting continue to see the old seat and owner until confirmation.
+pub const ManagedSeatReservation = struct {
+    task: TaskId,
+    alias: []const u8,
+    terminal: Id,
+    lead: bool,
+    revision: u64,
+    previous_id: Id,
+    previous_slot: Slot,
+};
+
+pub fn reserveManagedSeat(
+    self: *Tasks,
+    task: TaskId,
+    alias: []const u8,
+    terminal: Id,
+    lead: bool,
+) Error!ManagedSeatReservation {
+    const t = try self.find(task);
+    if (t.state != .open) return error.NotOpen;
+    if (terminal == nobody) return error.NoSuchMember;
+    const idx = memberIndex(t, alias) orelse return error.NoSuchMember;
+    for (t.members) |m| {
+        if (m.slot == .filled and m.id == terminal) return error.MemberTaken;
+    }
+    return .{
+        .task = task,
+        .alias = alias,
+        .terminal = terminal,
+        .lead = lead,
+        .revision = t.managed_revision,
+        .previous_id = t.members[idx].id,
+        .previous_slot = t.members[idx].slot,
+    };
+}
+
+pub const ManagedSeatCommit = struct {
+    task: *Task,
+    index: usize,
+    spans: []Span,
+
+    /// The earlier spans' strings still belong to the live task.
+    pub fn discard(self: ManagedSeatCommit, alloc: Allocator) void {
+        alloc.free(self.spans[self.spans.len - 1].alias);
+        alloc.free(self.spans);
+    }
+};
+
+/// This and applyManagedSeatCommit run on the same App stack without
+/// callbacks. All allocations happen before modifying the live task.
+pub fn prepareManagedSeatCommit(self: *Tasks, reserve: ManagedSeatReservation, at_ms: i64) Error!ManagedSeatCommit {
+    const t = try self.find(reserve.task);
+    if (t.state != .open) return error.NotOpen;
+    if (t.managed_revision != reserve.revision) return error.MemberTaken;
+    const idx = memberIndex(t, reserve.alias) orelse return error.NoSuchMember;
+    const m = t.members[idx];
+    if (m.id != reserve.previous_id or m.slot != reserve.previous_slot) return error.MemberTaken;
+    const next_spans = try self.alloc.alloc(Span, t.spans.len + 1);
+    errdefer self.alloc.free(next_spans);
+    @memcpy(next_spans[0..t.spans.len], t.spans);
+    next_spans[t.spans.len] = .{
+        .alias = try self.alloc.dupe(u8, m.alias),
+        .id = reserve.terminal,
+        .session = "",
+        .from_ms = at_ms,
+    };
+    return .{ .task = t, .index = idx, .spans = next_spans };
+}
+
+pub fn applyManagedSeatCommit(self: *Tasks, reserve: ManagedSeatReservation, ready: ManagedSeatCommit) void {
+    const t = ready.task;
+    const member = &t.members[ready.index];
+    self.alloc.free(member.session);
+    member.session = "";
+    member.id = reserve.terminal;
+    member.slot = .filled;
+    if (reserve.lead) {
+        t.owner = reserve.terminal;
+    } else if (reserve.previous_slot == .filled and t.owner == reserve.previous_id) {
+        t.owner = nobody;
+    }
+    if (reserve.previous_slot == .filled) {
+        self.dropDispatch(t, reserve.alias);
+        const at_ms = ready.spans[ready.spans.len - 1].from_ms;
+        for (ready.spans) |*span| {
+            if (span.to_ms == null and span.id == reserve.previous_id and
+                std.mem.eql(u8, span.alias, reserve.alias)) span.to_ms = at_ms;
+        }
+    }
+    self.alloc.free(t.spans);
+    t.spans = ready.spans;
+    t.managed_revision +%= 1;
 }
 
 /// A member leaves while its terminal lives on. The place is `vacated`; if
@@ -1197,6 +1366,7 @@ pub fn leave(self: *Tasks, id: TaskId, alias: []const u8, at_ms: i64) Error!void
     if (t.owner == m.id) t.owner = nobody;
     m.slot = .vacated;
     m.id = nobody;
+    t.managed_revision +%= 1;
     self.dropDispatch(t, alias);
     closeStale(t, at_ms);
 }
@@ -1230,6 +1400,7 @@ pub fn setMembers(self: *Tasks, id: TaskId, members: []const Member, at_ms: i64)
     }
     self.alloc.free(t.members);
     t.members = fresh;
+    t.managed_revision +%= 1;
     _ = try self.syncSessions(t, at_ms);
     closeStale(t, at_ms);
     try self.reconcile(t, at_ms);
@@ -1269,6 +1440,7 @@ pub fn noteSession(
             const sess = try self.alloc.dupe(u8, session);
             self.alloc.free(m.session);
             m.session = sess;
+            t.managed_revision +%= 1;
             // A dispatch made before the agent spoke is pinned to the
             // session it turned out to have, so a later `/clear` cannot
             // ride on it (task 3499).
@@ -1397,11 +1569,13 @@ pub fn reown(
             if (m.slot != .filled or m.id != from) continue;
             if (m.session.len == 0 or std.mem.eql(u8, m.session, via)) {
                 m.id = to;
+                t.managed_revision +%= 1;
                 held = true;
             } else {
                 try gone.append(alloc, .{ .task = t.id, .alias = m.alias, .id = from });
                 m.slot = .vacated;
                 m.id = nobody;
+                t.managed_revision +%= 1;
                 self.dropDispatch(t, m.alias);
                 if (t.owner == from) lost_lead = true;
             }
@@ -1409,6 +1583,7 @@ pub fn reown(
         if (lost_lead) t.owner = nobody;
         if (t.owner == from) {
             t.owner = to;
+            t.managed_revision +%= 1;
             held = true;
         }
         if (!held and !lost_lead) continue;
@@ -1466,6 +1641,7 @@ pub fn renameGroup(self: *Tasks, old: []const u8, new: []const u8) Allocator.Err
         if (!std.mem.eql(u8, t.group, old)) continue;
         self.alloc.free(t.group);
         t.group = fresh.items[next];
+        t.managed_revision +%= 1;
         next += 1;
     }
 }
@@ -2563,4 +2739,64 @@ test "worktree: 任务的树状态由 kind 给默认；已建的树不会被改�
     try tasks.setWorktree(id, .planned);
     try testing.expectEqual(WorktreeState.made, tasks.get(id).?.worktree);
     try testing.expectError(error.NoSuchTask, tasks.setWorktree(99, .none));
+}
+
+test "3928: Web Debugger dispatch generation is stable until the seat or dispatch changes" {
+    var t = testTasks();
+    defer t.deinit();
+    var buf: [180]u8 = undefined;
+    const id = try t.create("build", "ship", cjkBody(&buf, 60), "验收", .feature, worker_a, &.{});
+    try t.addSlot(id, "开发", "dev");
+    try t.join(id, "开发", "dev", worker_a, "codex s1", 10, true);
+    try t.markDispatched(id, "开发", worker_a, "", 20);
+    try testing.expect(webDispatchGeneration(t.get(id).?, "开发", worker_a, "codex s1", "s1-full") == null);
+
+    try t.markDispatchedForSession(id, "开发", worker_a, "codex s1", "s1-full", 20);
+    const generation = webDispatchGeneration(t.get(id).?, "开发", worker_a, "codex s1", "s1-full").?;
+    try testing.expectEqual(@as(?u64, generation), webDispatchGeneration(t.get(id).?, "开发", worker_a, "codex s1", "s1-full"));
+    try testing.expect(webDispatchGeneration(t.get(id).?, "开发", worker_a, "codex s1", "s1-replacement") == null);
+
+    try t.markDispatchedForSession(id, "开发", worker_a, "codex s1", "s1-full", 20);
+    try testing.expect(webDispatchGeneration(t.get(id).?, "开发", worker_a, "codex s1", "s1-full").? != generation);
+
+    try t.leave(id, "开发", 30);
+    try t.join(id, "开发", "dev", worker_b, "codex s1", 40, true);
+    try testing.expect(webDispatchGeneration(t.get(id).?, "开发", worker_b, "codex s1", "s1-full") == null);
+}
+
+test "3928: pending managed seat is invisible to spans and same-value owner changes win" {
+    const t = std.testing;
+    var tasks: Tasks = .init(t.allocator, .{});
+    defer tasks.deinit();
+    const task = try tasks.createLegacy("work", "managed publication", .feature);
+    try tasks.join(task, "lead", "worker", 7, "old-session", 10, true);
+    try tasks.addSlot(task, "other", "worker");
+
+    const pending = try tasks.reserveManagedSeat(task, "lead", 8, true);
+    try tasks.join(task, "other", "worker", 9, "other-session", 11, false);
+    const current = tasks.get(task).?;
+    try t.expectEqual(@as(Id, 7), current.members[0].id);
+    try t.expectEqual(@as(Id, 7), current.owner);
+    try t.expectEqual(@as(usize, 2), current.spans.len);
+    try t.expect(current.spans[0].to_ms == null);
+    try t.expect(current.spans[1].id == 9);
+    try t.expectError(error.MemberTaken, tasks.prepareManagedSeatCommit(pending, 12));
+
+    const taken_over = try tasks.reserveManagedSeat(task, "lead", 8, true);
+    try tasks.assign(task, 7);
+    try t.expectError(error.MemberTaken, tasks.prepareManagedSeatCommit(taken_over, 13));
+    try t.expectEqual(@as(Id, 7), tasks.get(task).?.owner);
+
+    const dispatched = try tasks.reserveManagedSeat(task, "lead", 8, true);
+    try tasks.markDispatched(task, "lead", 7, "old-session", 14);
+    try t.expectError(error.MemberTaken, tasks.prepareManagedSeatCommit(dispatched, 15));
+    try t.expect(tasks.get(task).?.dispatched[0].live);
+
+    const accepted = try tasks.reserveManagedSeat(task, "lead", 8, true);
+    const ready = try tasks.prepareManagedSeatCommit(accepted, 16);
+    tasks.applyManagedSeatCommit(accepted, ready);
+    const applied = tasks.get(task).?;
+    try t.expectEqual(@as(Id, 8), applied.owner);
+    try t.expectEqual(@as(?i64, 16), applied.spans[0].to_ms);
+    try t.expectEqual(@as(Id, 8), applied.spans[2].id);
 }

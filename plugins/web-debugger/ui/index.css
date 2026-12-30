@@ -1,0 +1,67 @@
+:root {
+  color-scheme: light dark;
+  --surface: oklch(99% 0 0);
+  --text: oklch(24% 0 0);
+  --secondary: oklch(48% 0 0);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: oklch(21% 0 0);
+    --text: oklch(94% 0 0);
+    --secondary: oklch(76% 0 0);
+  }
+}
+
+body {
+  margin: 0;
+  color: var(--text);
+  background: var(--surface);
+  font-family: var(--polter-ui-font, system-ui), sans-serif;
+  overflow-wrap: anywhere;
+}
+
+h1 {
+  margin: 0;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+p {
+  margin: 4px 0 0;
+  color: var(--secondary);
+}
+
+main {
+  max-width: 36em;
+  margin-inline: auto;
+  padding: clamp(16px, 5vw, 32px);
+  font-size: max(1rem, var(--polter-body-size, 1rem), var(--polter-min-size, 1rem));
+  line-height: 1.6;
+}
+
+h1 {
+  font-size: 1.375em;
+}
+
+ol {
+  margin: 24px 0 0;
+  padding-inline-start: 1.5em;
+}
+
+li {
+  padding-inline-start: 0.5em;
+}
+
+li + li {
+  margin-top: 20px;
+}
+
+li::marker {
+  color: var(--secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+strong {
+  font-weight: 600;
+}
