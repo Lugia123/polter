@@ -2,6 +2,97 @@
 
 参见[设计、四种模式与权限边界](polter-web-debugger-design_CN.md)。[P0 README 与运行方式](../tools/web-debugger/README.md)。macOS 的隔离实验仅覆盖 P0 路线。
 
+## #3939 第一阶段 · macOS 普通 Chrome 当前页计数
+
+本轮以 `9d3b322ed` 为代码基线，优先完成 macOS 第一、二阶段。第三阶段暂停新增开发，第四、五阶段及 Windows 暂不启动。阶段记录 #830 显示编译 104/104、25 个文件哈希一致。普通 Chrome 到真实受管 Codex 的生产链路仍待接通与真机验收。下方 0.1.0 随包验收和 P0 实验保留原有证据范围。第一阶段用 0.2.1 候选验收主动分享，交付数据限当前文档在本轮分享期间累计的脚本错误和未处理的 Promise 拒绝次数。
+
+### 基线缺口与最短落地顺序
+
+1. **固定发布输入。** 发布方核准 Developer ID Application Team ID，以及 App、Native Host、引导程序和 Polter MCP sidecar 各自的精确签名标识与固定签名要求。发布构建给 App 和 Host 两端注入 `POLTER_WEB_DEBUGGER_APP_REQUIREMENT`、`POLTER_WEB_DEBUGGER_HOST_REQUIREMENT`，给 sidecar 验证器注入 `POLTER_WEB_DEBUGGER_SIDECAR_REQUIREMENT`。基线 [Host 构建](../plugins/web-debugger/native-host/build.zig)已链接验签组件，要求为空时拒绝。还需批准固定 LaunchAgent label、Mach 服务名、包内路径、最低 macOS 版本、显式注册与停用策略，并提供可离线核验的最终嵌套签名、公证产物与封存清单。0.2.1 候选已写入扩展公钥，Mac 固定 ID 为 `ndopgobkodggfeacepanidgncdbbcjid`。发布方仍须将该公钥、ID 与扩展清单绑定到可独立核验的签名产物。开发签名、普通签名有效性、自报 PID 或路径、Chrome 的来源允许列表都不足以授予身份。若发布策略还要求证明 Host 由 Chrome 启动，须另交可核验的系统来源证据。
+2. **接通受管 Codex 启动与真实会话取证。** 基线已有受管标签页和严格 adapter/loader，`startManagedSeatTabAsync` 和 `prepareManagedSeatTransport` 尚无生产调用。由可信 Mac 原生入口针对一个获准任务和席位调用它们，提供已核验的原生 Codex、adapter、Polter、配置、无 daemon 及首轮 hooks 输入。启动前启用 `enableManagedCliEvidence` 并在 Server 启动前接好观察入口。有界、可取消的验证器消费 `takeObservation`，在实际 MCP 连接上比对可信启动方记录的仍存活 exec 后进程、系统对端身份、sidecar 签名和父进程世代，再以 `postVerifiedCliResult` 交回证据，由 App 核对任务、席位、标签页、监听器及会话后登记代次。[sidecar 取证组件](../plugins/web-debugger/platform/macos/sidecar_evidence.h)尚无生产调用，返回的候选证据需重新核对启动记录与连接。仅通过普通 MCP 登录、复制终端凭据或提交会话字符串均不能成为受管会话。退出、换会话或验证取消时废止旧代次并撤权。相关入口见 [App.zig](../src/App.zig) 和 [ManagedSeatPreparer.zig](../src/poltergeist/ManagedSeatPreparer.zig)。
+3. **只接一条可信引导与原连接互认路径。** 沿用[签名 LaunchAgent 与可信引导设计](polter-web-debugger-design_CN.md#macos-可信引导候选020-分享待批准)的授权边界。当前候选控制面使用公开 Mach 消息及内核审计 trailer。用户从 Polter 原生入口显式注册引导服务，按系统要求完成批准。控制面区分有效用户和审计会话。普通 Chrome 发起分享后，由用户在仍存活的目标 Polter 实例内明确接收；同一请求只交付一次连接信息和原始单调审批截止。基线 [Host 主入口](../plugins/web-debugger/native-host/src/main.zig)向 `serveChrome` 传入空 `TrustedBootstrap`，缺可信提供方时直接拒绝。注入生产提供方后，Host 直接连接一次，在原连接上核验 App；App 在接受的原 FD 上核验 Host，并将双方结果与引导请求、所选实例及监听器代次绑定。禁止扫描 socket、自动选实例、代理或转交数据 FD、失败重连和使用终端凭据完成 Host 认证。
+4. **把互认结果接进真正的 Server 入口。** 基线 [Server.zig](../src/poltergeist/Server.zig) 的 `web_host_admission` 默认空，只有夹具赋值。[App.zig](../src/App.zig) 初始化 Server 时只接了 `verified_web_host_event`。当前工作副本已在 Mac Server 初始化时注册回调，并提供 `App.installMacWebHostVerifier` 接点，仍待在监听器启动前安装可信提供方。验签互认成功后复用已验证 Host 的事件、控制室候选确认和同流兑换。回调在 Server 锁外执行，遵守当前 1 秒准入预算，响应关闭和监听代次变化。取消或过期时结束验证并释放持有资源，借用的 FD 由连接线程管理。已识别为 Host 的连接缺证、验签失败或代次变化时直接拒绝，只有明确归类为普通连接的流进入普通 MCP。成功结果提供匹配原 FD 与监听器的证明和可查询、可撤销的真实受管会话代次。用户仍须确认实际任务会话。引导、确认与兑换共享最长 30 秒的原始审批截止，计数租约最多 60 秒。验证与等待均须可取消，App 主线程可继续响应。
+5. **完成随包准备、显式注册及安全恢复。** 基线 [扩展 manifest](../plugins/web-debugger/chrome-extension/manifest.json) 0.2.0 未写固定 `key`，[注册预检](../plugins/web-debugger/setup/native_host_preflight.py)的 `_PUBLISHER_POLICY` 和 `_VERIFY_SIGNED_RELEASE` 均为空，CLI 只读并报告阻塞。用可信发布输入固定扩展公钥，按清单验证签名 App、包内 Host 和扩展字节后，先生成独立的 Host 注册计划。另由显式授权的助手应用，复用扩展安装的文件归属与路径检查。注册指向签名包内 Host，固定名称 `com.polter.web_debugger`，只允许 `chrome-extension://<固定 ID>/`，写入当前用户的普通 Chrome Native Messaging 目录。系统级同名注册、非自有文件、链接或来源不明时停止。仅回退可确认归属的改动。扩展由用户在 Chrome 确认加载或重载，Host 注册和 LaunchAgent 系统批准各走自己的入口。缺发布输入、签名或注册批准时保持拒绝。
+
+准备受管 Codex 和普通 Chrome 注册可并行推进。集成只需一个发布候选、一个受管任务席、一条已签名直连和下述只读路径。
+
+### 第一阶段生产接入缺口（#1023）
+
+Codex 0.180.0 TUI 支持在建立根线程时注入 `mcp_servers.<name>`。本地 stdio 配置有 `command`、`args` 和 `env`，服务池按服务名与完整传输配置区分连接。每次受管根启动可用独占名称和配置，但上游 `LocalStdioServerLauncher` 排除编排器 FD 的继承。这项配置能力已确认，`ManagedCodexClient.startRoot` 当前只传 `cwd`，尚无可见席位的生产调用。普通 `+mcp` 在 app-server 为父进程时走 `unclaimed`，`bindManagedMacCliFlow` 仍缺可信生产调用方与原流证据。
+
+最短生产接入先确定有权注入独占 MCP 配置的可信可见席位启动方。由它在建根时直接配置签名 helper，令 helper 经受保护会合点领取一次性能力。将能力核销绑定到 Server 已接受的同一条原 MCP 流、根会话 `Source` 及会话代次，并复核签名和直属父进程。保留原 FD 的实际对端，避免中间代理换掉对端。缺任一证据时继续拒绝。获批发布签名、`poltertest` 原 watcher 恢复及普通 Chrome 真机验收分别待办。
+
+### 0.2.1 随包安装与权限确认（Mac）
+
+0.2.1 将 `debugger` 声明为安装必选权限，`nativeMessaging` 保持可选。总管使用当前签名候选包中的助手。首次准备运行 `prepare`，已有版本运行 `update`。先选对应命令只读预览。
+
+```sh
+helper="${POLTER_RESOURCES_DIR:?}/polter/plugins/web-debugger/setup/extension.py"
+python3 -B "$helper" prepare
+python3 -B "$helper" update
+```
+
+向用户说明目标版本、写入目录、`debugger_permission_notice` 和需要在 Chrome 完成的步骤。用户明确接受权限变化并同意安装或更新后，执行与预览相同的操作。验收时核对缺少 `--accept-debugger` 的写入请求返回 `debugger_confirmation_required`，目录未变化。
+
+```sh
+python3 -B "$helper" prepare --apply --accept-debugger
+python3 -B "$helper" update --apply --accept-debugger
+```
+
+助手就绪后，用户在 Chrome 亲自加载或重载。若旧扩展 ID 不同，按 `chrome_id_migration` 提示移除旧扩展、加载准备好的目录并核对固定 ID。安装确认、Chrome 加载、计数分享和实际附加分别授权。开始检查、分享计数或接受安装权限都不会授权 `chrome.debugger.attach`。第二、三阶段实际附加前须另行确认当前目标页与任务会话。错误计数 Native Messaging 连接仅传计数，调试命令走独立受认证连接。回退仍先预览 `rollback`，获准后执行 `rollback --apply`。
+
+### Mac 真机验收路径
+
+仅 mac 测试席在 `poltertest` 上执行。先确认 #470 watcher 及测试队列已恢复、签名候选和普通 Chrome 可用。以下步骤均待真机执行。
+
+| 操作 | 通过判据 |
+| --- | --- |
+| 随包准备与更新 | 核对签名 App、Host、引导程序、sidecar 及封存清单。使用默认关闭的随包插件，获准后启用，分别完成服务批准和用户级 Host 注册。按上节预览并确认安装权限。用户在普通 Chrome 加载、重载或完成固定 ID 迁移，核对运行时版本、固定 ID 和唯一允许来源。记录浏览器原有进程和资料目录，覆盖下方第 1–3 项适用检查 |
+| 未授权读与主动分享 | 用未授权任务、普通终端或另一实例调用 `web_status`、`web_diagnose`，均得不到计数。在受控 HTTP(S) 页点击工具栏扩展，先“开始检查”，再点击“向 Polter 分享此页错误次数”并同意 Chrome 按需权限。用户在目标 Polter 实例接收，在控制室选择真实受管 Codex 任务会话并确认。审批前读不到计数，别的实例和会话未获权 |
+| 零值与递增 | 由该任务内实际运行的 Codex 经 MCP 调用两项工具，初始看到 `{"status":"active","count":0}`。在合成页每次触发一个已知错误，等上一条计数确认后再触发下一条，看到 1、2。核对任务与会话绑定。结果只有状态与聚合计数，证据剔除页面内容、凭据和原始日志 |
+| 撤权与重新确认 | 分别覆盖扩展停止、Polter 停止分享、换页或导航、关页、拒绝或审批过期、租约到期、Host 断线及受管会话退出或切换。撤权后重复调用并触发新错误，旧会话不再返回计数，迟到结果不能恢复授权。F12 打开和关闭都不能使已失效的分享恢复。第一阶段记录实际行为，DevTools 抢占、断点清理与恢复由后续调试阶段专验。重新分享必须主动确认，新一轮从零计数 |
+
+每轮记录 Mac 与 Chrome 版本、App/Host/引导程序/扩展版本和提交、签名与固定 ID 核对结果、实际 Codex 版本及脱敏任务会话证据、每步观察值、证据位置和剩余项。只为变化的行为补验证。#830 编译记录和下方历史实验各按原范围引用。
+
+## #3939 第二阶段 · 观察与操作
+
+以下为 #1022 审核到的 UI 和 MCP 源码入口。AI 调用仍依赖可信受管会话、签名宿主注册和用户确认。真机验收按第一阶段的生产接入条件安排。
+
+- 用户在 Chrome 工具栏弹窗依次选择「开始检查」和「授权调试此页」。点击「请求本地截图」后单次确认，遮盖预览显示在批准的弹窗内。
+- AI 读取元素、链接和表单总数时，用户选择「向 Polter 分享页面统计」，在 Polter Tasks 批准对应受管任务会话，再调用 `domSummary({})`。Console、Network、指定节点 DOM/CSS 和性能使用另一入口「授权 Polter 设置断点和控制执行」。当前 Polter Tasks 把只读诊断和执行控制一起批准，任务获准后由同一受管会话调用 `web_debug`。拆分为独立观察授权及另行批准的执行控制仍待实现。
+- Console 与 Network 各自在第一次成功调用对应动作时才开启采集。先分别调用一次，再在同一已授权文档触发受控错误和请求，最后再次读两项。首读为空可以是采集刚开始。采集前的事件无法补读。缓冲每类最多 100 条并保留至多 60 秒，当前未向调用者报告缓冲淘汰。
+
+| 能力 | 当前入口与输出 | 待实现或验收缺口 |
+| --- | --- | --- |
+| Console | AI 调用 `web_debug`，参数 `{"action":"console","args":{}}`。每条仅返回 `level`。 | 添加会话内相对时间或序号、白名单错误码或脱敏源码位置及缓冲缺口标记。复现时须能区分同级错误 |
+| Network | AI 动作 `network`，空 `args`。返回方法、按深度归并的匿名路由、HTTP 状态、毫秒耗时 `durationMs` 和符合格式的可选 `p0-` 关联号。 | 为受控路由加批准的固定标签，保留匿名模板作为回退。补无 HTTP 响应请求的白名单失败分类。保留当前对查询、头和正文的限制 |
+| DOM 与 CSS | `domSummary` 走独立授权。AI 动作 `dom` 或 `css` 接受 `args.selector`。前者只回 `tag` 和 `childCount`。后者回显示、可见性、定位、溢出、尺寸及字体尺寸与行高的白名单计算值。 | 给明确获准的状态节点返回白名单状态值或短脱敏状态文本，再核销八项真机验收第 4 项。范围限指定节点 |
+| 截图 | 用户入口只在 Chrome 弹窗。当前抓取可见视口并遮盖已识别敏感区域，单次确认后只在本地预览。 | 确认须绑定明确的受控区域，捕获前后复核区域和遮盖，无法确认时拒绝。本阶段保持预览仅本地 |
+| 性能 | AI 动作 `performance`，空 `args`。首次调用启用指标采集并读当前快照，后续可对同页读取第二份。返回下表中的可用指标。 | 用同文档前后两次取样验证差值与单位。当前工具无单次操作跟踪 |
+| 点击与输入 | 扩展已有本地 handler 和逐次确认逻辑。弹窗未发起这两项，MCP 也没有可用动作。 | 接真实 `web_debug` 操作入口与独立限时写授权，绑定获准任务、顶层文档和实际控件。逐次确认，分开计时审批和执行，目标变化即取消。拒绝密码框、文件控件和跨站提交。只回执行状态，输入值不落日志、不回传，超时或执行结果未知时不自动重试。验证单写多读、撤权及迟到结果 |
+
+| `performance` 指标 | 单位与读法 |
+| --- | --- |
+| `Documents`、`Frames`、`Nodes` | 当前实例计数 |
+| `LayoutCount`、`RecalcStyleCount` | 累积次数 |
+| `LayoutDuration`、`RecalcStyleDuration`、`ScriptDuration`、`TaskDuration` | 累积时长，单位秒 |
+| `JSHeapUsedSize`、`JSHeapTotalSize` | 堆大小快照，单位字节 |
+| `DomContentLoaded`、`NavigationStart` | 同一单调时钟上的时间点，单位秒。均有效时可相减得到导航到 DOMContentLoaded 开始的时长 |
+
+在同一已授权文档内，先读基线，触发一次动作，再读第二份快照。计数与累积时长可比较差值，堆大小分别看两次采样值。缺失指标记为不可用。时间单位沿用 [Chromium Performance 实现](https://raw.githubusercontent.com/chromium/chromium/main/third_party/blink/renderer/core/inspector/inspector_performance_agent.cc)。
+
+## 后续交付顺序
+
+| 阶段 | 交付与验收 |
+| --- | --- |
+| 第一阶段 · P1 当前页计数 | 按上表通过真实安装更新、用户确认、任务身份、只读零值与递增、撤权拒绝，保留签名与会话证据 |
+| 第二阶段 · P1 观察与操作 | 使用独立调试授权与双向通道，先让真实 MCP 读取获准顶层文档的 DOM 汇总，再接 Console、Network、DOM、CSS 和性能读数。截图先仅本地预览，单次确认。用同一受控页面核对触发后可读、字段脱敏和不可用能力提示。再接点击与输入，限制在获准控件，验证单写多读、并发写者拒绝、导航撤权和迟到响应隔离 |
+| 第三阶段 · P1 源码调试与 F12 | 当前暂停新增开发。恢复后另行确认执行控制权限，验证设断点及移除、调用栈、单步与继续。核对命中行、单步位置和退出后页面可操作。记录 F12 的抢占或共存行为，测抢占时旧请求失效、本方暂停和断点清理、用户再次确认后恢复。共存时另做主动断开恢复 |
+| 第四阶段 · P2 前后端源码联合定位 | 当前暂不启动。后续复用 Web Agent 连接管理和能力协商，按四种连接路线各自验收。以脱敏请求编号及批准的时间窗关联前端请求、Console、DOM、源码映射与后端终端、构建日志和 Git 变更。交错请求不串单，能给出源码定位与任务报告，并以新编号比较修复前后结果。缺号或编号冲突时明示无法唯一定位 |
+| 第五阶段 · P3 限时录制回放、多 AI 自动回归与安装回退 | 本轮暂停，保留长期目标。经单独确认开启限时脱敏录制，支持预览、删除、到期清理。回放使用合成输入，重新确认授权，目标变化即停止。以最小任务权限安排多 AI 的复现、验证与审核，覆盖正常、失败、并发和撤权。验证 Mac 随包安装、更新、停用、卸载和中断回退，核对已撤销授权及自有注册无残留 |
+
+各阶段按原设计逐项核销，向用户报告入口、已完成与剩余项、真机与模拟证据、阻塞和下一步。Windows 计划保留在原设计，当前验收限 Mac。
+
 ## Polter Web Debugger 0.1.0 随包验收（#3912）
 
 本节列出产品入口和待验条件。下方历史结果不计入本版通过数。普通 Chrome 在 macOS、Windows 上均待专席验证。

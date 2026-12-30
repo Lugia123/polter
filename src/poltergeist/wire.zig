@@ -104,6 +104,14 @@ pub fn parseRequestLeaky(aa: Allocator, bytes: []const u8) ParseError!rpc.Reques
         .me => .me,
         .web_status => .web_status,
         .web_diagnose => .web_diagnose,
+        .domSummary => .domSummary,
+        .web_debug => attach: {
+            const fields = params orelse return error.BadParams;
+            break :attach .{ .web_debug = @import("WebAttach.zig").Request.parse(
+                fields.get("action"),
+                fields.get("args"),
+            ) orelse return error.BadParams };
+        },
         .persona_face => .persona_face,
         .terminal_capabilities => .{ .terminal_capabilities = .{
             .id = try requireId(params),
@@ -2799,6 +2807,22 @@ fn writeGroups(s: *std.json.Stringify, list: []const rpc.ChatGroupInfo) !void {
         try s.endObject();
     }
     try s.endArray();
+}
+
+test "web_debug wire canonicalizes integer arguments" {
+    var p = try parse(
+        \\{"method":"web_debug","params":{"action":"setBreakpoint","args":{"scriptId":"a","lineNumber":1e0,"columnNumber":4294967295.0}}}
+    );
+    defer p.deinit();
+    const args = p.value.web_debug.args;
+    try testing.expectEqual(@as(i64, 1), args.get("lineNumber").?.integer);
+    try testing.expectEqual(@as(i64, 4294967295), args.get("columnNumber").?.integer);
+    try testing.expectError(error.BadParams, parse(
+        \\{"method":"web_debug","params":{"action":"setBreakpoint","args":{"scriptId":"a","lineNumber":1.25}}}
+    ));
+    try testing.expectError(error.BadParams, parse(
+        \\{"method":"web_debug","params":{"action":"scripts","args":{"cursor":4294967296}}}
+    ));
 }
 
 test "a request with no params parses" {

@@ -1,7 +1,7 @@
 {
   "key": "web-debugger",
   "name": "Polter Web Debugger",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Set up the Chrome extension for checking a page you choose.",
   "wants": {
     "events": [],

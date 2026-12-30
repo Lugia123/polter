@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const mac_bootstrap = @import("mac_bootstrap.zig");
 
 const max_request_bytes = 256;
 const max_document_bytes = 128;
@@ -169,12 +170,52 @@ const SelectedConnection = struct {
 
 const TrustedBootstrap = *const fn (std.Io, std.Io.Clock.Timestamp) anyerror!?SelectedConnection;
 
-const macos_peer = struct {
-    // Matches platform/macos/peer_signature.h.
-    const Role = enum(c_uint) { app, host };
-    const Signature = enum(c_uint) { rejected, matched, unconfigured };
-    extern "c" fn polter_web_debugger_check_peer_signature(c_int, Role) Signature;
+const BootstrapEvent = union(enum) {
+    chrome: anyerror!?BrowserRequest,
+    selected: anyerror!void,
+    deadline: std.Io.Cancelable!void,
 };
+
+fn selectConnection(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    reader: *std.Io.Reader,
+    bootstrap: TrustedBootstrap,
+    deadline: std.Io.Clock.Timestamp,
+) !?SelectedConnection {
+    var selected: ?SelectedConnection = null;
+    defer if (selected) |connection| connection.stream.close(io);
+    var events: [3]BootstrapEvent = undefined;
+    var race: std.Io.Select(BootstrapEvent) = .init(io, &events);
+    {
+        defer race.cancelDiscard();
+        try race.concurrent(.chrome, readRequest, .{ allocator, reader });
+        try race.concurrent(.deadline, std.Io.Clock.Timestamp.wait, .{ deadline, io });
+        try race.concurrent(.selected, acquireConnection, .{ io, bootstrap, deadline, &selected });
+        switch (try race.await()) {
+            .chrome => return error.ChromeClosed,
+            .deadline => return error.ApprovalExpired,
+            .selected => |result| try result,
+        }
+    }
+    const handoff = selected;
+    selected = null;
+    return handoff;
+}
+
+fn acquireConnection(
+    io: std.Io,
+    bootstrap: TrustedBootstrap,
+    deadline: std.Io.Clock.Timestamp,
+    selected: *?SelectedConnection,
+) !void {
+    selected.* = try bootstrap(io, deadline);
+}
+
+fn publishedBootstrap(io: std.Io, deadline: std.Io.Clock.Timestamp) !?SelectedConnection {
+    const stream = (try mac_bootstrap.connect(io, deadline)) orelse return null;
+    return .{ .stream = stream };
+}
 
 // The session owns the verified stream after the handoff.
 const VerifiedIpc = struct {
@@ -377,12 +418,11 @@ fn serveChrome(
     if (comptime builtin.os.tag != .macos) return denyChrome(writer);
 
     if (approval_deadline.untilNow(io).raw.nanoseconds >= 0) return denyChrome(writer);
-    var connection = (bootstrap(io, approval_deadline) catch return denyChrome(writer)) orelse
+    var connection = (selectConnection(io, allocator, reader, bootstrap, approval_deadline) catch |err| {
+        if (err == error.ChromeClosed) return false;
         return denyChrome(writer);
-    if (approval_deadline.untilNow(io).raw.nanoseconds >= 0 or
-        macos_peer.polter_web_debugger_check_peer_signature(connection.stream.socket.handle, .app) != .matched or
-        approval_deadline.untilNow(io).raw.nanoseconds >= 0)
-    {
+    }) orelse return denyChrome(writer);
+    if (approval_deadline.untilNow(io).raw.nanoseconds >= 0) {
         connection.stream.close(io);
         return denyChrome(writer);
     }
@@ -410,8 +450,13 @@ pub fn main() u8 {
     var output_buffer: [32]u8 = undefined;
     var stdin = std.Io.File.stdin().readerStreaming(io, &input_buffer);
     var stdout = std.Io.File.stdout().writerStreaming(io, &output_buffer);
-    // The authenticated native bootstrap caller has not been delivered.
-    const ok = serveChrome(io, allocator, &stdin.interface, &stdout.interface, null) catch return 1;
+    const ok = serveChrome(
+        io,
+        allocator,
+        &stdin.interface,
+        &stdout.interface,
+        if (builtin.os.tag == .macos) publishedBootstrap else null,
+    ) catch return 1;
     return if (ok) 0 else 1;
 }
 

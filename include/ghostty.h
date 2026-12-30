@@ -1828,6 +1828,27 @@ GHOSTTY_API uintptr_t ghostty_app_web_debugger_pending(ghostty_app_t, char*, uin
 GHOSTTY_API uint32_t ghostty_app_web_debugger_status(ghostty_app_t, uint64_t);
 GHOSTTY_API bool ghostty_app_web_debugger_confirm(ghostty_app_t, uint64_t, uint64_t);
 GHOSTTY_API bool ghostty_app_web_debugger_revoke(ghostty_app_t, uint64_t);
+// Independent native authorization for browser attach. The pending snapshot
+// carries a mandatory scope string: observe, control, or interact.
+// Interact permits requests for per-operation confirmation in Chrome.
+// Same snapshot buffer rule as error-count consent. Status is 0 invalid,
+// 1 pending, or 3 active. Call on the app thread.
+GHOSTTY_API uintptr_t ghostty_app_attach_debugger_pending(ghostty_app_t, char*, uintptr_t);
+GHOSTTY_API uint32_t ghostty_app_attach_debugger_status(ghostty_app_t, uint64_t);
+GHOSTTY_API bool ghostty_app_attach_debugger_confirm(ghostty_app_t, uint64_t, uint64_t);
+GHOSTTY_API bool ghostty_app_attach_debugger_revoke(ghostty_app_t, uint64_t);
+// Native instance selection before a task's browser authorization. Zero
+// means no offer. Roles are 1 error count, 2 DOM summary, 3 browser debugging.
+// Only a user action on the App thread may call choose.
+GHOSTTY_API uint64_t ghostty_app_web_host_offer(ghostty_app_t, uint32_t*);
+GHOSTTY_API bool ghostty_app_web_host_choose(ghostty_app_t, uint64_t, bool);
+// Expensive signature check. Call off the App thread; the static basename
+// is returned only for a sealed, configured release.
+GHOSTTY_API const char* ghostty_web_host_agent_plist_name(void);
+// App thread. Pass true only after the system reports the service enabled.
+// A global disable must wait for stopped before unregistering the agent.
+GHOSTTY_API void ghostty_app_web_host_service_enabled(ghostty_app_t, bool);
+GHOSTTY_API bool ghostty_app_web_host_service_stopped(ghostty_app_t);
 // The five `files_*` requests, for a host and not for an agent: reading and
 // editing one file of a working directory through a capability ticket
 // (src/poltergeist/files/Tickets.zig, task 2573; the hosts' own door is

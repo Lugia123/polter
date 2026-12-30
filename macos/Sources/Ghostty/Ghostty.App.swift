@@ -127,6 +127,9 @@ extension Ghostty {
 
         /// Native Web Debugger consent survives closing the control room.
         @MainActor lazy var webDebuggerConsent = ControlRoomWebDebugger(self)
+        @MainActor lazy var domDebuggerConsent = ControlRoomWebDebugger(self, kind: .dom)
+        @MainActor lazy var attachDebuggerConsent = ControlRoomWebDebugger(self, kind: .attach)
+        @MainActor lazy var webHostSelection = ControlRoomWebHostSelection(self)
 
         /// The global app configuration. This defines the app level configuration plus any behavior
         /// for new windows, tabs, etc. Note that when creating a new window, it may inherit some
@@ -187,6 +190,7 @@ extension Ghostty {
                 return
             }
             self.app = app
+            Task { @MainActor [weak self] in self?.webHostSelection.refreshService() }
             // Set our initial focus state
             ghostty_app_set_focus(app, NSApp.isActive)
 
@@ -426,6 +430,7 @@ extension Ghostty {
         @objc private func applicationDidBecomeActive(notification: NSNotification) {
             guard let app = self.app else { return }
             ghostty_app_set_focus(app, true)
+            Task { @MainActor [weak self] in self?.webHostSelection.refreshService() }
         }
 
         // Called when the app becomes inactive.

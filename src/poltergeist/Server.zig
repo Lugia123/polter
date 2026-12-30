@@ -33,6 +33,8 @@ const wire = @import("wire.zig");
 const agent_cli = @import("agent_cli.zig");
 const Plugin = @import("Plugin.zig");
 const Pairing = @import("WebDebuggerPairing.zig");
+const WebDom = @import("WebDom.zig");
+const WebAttach = @import("WebAttach.zig");
 
 const log = std.log.scoped(.poltergeist);
 
@@ -193,6 +195,23 @@ pub const AuthenticatedFlow = struct {
     id: ConnectionId,
     terminal_id: Bus.Id,
     peer: ?transport.Peer,
+    observed_ms: u64 = 0,
+
+    pub fn identity(self: AuthenticatedFlow) ManagedMcpFlow {
+        return .{ .listener_id = self.listener_id, .id = self.id, .terminal_id = self.terminal_id };
+    }
+};
+
+/// Identifies a physical accepted connection, without asserting which CLI
+/// session owns it. Only the trusted launcher may supply the separate proof.
+pub const ManagedMcpFlow = struct {
+    listener_id: ListenerId,
+    id: ConnectionId,
+    terminal_id: Bus.Id,
+
+    pub fn eql(self: ManagedMcpFlow, other: ManagedMcpFlow) bool {
+        return self.listener_id == other.listener_id and self.id == other.id and self.terminal_id == other.terminal_id;
+    }
 };
 
 pub const AuthenticatedFlowEnd = struct {
@@ -341,6 +360,13 @@ pub const Pending = struct {
     /// Only present for Web Debugger reads with a currently valid binding.
     web_session_generation: ?u64 = null,
     web_read_gate: ?WebReadGate = null,
+    browser_deadline_ms: ?u64 = null,
+    browser_interaction_approved: std.atomic.Value(bool) = .init(false),
+    browser_execution_deadline_ms: std.atomic.Value(u64) = .init(0),
+    browser_interaction_timed_out: std.atomic.Value(bool) = .init(false),
+    // Published with a successful browser response before the done event.
+    // Keeps that exact grant available through the final socket send.
+    browser_reply_flow: ?*DebugFlow = null,
 
     /// A close-on-exec duplicate pins the original socket through cancel.
     /// Published under slots_mutex; held until the last Pending reference.
@@ -402,9 +428,18 @@ pub const Pending = struct {
         return true;
     }
 
+    pub fn completeBrowserResult(self: *Pending, io: std.Io, flow: *DebugFlow, json: []const u8) void {
+        if (self.settled.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
+        flow.retain();
+        self.browser_reply_flow = flow;
+        self.response = .{ .json = json };
+        self.done.set(io);
+    }
+
     /// Drop one reference. The last one out frees it.
     pub fn release(self: *Pending) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (self.browser_reply_flow) |flow| flow.release();
         if (comptime bounded_web_write) {
             if (self.web_send_fd) |fd| _ = std.c.close(fd);
         }
@@ -420,6 +455,31 @@ pub const AcceptedWebHost = struct {
     // this FD, or consume any bytes intended for either protocol.
     fd: c_int,
     decision_deadline_ms: u64,
+    server: *Server,
+
+    /// Connection-thread only. Async jobs must copy their evidence and use
+    /// their own cancellation state rather than retain this offer.
+    pub fn remainingMs(self: AcceptedWebHost) u64 {
+        if (!self.server.running.load(.acquire) or self.server.managedListenerId() != self.listener_id)
+            return 0;
+        var peer: [1]std.c.pollfd = .{.{ .fd = self.fd, .events = 0, .revents = 0 }};
+        if (std.c.poll(&peer, 1, 0) != 0) return 0;
+        return self.decision_deadline_ms -| VerifiedWebHostMailbox.clockMs();
+    }
+};
+
+/// Issued by the trusted native rendezvous after explicit user selection
+/// and mutual peer verification on this stream. The approval deadline is
+/// the original selection deadline, carried unchanged from the rendezvous.
+pub const VerifiedWebHostProof = struct {
+    /// Issued by the signature verifier, before parsing any host frame.
+    role: enum { count, dom, attach },
+    listener_id: ListenerId,
+    fd: c_int,
+    approval_deadline_ms: u64,
+    // An owned provider reference. The admission receiver releases it
+    // on every path, and the verified mailbox retains its own.
+    hooks: VerifiedWebHostMailbox.Hooks,
 };
 
 pub const WebHostAdmission = union(enum) {
@@ -427,14 +487,60 @@ pub const WebHostAdmission = union(enum) {
     ordinary,
     /// Includes an identified host with failing, missing or late proof.
     reject,
-    verified: struct {
-        listener_id: ListenerId,
-        fd: c_int,
-        approval_deadline_ms: u64,
-        // An owned provider reference. The admission receiver releases it
-        // on every path, and the verified mailbox retains its own.
-        hooks: VerifiedWebHostMailbox.Hooks,
-    },
+    verified: VerifiedWebHostProof,
+};
+
+/// Trusted Mac rendezvous. begin may inspect the borrowed FD and schedule
+/// verification from owned kernel evidence. Both begin and poll return
+/// promptly. Any rendezvous I/O must use separate storage from Web Host
+/// frames. A pending job returns proof only after binding the trusted
+/// selection and both peer checks to this FD and listener generation.
+/// finish cancels the job and releases the connection thread's reference
+/// without joining, even when a platform signature API is still in flight.
+pub const WebHostVerifier = struct {
+    context: *anyopaque,
+    retain: *const fn (*anyopaque) void,
+    release: *const fn (*anyopaque) void,
+    begin: *const fn (*anyopaque, AcceptedWebHost) Start,
+
+    pub const Start = union(enum) {
+        ordinary,
+        reject,
+        pending: Job,
+    };
+
+    pub const Result = union(enum) {
+        reject,
+        verified: VerifiedWebHostProof,
+    };
+
+    pub const Job = struct {
+        context: *anyopaque,
+        // Only begin can classify ordinary MCP. A pending job has
+        // consumed the host protocol choice even if verification fails.
+        poll: *const fn (*anyopaque, AcceptedWebHost) ?Result,
+        finish: *const fn (*anyopaque) void,
+    };
+
+    pub fn decide(self: WebHostVerifier, offered: AcceptedWebHost) WebHostAdmission {
+        if (offered.remainingMs() == 0) return .reject;
+        const job = switch (self.begin(self.context, offered)) {
+            .ordinary => return .ordinary,
+            .reject => return .reject,
+            .pending => |job| job,
+        };
+        defer job.finish(job.context);
+        while (true) {
+            if (offered.remainingMs() == 0) return .reject;
+            if (job.poll(job.context, offered)) |decision| return switch (decision) {
+                .reject => .reject,
+                .verified => |proof| .{ .verified = proof },
+            };
+            const wait_ms = @min(offered.remainingMs(), 10);
+            if (wait_ms == 0) return .reject;
+            std.Io.sleep(offered.server.io, .fromMilliseconds(@intCast(wait_ms)), .awake) catch return .reject;
+        }
+    }
 };
 
 /// How a request reaches the app thread. A callback rather than a direct
@@ -1262,6 +1368,40 @@ pub fn observedConnectionLive(
     return false;
 }
 
+/// Pins the exact observed stream for a Mac evidence job. The job owns the
+/// duplicate, while the original slot still governs cancellation and binding.
+pub fn duplicateObservedMacStream(self: *Server, flow: AuthenticatedFlow) ?c_int {
+    if (comptime builtin.os.tag != .macos) return null;
+    self.slots_mutex.lockUncancelable(self.io);
+    defer self.slots_mutex.unlock(self.io);
+    if (self.listener_id != flow.listener_id) return null;
+    for (self.slots) |*slot| {
+        if (slot.connection_id != flow.id) continue;
+        if (!observedTerminal(slot, flow.listener_id, flow.terminal_id)) return null;
+        const stream = slot.stream orelse return null;
+        const fd = std.c.fcntl(stream.socket.handle, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+        return if (fd < 0) null else fd;
+    }
+    return null;
+}
+
+/// Commit only to the original successfully observed connection. No other
+/// slot on the terminal can inherit this proof or its epoch.
+pub fn bindVerifiedManagedMcpFlow(self: *Server, flow: ManagedMcpFlow, epoch: SessionEpoch) bool {
+    self.slots_mutex.lockUncancelable(self.io);
+    defer self.slots_mutex.unlock(self.io);
+    if (self.listener_id != flow.listener_id or self.activeSessionEpoch(flow.terminal_id) != epoch) return false;
+    const gate = self.submit.verified_session_gate orelse return false;
+    if (!gate.allows(flow.listener_id, flow.terminal_id, epoch)) return false;
+    for (self.slots) |*slot| {
+        if (slot.connection_id != flow.id) continue;
+        if (slot.stream == null or slot.session_epoch != null or
+            !observedTerminal(slot, flow.listener_id, flow.terminal_id)) return false;
+        return bindSlotEpoch(slot, epoch);
+    }
+    return false;
+}
+
 fn observedTerminal(slot: *const Slot, listener_id: ListenerId, terminal_id: Bus.Id) bool {
     const observation = slot.flow_observation orelse return false;
     const caller = slot.caller orelse return false;
@@ -1468,16 +1608,244 @@ pub const VerifiedWebHostOperation = union(enum) {
     stop,
 };
 
+fn browserInteraction(request: rpc.Request) bool {
+    return request == .web_debug and request.web_debug.action.interaction();
+}
+
+fn browserTimeout(pending: *const Pending) wire.Response {
+    const request = pending.request;
+    return .{ .failed = if (request == .domSummary)
+        .{ .code = "DomTimeout", .message = "The DOM summary deadline elapsed" }
+    else if (browserInteraction(request) and !pending.browser_interaction_approved.load(.acquire))
+        .{ .code = "AttachApprovalTimeout", .message = "No approval or execution result was confirmed before the deadline. Do not retry this request." }
+    else if (browserInteraction(request))
+        .{ .code = "AttachExecutionTimeout", .message = "The deadline elapsed. The browser may have applied the interaction. Do not retry." }
+    else if (request == .web_debug and request.web_debug.action.executionControl())
+        .{ .code = "AttachTimeout", .message = "The deadline elapsed. The browser may have applied the execution-control action." }
+    else
+        .{ .code = "AttachTimeout", .message = "The browser operation deadline elapsed" } };
+}
+
+pub fn browserOperationFailed(pending: *const Pending) wire.Response {
+    const request = pending.request;
+    if (pending.browser_interaction_timed_out.load(.acquire)) return browserTimeout(pending);
+    return .{ .failed = if (request == .domSummary)
+        .{ .code = "DomUnavailable", .message = "The host could not read the authorized document" }
+    else if (browserInteraction(request) and !pending.browser_interaction_approved.load(.acquire))
+        .{ .code = "AttachApprovalUnavailable", .message = "No approval or execution result was confirmed. Do not retry this request." }
+    else if (browserInteraction(request))
+        .{ .code = "AttachExecutionUnconfirmed", .message = "The browser may have applied the interaction. No result was confirmed. Do not retry." }
+    else if (request == .web_debug and request.web_debug.action.executionControl())
+        .{ .code = "AttachUnavailable", .message = "No result was confirmed. The browser may have applied the execution-control action." }
+    else
+        .{ .code = "AttachUnavailable", .message = "The host could not complete the authorized browser operation" } };
+}
+
+/// Shared state for one browser document. No App code performs socket I/O.
+/// The worker owns the raw FD and the App owns all task and seat decisions.
+pub const DebugFlow = struct {
+    pub const Phase = enum { approval, active, closed };
+    const Operation = struct {
+        id: u32,
+        deadline_ms: u64,
+        pending: *Pending,
+        awaiting_approval: bool,
+    };
+    const View = struct {
+        phase: Phase,
+        deadline_ms: u64,
+        id: ?u32,
+    };
+    pub const Kind = enum { dom, attach };
+    pub const Reply = union(enum) {
+        failed,
+        dom: WebDom.Counts,
+        attach: []const u8,
+
+        pub fn deinit(self: Reply) void {
+            if (self == .attach) std.heap.page_allocator.free(self.attach);
+        }
+    };
+    pub const Completion = struct { pending: *Pending, reply: Reply };
+
+    kind: DebugFlow.Kind,
+    scope: ?WebAttach.Scope,
+
+    listener_id: ListenerId,
+    connection_id: ConnectionId,
+    document: WebDom.Document,
+    notify_main: ?*const fn () callconv(.c) void,
+    provider: VerifiedWebHostMailbox.Hooks,
+    mutex: std.Io.Mutex = .init,
+    refs: std.atomic.Value(u8) = .init(1),
+    phase: Phase = .approval,
+    deadline_ms: u64,
+    next_id: u32 = 0,
+    op: ?Operation = null,
+    result: ?Reply = null,
+
+    pub fn retain(self: *DebugFlow) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *DebugFlow) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (self.op) |op| {
+            op.pending.complete(VerifiedWebHostMailbox.gate_io.io(), browserOperationFailed(op.pending));
+            op.pending.release();
+        }
+        if (self.result) |reply| reply.deinit();
+        self.provider.release(self.provider.context);
+        std.heap.page_allocator.destroy(self);
+    }
+
+    pub fn now() u64 {
+        return VerifiedWebHostMailbox.clockMs();
+    }
+
+    fn expireLocked(self: *DebugFlow) void {
+        const checked_at = now();
+        if (checked_at >= self.deadline_ms or !self.provider.controlLive()) self.phase = .closed;
+        if (self.op) |op| {
+            if (checked_at >= op.deadline_ms and browserInteraction(op.pending.request))
+                op.pending.browser_interaction_timed_out.store(true, .release);
+            if (checked_at >= op.deadline_ms or op.pending.settled.load(.acquire) or
+                !op.pending.webSessionStillLive()) self.phase = .closed;
+        }
+    }
+
+    fn view(self: *DebugFlow) View {
+        const gate_io = VerifiedWebHostMailbox.gate_io.io();
+        self.mutex.lockUncancelable(gate_io);
+        defer self.mutex.unlock(gate_io);
+        self.expireLocked();
+        const op = self.op;
+        return .{
+            .phase = self.phase,
+            .deadline_ms = if (op) |pending| @min(self.deadline_ms, pending.deadline_ms) else self.deadline_ms,
+            .id = if (op) |pending| pending.id else null,
+        };
+    }
+
+    pub fn status(self: *DebugFlow) Phase {
+        return self.view().phase;
+    }
+
+    pub fn approve(self: *DebugFlow) bool {
+        const gate_io = VerifiedWebHostMailbox.gate_io.io();
+        self.mutex.lockUncancelable(gate_io);
+        defer self.mutex.unlock(gate_io);
+        self.expireLocked();
+        if (self.phase != .approval) return false;
+        self.phase = .active;
+        self.deadline_ms = now() +| WebDom.session_ms;
+        return true;
+    }
+
+    pub fn start(self: *DebugFlow, pending: *Pending) bool {
+        const gate_io = VerifiedWebHostMailbox.gate_io.io();
+        self.mutex.lockUncancelable(gate_io);
+        defer self.mutex.unlock(gate_io);
+        self.expireLocked();
+        const cutoff = pending.browser_deadline_ms orelse return false;
+        const interaction = browserInteraction(pending.request);
+        const deadline = @min(self.deadline_ms, if (interaction) cutoff -| WebDom.read_ms else cutoff);
+        if (self.phase != .active or self.op != null or now() >= deadline or !self.allows(pending.request) or
+            pending.settled.load(.acquire) or !pending.webSessionStillLive()) return false;
+        self.next_id = std.math.add(u32, self.next_id, 1) catch {
+            self.phase = .closed;
+            return false;
+        };
+        pending.retain();
+        self.op = .{ .id = self.next_id, .deadline_ms = deadline, .pending = pending, .awaiting_approval = interaction };
+        return true;
+    }
+
+    pub fn allows(self: *const DebugFlow, request: rpc.Request) bool {
+        return switch (self.kind) {
+            .dom => request == .domSummary,
+            .attach => request == .web_debug and (self.scope orelse return false).allows(request.web_debug.action),
+        };
+    }
+
+    fn approveInteraction(self: *DebugFlow, approved: WebAttach.Approved) bool {
+        const gate_io = VerifiedWebHostMailbox.gate_io.io();
+        self.mutex.lockUncancelable(gate_io);
+        defer self.mutex.unlock(gate_io);
+        self.expireLocked();
+        const op = if (self.op) |*current| current else return false;
+        const checked_at = now();
+        if (self.phase != .active or self.scope != .interact or !op.awaiting_approval or
+            checked_at >= op.deadline_ms or self.result != null or op.id != approved.id or
+            !std.mem.eql(u8, approved.document.slice(), self.document.slice())) return false;
+        op.awaiting_approval = false;
+        op.deadline_ms = @min(self.deadline_ms, checked_at +| WebDom.read_ms);
+        op.pending.browser_execution_deadline_ms.store(op.deadline_ms, .release);
+        op.pending.browser_interaction_approved.store(true, .release);
+        return true;
+    }
+
+    pub fn cancel(self: *DebugFlow) void {
+        const gate_io = VerifiedWebHostMailbox.gate_io.io();
+        self.mutex.lockUncancelable(gate_io);
+        defer self.mutex.unlock(gate_io);
+        self.phase = .closed;
+    }
+
+    fn retainRequest(self: *DebugFlow, id: u32) ?*Pending {
+        const gate_io = VerifiedWebHostMailbox.gate_io.io();
+        self.mutex.lockUncancelable(gate_io);
+        defer self.mutex.unlock(gate_io);
+        self.expireLocked();
+        const op = self.op orelse return null;
+        if (self.phase != .active or op.id != id or self.result != null) return null;
+        op.pending.retain();
+        return op.pending;
+    }
+
+    // The caller transfers the reply only on success.
+    fn publish(self: *DebugFlow, id: u32, reply: Reply) bool {
+        const gate_io = VerifiedWebHostMailbox.gate_io.io();
+        self.mutex.lockUncancelable(gate_io);
+        defer self.mutex.unlock(gate_io);
+        self.expireLocked();
+        const op = self.op orelse return false;
+        if (self.phase != .active or self.result != null or id != op.id or
+            (op.awaiting_approval and reply != .failed)) return false;
+        self.result = reply;
+        return true;
+    }
+
+    /// Transfers the operation's private request reference to the App.
+    pub fn takeCompletion(self: *DebugFlow) ?Completion {
+        const gate_io = VerifiedWebHostMailbox.gate_io.io();
+        self.mutex.lockUncancelable(gate_io);
+        defer self.mutex.unlock(gate_io);
+        self.expireLocked();
+        const op = self.op orelse return null;
+        if (self.phase != .closed and self.result == null) return null;
+        defer self.op = null;
+        defer self.result = null;
+        if (self.phase == .closed) {
+            if (self.result) |reply| reply.deinit();
+            return .{ .pending = op.pending, .reply = .failed };
+        }
+        return .{ .pending = op.pending, .reply = self.result.? };
+    }
+};
+
 pub const VerifiedWebHostEvent = union(enum) {
     open: VerifiedWebHostOpen,
     command: *VerifiedWebHostCommand,
     eof: struct { flow: *VerifiedWebHostMailbox, scope: Pairing.Scope },
+    debug: *DebugFlow,
 
-    pub fn mailbox(self: VerifiedWebHostEvent) *VerifiedWebHostMailbox {
+    pub fn mailbox(self: VerifiedWebHostEvent) ?*VerifiedWebHostMailbox {
         return switch (self) {
             .open => |open| open.mailbox,
             .command => |command| command.flow,
             .eof => |eof| eof.flow,
+            .debug => null,
         };
     }
 
@@ -1489,6 +1857,10 @@ pub const VerifiedWebHostEvent = union(enum) {
                 command.release();
             },
             .eof => |eof| eof.flow.release(),
+            .debug => |flow| {
+                flow.cancel();
+                flow.release();
+            },
         }
     }
 };
@@ -1658,30 +2030,33 @@ fn parseWebHostFrame(body: []const u8) !WebHostFrame {
 }
 
 fn verifiedHostListenerCurrent(self: *Server, flow: *const VerifiedWebHostMailbox) bool {
-    return self.running.load(.acquire) and self.managedListenerId() == flow.listener_id;
+    return self.running.load(.acquire) and self.managedListenerId() == flow.listener_id and
+        (if (flow.hooks) |hooks| hooks.controlLive() else true);
 }
 
-const WebHostReadBuffer = struct {
-    bytes: [web_host_body_limit + 1]u8 = undefined,
-    used: usize = 0,
+fn HostReadBuffer(comptime limit: usize) type {
+    return struct {
+        bytes: [limit + 1]u8 = undefined,
+        used: usize = 0,
 
-    fn commit(self: *WebHostReadBuffer, received: usize) !?[]const u8 {
-        const end = self.used + received;
-        if (std.mem.indexOfScalar(u8, self.bytes[self.used..end], '\n')) |offset| {
-            const newline = self.used + offset;
-            // The host waits for each reply before sending the next frame.
-            // Reject pipelining rather than silently dropping a suffix.
-            if (newline + 1 != end) return error.InvalidWebHostFrame;
-            return self.bytes[0..newline];
+        fn commit(self: *@This(), received: usize) !?[]const u8 {
+            const end = self.used + received;
+            if (std.mem.indexOfScalar(u8, self.bytes[self.used..end], '\n')) |offset| {
+                const newline = self.used + offset;
+                // The host waits for each reply before sending the next frame.
+                // Reject pipelining rather than silently dropping a suffix.
+                if (newline + 1 != end) return error.InvalidWebHostFrame;
+                return self.bytes[0..newline];
+            }
+            self.used = end;
+            if (end == self.bytes.len) return error.InvalidWebHostFrame;
+            return null;
         }
-        self.used = end;
-        if (end == self.bytes.len) return error.InvalidWebHostFrame;
-        return null;
-    }
-};
+    };
+}
 
 fn readVerifiedHostFrame(self: *Server, flow: *VerifiedWebHostMailbox, deadline_ms: ?u64) !?WebHostFrame {
-    var buffer: WebHostReadBuffer = .{};
+    var buffer: HostReadBuffer(web_host_body_limit) = .{};
     defer std.crypto.secureZero(u8, &buffer.bytes);
     var frame_deadline = deadline_ms;
     while (self.verifiedHostListenerCurrent(flow) and flow.mayRead()) {
@@ -1763,6 +2138,278 @@ fn serveVerifiedWebHostActive(self: *Server, flow: *VerifiedWebHostMailbox) !voi
     }
 }
 
+fn pollDebugFrame(fd: c_int, buffer: anytype, wait_ms: c_int) !?[]const u8 {
+    var fds: [1]std.c.pollfd = .{.{ .fd = fd, .events = std.c.POLL.IN, .revents = 0 }};
+    const polled = std.c.poll(&fds, 1, wait_ms);
+    if (polled < 0 and std.c.errno(polled) == .INTR) return null;
+    if (polled < 0 or fds[0].revents & (std.c.POLL.ERR | std.c.POLL.NVAL | std.c.POLL.HUP) != 0)
+        return error.DebugDisconnected;
+    if (polled == 0 or fds[0].revents & std.c.POLL.IN == 0) return null;
+    const space = buffer.bytes[buffer.used..];
+    const received = std.c.recv(fd, space.ptr, space.len, std.c.MSG.DONTWAIT);
+    if (received < 0) switch (std.c.errno(received)) {
+        .INTR, .AGAIN => return null,
+        else => return error.DebugDisconnected,
+    };
+    if (received == 0) return error.DebugDisconnected;
+    const body = (try buffer.commit(@intCast(received))) orelse return null;
+    buffer.used = 0;
+    return body;
+}
+
+fn postDebugEvent(self: *Server, flow: *DebugFlow) bool {
+    const deliver = self.submit.verified_web_host_event orelse return false;
+    flow.retain();
+    return deliver(self.submit.ctx, .{ .debug = flow });
+}
+
+const DebugSend = struct {
+    io: std.Io,
+    fd: c_int,
+    flow: ?*DebugFlow,
+    id: ?u32,
+    cancelled: ?*const std.atomic.Value(bool) = null,
+
+    fn sendOnce(self: DebugSend, deadline: std.Io.Clock.Timestamp, bytes: []const u8) WebWriteError!WebSendResult {
+        if (self.cancelled) |flag| {
+            if (flag.load(.acquire)) return error.WebWriteCancelled;
+        }
+        if (deadline.durationFromNow(self.io).raw.nanoseconds <= 0) return error.WebWriteTimeout;
+        const flow = self.flow orelse return sendWebNonblocking(self.fd, bytes);
+        const gate_io = VerifiedWebHostMailbox.gate_io.io();
+        flow.mutex.lockUncancelable(gate_io);
+        defer flow.mutex.unlock(gate_io);
+        flow.expireLocked();
+        if (flow.phase != .active) return error.WebWriteCancelled;
+        if (deadline.durationFromNow(self.io).raw.nanoseconds <= 0) return error.WebWriteTimeout;
+        if (self.cancelled) |flag| {
+            if (flag.load(.acquire)) return error.WebWriteCancelled;
+        }
+        if (self.id) |expected| {
+            const op = flow.op orelse return error.WebWriteCancelled;
+            if (op.id != expected or flow.result != null) return error.WebWriteCancelled;
+        }
+        return sendWebNonblocking(self.fd, bytes);
+    }
+};
+
+fn sendDebugFrame(self: *Server, fd: c_int, deadline_ms: u64, frame: []const u8, flow: ?*DebugFlow, id: ?u32) !void {
+    // Never poll or wait in the revocation gate. Only the nonblocking send
+    // races cancel there, and waits use the original absolute deadline.
+    const deadline = VerifiedWebHostMailbox.absoluteDeadline(@min(deadline_ms, DebugFlow.now() +| 25));
+    try writeWebBytesUsing(self.io, fd, deadline, frame, false, DebugSend{
+        .io = self.io,
+        .fd = fd,
+        .flow = flow,
+        .id = id,
+    });
+}
+
+const DebugProtocol = struct {
+    ready: []const u8,
+    deny: []const u8,
+    stop: []const u8,
+    cancel: []const u8,
+};
+
+const dom_protocol: DebugProtocol = .{
+    .ready = "{\"type\":\"debug_ready\",\"ok\":true}\n",
+    .deny = "{\"type\":\"debug_ready\",\"ok\":false}\n",
+    .stop = "{\"type\":\"debug_stop\"}\n",
+    .cancel = "debug_cancel",
+};
+const attach_protocol: DebugProtocol = .{
+    .ready = "{\"type\":\"attach_ready\",\"ok\":true}\n",
+    .deny = "{\"type\":\"attach_ready\",\"ok\":false}\n",
+    .stop = "{\"type\":\"attach_stop\"}\n",
+    .cancel = "attach_cancel",
+};
+
+fn formatDebugControl(bytes: []u8, kind: []const u8, id: u32, document: []const u8) ![]const u8 {
+    return std.fmt.bufPrint(bytes, "{{\"type\":\"{s}\",\"id\":{d},\"document\":\"{s}\"}}\n", .{
+        kind, id, document,
+    });
+}
+
+fn formatAttachRun(bytes: []u8, id: u32, document: []const u8, request: WebAttach.Request) ![]const u8 {
+    var out: std.Io.Writer = .fixed(bytes);
+    try std.json.Stringify.value(.{
+        .type = "attach_run",
+        .id = id,
+        .document = document,
+        .action = @tagName(request.action),
+        .args = std.json.Value{ .object = request.args },
+    }, .{}, &out);
+    try out.writeByte('\n');
+    return out.buffered();
+}
+
+const DebugFrame = union(enum) {
+    open: struct { document: WebDom.Document, scope: ?WebAttach.Scope },
+    stop,
+    approved: WebAttach.Approved,
+    dom: WebDom.Result,
+    attach: WebAttach.Result,
+};
+
+fn parseDebugFrame(comptime kind: DebugFlow.Kind, alloc: Allocator, body: []const u8) !DebugFrame {
+    if (kind == .dom) {
+        return switch (try WebDom.parse(body)) {
+            .debug_open => |document| .{ .open = .{ .document = document, .scope = null } },
+            .debug_stop => .stop,
+            .dom_result => |result| .{ .dom = result },
+        };
+    }
+    return switch (try WebAttach.parse(alloc, body)) {
+        .attach_open => |open| .{ .open = .{ .document = open.document, .scope = open.scope } },
+        .attach_stop => .stop,
+        .attach_approved => |approved| .{ .approved = approved },
+        .attach_result => |result| .{ .attach = result },
+    };
+}
+
+const SentDebugOperation = struct {
+    id: u32,
+    pending: *Pending,
+};
+
+fn serveVerifiedDebug(self: *Server, comptime kind: DebugFlow.Kind, proof: VerifiedWebHostProof) !void {
+    const protocol = if (kind == .dom) dom_protocol else attach_protocol;
+    const fd = proof.fd;
+    const started = DebugFlow.now();
+    if (proof.approval_deadline_ms <= started or proof.approval_deadline_ms - started > WebDom.approval_ms)
+        return error.InvalidWebHostAdmission;
+    _ = try enterWebWriteMode(fd);
+    var buffer: HostReadBuffer(if (kind == .dom) WebDom.frame_limit else WebAttach.result_limit) = .{};
+    const opening_frame = opening: {
+        while (self.managedListenerId() == proof.listener_id and DebugFlow.now() < proof.approval_deadline_ms) {
+            const body = (try pollDebugFrame(fd, &buffer, 20)) orelse continue;
+            var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+            defer arena.deinit();
+            const message = try parseDebugFrame(kind, arena.allocator(), body);
+            if (message != .open or DebugFlow.now() >= proof.approval_deadline_ms) return error.InvalidDebugFrame;
+            break :opening message.open;
+        }
+        return;
+    };
+
+    const connection = nextWebIdentity(ConnectionId) orelse return error.ConnectionIdExhausted;
+    const flow = try std.heap.page_allocator.create(DebugFlow);
+    proof.hooks.retain(proof.hooks.context);
+    flow.* = .{
+        .kind = kind,
+        .listener_id = proof.listener_id,
+        .connection_id = connection,
+        .document = opening_frame.document,
+        .scope = opening_frame.scope,
+        .notify_main = proof.hooks.notify_main,
+        .provider = proof.hooks,
+        .deadline_ms = proof.approval_deadline_ms,
+    };
+    defer flow.release();
+    var handles: WebAttach.Handles = .{};
+    defer handles.deinit();
+    var ready = false;
+    var sent: ?SentDebugOperation = null;
+    var last_sent: u32 = 0;
+    var peer_stopped = false;
+    defer {
+        flow.cancel();
+        _ = self.postDebugEvent(flow);
+        if (!peer_stopped and self.managedListenerId() == proof.listener_id) {
+            if (sent) |operation| {
+                var bytes: [WebDom.frame_limit + 1]u8 = undefined;
+                if (formatDebugControl(&bytes, protocol.cancel, operation.id, flow.document.slice())) |frame| {
+                    self.sendDebugFrame(fd, DebugFlow.now() +| 25, frame, null, null) catch {};
+                } else |_| {}
+            } else if (ready) {
+                self.sendDebugFrame(fd, DebugFlow.now() +| 25, protocol.stop, null, null) catch {};
+            } else {
+                self.sendDebugFrame(fd, proof.approval_deadline_ms, protocol.deny, null, null) catch {};
+            }
+        }
+        if (sent) |operation| operation.pending.release();
+    }
+    if (!self.postDebugEvent(flow)) return;
+
+    while (self.managedListenerId() == proof.listener_id) {
+        const current = flow.view();
+        if (current.phase == .closed) return;
+        if (current.phase == .active) {
+            if (!ready) {
+                try self.sendDebugFrame(fd, proof.approval_deadline_ms, protocol.ready, flow, null);
+                ready = true;
+            }
+            if (current.id) |id| {
+                if (id > last_sent) {
+                    const pending = flow.retainRequest(id) orelse return;
+                    var transferred = false;
+                    defer if (!transferred) pending.release();
+                    last_sent = id;
+                    var command: [if (kind == .dom) WebDom.frame_limit + 1 else WebAttach.command_limit + 1]u8 = undefined;
+                    const frame: ?[]const u8 = if (kind == .dom)
+                        try formatDebugControl(&command, "dom_read", id, flow.document.slice())
+                    else if (handles.allows(pending.request.web_debug))
+                        formatAttachRun(&command, id, flow.document.slice(), pending.request.web_debug) catch null
+                    else
+                        null;
+                    if (frame) |bytes| {
+                        sent = .{ .id = id, .pending = pending };
+                        transferred = true;
+                        try self.sendDebugFrame(fd, current.deadline_ms, bytes, flow, id);
+                    } else {
+                        if (!flow.publish(id, .failed) or !self.postDebugEvent(flow)) return;
+                    }
+                }
+            }
+        }
+        const left = current.deadline_ms -| DebugFlow.now();
+        if (left == 0) return;
+        const body = (try pollDebugFrame(fd, &buffer, @intCast(@min(left, 20)))) orelse continue;
+        var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+        defer arena.deinit();
+        const message = try parseDebugFrame(kind, arena.allocator(), body);
+        if (message == .stop) {
+            peer_stopped = true;
+            return;
+        }
+        const operation = sent orelse return error.InvalidDebugFrame;
+        if (message == .approved) {
+            if (operation.id != message.approved.id or !flow.approveInteraction(message.approved))
+                return error.InvalidDebugFrame;
+            continue;
+        }
+        var reply: DebugFlow.Reply = .failed;
+        var published = false;
+        defer if (!published) reply.deinit();
+        switch (message) {
+            .open, .stop, .approved => return error.InvalidDebugFrame,
+            .dom => |result| {
+                if (result.id != operation.id or !std.mem.eql(u8, result.document.slice(), flow.document.slice()))
+                    return error.InvalidDebugFrame;
+                if (result.counts) |counts| reply = .{ .dom = counts };
+            },
+            .attach => |result| {
+                if (result.id != operation.id or !std.mem.eql(u8, result.document.slice(), flow.document.slice()))
+                    return error.InvalidDebugFrame;
+                if (result.value) |value| {
+                    const request = operation.pending.request.web_debug;
+                    if (!WebAttach.validResult(request, value)) return error.InvalidDebugFrame;
+                    try handles.observe(request, value);
+                    const json = try std.json.Stringify.valueAlloc(std.heap.page_allocator, value, .{});
+                    reply = .{ .attach = json };
+                    if (json.len > WebAttach.result_limit) return error.InvalidDebugFrame;
+                }
+            },
+        }
+        if (!flow.publish(operation.id, reply)) return error.InvalidDebugFrame;
+        published = true;
+        sent = null;
+        operation.pending.release();
+        if (!self.postDebugEvent(flow)) return;
+    }
+}
+
 /// One delayed open reply on a dedicated, mutually authenticated AF_UNIX
 /// stream. Only the accepted-stream owner can construct this, after the
 /// trusted bootstrap has selected the listener and verified this exact FD.
@@ -1788,8 +2435,16 @@ pub const VerifiedWebHostMailbox = struct {
         context: *anyopaque,
         retain: *const fn (*anyopaque) void,
         release: *const fn (*anyopaque) void,
-        session_epoch: *const fn (*anyopaque, ListenerId, Bus.Id, []const u8) ?SessionEpoch,
-        notify_main: *const fn () callconv(.c) void,
+        // Null uses the App's own verified CLI records and normal main
+        // queue wake, without lending App state to the transport provider.
+        session_epoch: ?*const fn (*anyopaque, ListenerId, Bus.Id, []const u8) ?SessionEpoch = null,
+        notify_main: ?*const fn () callconv(.c) void = null,
+        control_live: ?*const fn (*anyopaque) bool = null,
+
+        fn controlLive(self: Hooks) bool {
+            const check = self.control_live orelse return true;
+            return check(self.context);
+        }
     };
 
     listener_id: ListenerId,
@@ -1873,7 +2528,8 @@ pub const VerifiedWebHostMailbox = struct {
     pub fn sessionEpoch(ctx: *anyopaque, terminal_id: Bus.Id, session: []const u8) ?SessionEpoch {
         const self = fromContext(ctx);
         const provider = self.hooks orelse return null;
-        return provider.session_epoch(provider.context, self.listener_id, terminal_id, session);
+        const lookup = provider.session_epoch orelse return null;
+        return lookup(provider.context, self.listener_id, terminal_id, session);
     }
 
     fn mayRead(self: *Self) bool {
@@ -1925,6 +2581,9 @@ pub const VerifiedWebHostMailbox = struct {
     /// Caller holds the original flow gate and has enabled nonblocking
     /// mode. An interrupted peek may retry only before the original cutoff.
     fn sendCheckedReply(self: *const Self, cutoff: std.Io.Timestamp, bytes: []const u8) WebWriteError!WebSendResult {
+        if (self.hooks) |provider| {
+            if (!provider.controlLive()) return error.WebWriteCancelled;
+        }
         if (self.sendDeadlineReached(cutoff)) return error.WebWriteTimeout;
         const peek_result = peek: {
             if (comptime builtin.is_test) {
@@ -1939,6 +2598,9 @@ pub const VerifiedWebHostMailbox = struct {
 
     fn probePeer(self: *const Self, before_reply: bool) bool {
         if (comptime !bounded_web_write) return false;
+        if (self.hooks) |provider| {
+            if (!provider.controlLive()) return false;
+        }
         // Before the open reply there is no valid pipelined input. Reject
         // read readiness too, so a peer half-close cannot queue a ticket.
         const readable: c_short = if (before_reply) std.c.POLL.IN else 0;
@@ -2371,16 +3033,17 @@ fn routeAcceptedWebHost(self: *Server, fd: c_int) bool {
     const listener_id = self.managedListenerId() orelse return true;
     if (!self.running.load(.acquire)) return true;
     const decision_deadline_ms = VerifiedWebHostMailbox.clockMs() +| 1_000;
-    const admission = decide(self.submit.ctx, .{
+    const offered: AcceptedWebHost = .{
         .listener_id = listener_id,
         .fd = fd,
         .decision_deadline_ms = decision_deadline_ms,
-    });
+        .server = self,
+    };
+    const admission = decide(self.submit.ctx, offered);
     defer if (admission == .verified) admission.verified.hooks.release(admission.verified.hooks.context);
 
     const now_ms = VerifiedWebHostMailbox.clockMs();
-    if (now_ms >= decision_deadline_ms or !self.running.load(.acquire) or self.managedListenerId() != listener_id)
-        return true;
+    if (offered.remainingMs() == 0) return true;
 
     switch (admission) {
         .ordinary => return false,
@@ -2388,6 +3051,17 @@ fn routeAcceptedWebHost(self: *Server, fd: c_int) bool {
         .verified => |proof| {
             if (proof.fd != fd or proof.listener_id != listener_id or proof.approval_deadline_ms <= now_ms or
                 self.submit.verified_web_host_event == null) return true;
+            switch (proof.role) {
+                .count => {},
+                .dom => {
+                    self.serveVerifiedDebug(.dom, proof) catch {};
+                    return true;
+                },
+                .attach => {
+                    self.serveVerifiedDebug(.attach, proof) catch {};
+                    return true;
+                },
+            }
             const flow = VerifiedWebHostMailbox.createVerified(
                 listener_id,
                 fd,
@@ -2534,6 +3208,7 @@ fn connectionMain(self: *Server, index: usize) void {
             .id = connection_id,
             .terminal_id = terminal_id,
             .peer = peer,
+            .observed_ms = if (comptime builtin.os.tag == .macos) VerifiedWebHostMailbox.clockMs() else 0,
         });
     }
 
@@ -2816,14 +3491,21 @@ fn serveOne(
         return;
     };
 
-    const web_read = pending.request == .web_status or pending.request == .web_diagnose;
-    if (web_read and (!bounded_web_write or !self.web_write_supported)) {
+    const browser_read = pending.request == .domSummary or pending.request == .web_debug;
+    const web_read = pending.request == .web_status or pending.request == .web_diagnose or browser_read;
+    if (web_read and (!bounded_web_write or !self.web_write_supported or
+        (browser_read and builtin.os.tag != .macos)))
+    {
         try wire.writeResponse(&writer.interface, .{ .failed = .{
             .code = "WebDebuggerUnsupported",
             .message = "Web Debugger reads are unavailable on this transport",
         } });
         try writer.interface.flush();
         return;
+    }
+    if (browser_read) {
+        const approval_ms: u64 = if (browserInteraction(pending.request)) WebDom.approval_ms else 0;
+        pending.browser_deadline_ms = DebugFlow.now() +| (WebDom.read_ms + approval_ms);
     }
     try self.trackInflight(pending);
     if (web_read) self.beginWebRead(index, pending);
@@ -2837,7 +3519,7 @@ fn serveOne(
             return transport.peerGone(g.conn, g.peer);
         }
     }{ .conn = stream, .peer = peer };
-    const peer_gone = awaitAnswer(self.io, pending, peer_check_ms, gone) == .peer_gone;
+    const peer_gone = awaitAnswer(self.io, pending, if (browser_read) 20 else peer_check_ms, gone) == .peer_gone;
     if (peer_gone) {
         switch (caller) {
             .terminal => |tid| log.info("poltergeist: terminal={x} went away while its request was unanswered; its slot is let go", .{tid}),
@@ -2851,7 +3533,7 @@ fn serveOne(
     if (web_read) {
         if (peer_gone) return error.PeerGone;
         if (comptime bounded_web_write) {
-            const deadline: std.Io.Clock.Timestamp = .fromNow(self.io, .{
+            var deadline: std.Io.Clock.Timestamp = .fromNow(self.io, .{
                 .clock = .awake,
                 .raw = .fromMilliseconds(web_write_budget_ms),
             });
@@ -2862,12 +3544,33 @@ fn serveOne(
                 if (duplicate < 0) return error.WebWriteFailed;
                 pending.web_send_fd = duplicate;
             }
-            const response = (if (bound_web_read) self.webResponseForSend(index, pending) else pending.response) orelse
+            var response = (if (bound_web_read) self.webResponseForSend(index, pending) else pending.response) orelse
                 web_session_unauthorized;
-            var buffer: [1024]u8 = undefined;
+            if (pending.browser_deadline_ms) |request_cutoff| {
+                const execution_cutoff = pending.browser_execution_deadline_ms.load(.acquire);
+                const cutoff = if (execution_cutoff == 0) request_cutoff else @min(request_cutoff, execution_cutoff);
+                if (response == .json) {
+                    if (DebugFlow.now() >= cutoff) {
+                        response = browserTimeout(pending);
+                    } else {
+                        deadline.raw.nanoseconds = @min(deadline.raw.nanoseconds, VerifiedWebHostMailbox.absoluteDeadline(cutoff).raw.nanoseconds);
+                    }
+                }
+            }
+            var buffer: [WebAttach.result_limit + 64]u8 = undefined;
             var out: std.Io.Writer = .fixed(&buffer);
             try wire.writeResponse(&out, response);
-            try writeWebBytes(self.io, fd, &pending.web_send_cancelled, deadline, out.buffered());
+            if (pending.browser_reply_flow != null and response == .json) {
+                try writeWebBytesUsing(self.io, fd, deadline, out.buffered(), false, DebugSend{
+                    .io = self.io,
+                    .fd = fd,
+                    .flow = pending.browser_reply_flow,
+                    .id = null,
+                    .cancelled = &pending.web_send_cancelled,
+                });
+            } else {
+                try writeWebBytes(self.io, fd, &pending.web_send_cancelled, deadline, out.buffered());
+            }
             if (comptime builtin.is_test) {
                 if (self.after_web_write) |after| after(self.submit.ctx);
             }
@@ -2929,6 +3632,9 @@ fn awaitAnswer(io: std.Io, pending: *Pending, interval_ms: i64, gone: anytype) W
                 .code = "PeerGone",
                 .message = "the client went away before the answer came",
             } })) cut = true;
+            if (pending.browser_deadline_ms) |deadline| {
+                if (DebugFlow.now() >= deadline) pending.complete(io, browserTimeout(pending));
+            }
             continue;
         };
         return if (cut) .peer_gone else .answered;
@@ -3926,7 +4632,7 @@ test "3928: pre-handshake host routing requires proof on the same accepted FD an
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
     const Mailbox = VerifiedWebHostMailbox;
     const Fixture = struct {
-        const Mode = enum { ordinary, reject, wrong_fd, wrong_listener, rotated, expired, verified };
+        const Mode = enum { ordinary, reject, wrong_fd, wrong_listener, rotated, expired, verified, cancelled_job };
 
         mode: Mode,
         server_ref: ?*Server = null,
@@ -3935,6 +4641,8 @@ test "3928: pre-handshake host routing requires proof on the same accepted FD an
         checks: usize = 0,
         refs: usize = 0,
         opens: usize = 0,
+        polls: usize = 0,
+        finishes: usize = 0,
 
         fn retain(ctx: *anyopaque) void {
             const state: *@This() = @ptrCast(@alignCast(ctx));
@@ -3952,6 +4660,22 @@ test "3928: pre-handshake host routing requires proof on the same accepted FD an
 
         fn notify() callconv(.c) void {}
 
+        fn begin(ctx: *anyopaque, _: AcceptedWebHost) WebHostVerifier.Start {
+            return .{ .pending = .{ .context = ctx, .poll = pollJob, .finish = finishJob } };
+        }
+
+        fn pollJob(ctx: *anyopaque, _: AcceptedWebHost) ?WebHostVerifier.Result {
+            const state: *@This() = @ptrCast(@alignCast(ctx));
+            state.polls += 1;
+            state.server_ref.?.setListenerId(null);
+            return null;
+        }
+
+        fn finishJob(ctx: *anyopaque) void {
+            const state: *@This() = @ptrCast(@alignCast(ctx));
+            state.finishes += 1;
+        }
+
         fn admit(ctx: *anyopaque, offered: AcceptedWebHost) WebHostAdmission {
             const state: *@This() = @ptrCast(@alignCast(ctx));
             state.checks += 1;
@@ -3960,11 +4684,21 @@ test "3928: pre-handshake host routing requires proof on the same accepted FD an
             switch (state.mode) {
                 .ordinary => return .ordinary,
                 .reject => return .reject,
+                .cancelled_job => {
+                    const verifier: WebHostVerifier = .{
+                        .context = ctx,
+                        .retain = retain,
+                        .release = release,
+                        .begin = begin,
+                    };
+                    return verifier.decide(offered);
+                },
                 else => {},
             }
             if (state.mode == .rotated) state.server_ref.?.setListenerId(@enumFromInt(2));
             retain(ctx);
             return .{ .verified = .{
+                .role = .count,
                 .listener_id = if (state.mode == .wrong_listener) @enumFromInt(2) else offered.listener_id,
                 .fd = if (state.mode == .wrong_fd) -1 else offered.fd,
                 .approval_deadline_ms = if (state.mode == .expired) 0 else Mailbox.clockMs() + 30_000,
@@ -3985,7 +4719,7 @@ test "3928: pre-handshake host routing requires proof on the same accepted FD an
     };
 
     const listener_id: ListenerId = @enumFromInt(1);
-    for ([_]Fixture.Mode{ .ordinary, .reject, .wrong_fd, .wrong_listener, .rotated, .expired, .verified }) |mode| {
+    for ([_]Fixture.Mode{ .ordinary, .reject, .wrong_fd, .wrong_listener, .rotated, .expired, .verified, .cancelled_job }) |mode| {
         var pair: [2]std.c.fd_t = undefined;
         try testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.c.AF.UNIX, std.c.SOCK.STREAM, 0, &pair));
         defer for (pair) |fd| {
@@ -4017,6 +4751,9 @@ test "3928: pre-handshake host routing requires proof on the same accepted FD an
         try testing.expectEqual(mode != .ordinary, server.routeAcceptedWebHost(pair[0]));
         try testing.expectEqual(@as(usize, 1), fixture.checks);
         try testing.expectEqual(@as(usize, 0), fixture.refs);
+        const expected_jobs: usize = if (mode == .cancelled_job) 1 else 0;
+        try testing.expectEqual(expected_jobs, fixture.polls);
+        try testing.expectEqual(expected_jobs, fixture.finishes);
         try testing.expectEqual(@as(usize, if (mode == .verified) 1 else 0), fixture.opens);
         try testing.expect(std.c.fcntl(pair[0], std.c.F.GETFD) >= 0); // still owned by the caller
         if (mode != .verified) {
@@ -4114,7 +4851,7 @@ test "3928: verified host drops input observed while the previous ACK is outstan
         fn submit(ctx: *anyopaque, queued: VerifiedWebHostEvent) bool {
             const state: *@This() = @ptrCast(@alignCast(ctx));
             switch (queued) {
-                .open => {
+                .open, .debug => {
                     queued.reject();
                     return false;
                 },
@@ -4216,7 +4953,7 @@ test "3928: verified host drops input observed while the previous ACK is outstan
 
 test "3928: verified host frame is bounded and rejects malformed or pipelined input" {
     const open = "{\"method\":\"web_host_open\",\"document\":\"document-1\"}";
-    var fragmented: WebHostReadBuffer = .{};
+    var fragmented: HostReadBuffer(web_host_body_limit) = .{};
     @memcpy(fragmented.bytes[0..12], open[0..12]);
     try testing.expect((try fragmented.commit(12)) == null);
     @memcpy(fragmented.bytes[12..open.len], open[12..]);
@@ -4224,13 +4961,13 @@ test "3928: verified host frame is bounded and rejects malformed or pipelined in
     const decoded = try parseWebHostFrame((try fragmented.commit(open.len - 12 + 1)).?);
     try testing.expectEqualStrings("document-1", decoded.open.bytes[0..decoded.open.len]);
 
-    var pipelined: WebHostReadBuffer = .{};
+    var pipelined: HostReadBuffer(web_host_body_limit) = .{};
     @memcpy(pipelined.bytes[0..open.len], open);
     pipelined.bytes[open.len] = '\n';
     pipelined.bytes[open.len + 1] = '{';
     try testing.expectError(error.InvalidWebHostFrame, pipelined.commit(open.len + 2));
 
-    var limit: WebHostReadBuffer = .{ .bytes = @splat(' ') };
+    var limit: HostReadBuffer(web_host_body_limit) = .{ .bytes = @splat(' ') };
     try testing.expectError(error.InvalidWebHostFrame, limit.commit(limit.bytes.len));
     const ticket = "abababababababababababababababababababababababababababababababab";
     const redemption = try parseWebHostFrame("{\"method\":\"web_host_redeem\",\"ticket\":\"" ++ ticket ++ "\"}");

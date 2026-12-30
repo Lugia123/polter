@@ -1,11 +1,14 @@
 import base64
 import json
 from pathlib import Path
+import shutil
+import sys
 import tempfile
 import unittest
 
 import extension
 import native_host_preflight as preflight
+import native_host_registration as registration
 
 
 class RegistrationPreflightTests(unittest.TestCase):
@@ -16,36 +19,31 @@ class RegistrationPreflightTests(unittest.TestCase):
         self.app = root / "Polter.app"
         self.home = root / "account"
         self.system = root / "system"
-        key = base64.b64encode(b"fixture Web Debugger public key").decode("ascii")
+        source = Path(__file__).resolve().parents[1]
+        key = json.loads((source / extension.DIRECTORY / "manifest.json").read_text())["key"]
         self.policy = preflight._PublisherPolicy(
-            preflight._extension_id(key),
+            extension.MAC_EXTENSION_ID,
             key,
             Path("Contents/Resources/web-debugger"),
             Path("Contents/Helpers") / preflight.HOST_BINARY,
+            Path("Contents/Helpers") / preflight.HOSTS["debug"][1],
+            Path("Contents/Helpers") / preflight.HOSTS["attach"][1],
         )
         self.plugin = self.app / self.policy.plugin_subpath
-        chrome = self.plugin / extension.DIRECTORY
-        chrome.mkdir(parents=True)
-        (self.plugin / "plugin.json").write_text(json.dumps({"key": "web-debugger", "version": "0.2.0"}))
-        self.manifest = chrome / "manifest.json"
-        self.manifest.write_text(json.dumps({
-            "manifest_version": 3,
-            "name": extension.NAME,
-            "version": "0.2.0",
-            "key": key,
-            "permissions": ["activeTab", "scripting"],
-            "optional_permissions": ["nativeMessaging"],
-            "action": {"default_popup": "popup.html"},
-            "background": {"service_worker": "worker.js"},
-        }))
-        (chrome / "popup.html").write_text('<link rel="stylesheet" href="popup.css"><script src="popup.js"></script>')
-        for name in ("popup.css", "popup.js", "worker.js"):
-            (chrome / name).write_text("")
+        self.manifest = self.plugin / extension.DIRECTORY / "manifest.json"
+        shutil.copytree(source / extension.DIRECTORY, self.manifest.parent)
+        # Host registration fixtures do not execute extension code.
+        for asset in extension.PAYLOAD:
+            path = self.manifest.parent / asset
+            if not path.exists() and asset.endswith(".js"):
+                path.write_text("// fixture asset\n", encoding="utf-8")
+        shutil.copyfile(source / "plugin.json", self.plugin / "plugin.json")
         host = self.app / self.policy.host_subpath
         host.parent.mkdir(parents=True)
-        host.write_bytes(b"fixture host bytes; never executed")
-        host.chmod(0o700)
-        self.inventory = extension.bundle(self.plugin)
+        for path in (host, self.app / self.policy.debug_host_subpath, self.app / self.policy.attach_host_subpath):
+            path.write_bytes(b"fixture host bytes; never executed")
+            path.chmod(0o700)
+        self.inventory = extension.bundle(self.plugin, macos=True)
 
     def plan(self, verified):
         return preflight._plan(self.app, self.policy, verified, self.home, self.system)
@@ -53,7 +51,7 @@ class RegistrationPreflightTests(unittest.TestCase):
     def test_checked_in_entry_only_returns_missing_trust_inputs(self):
         result = preflight.preflight(self.app)
         self.assertEqual(result["status"], "blocked")
-        self.assertIn("authoritative_extension_origin", result["missing"])
+        self.assertIn("approved_release_policy", result["missing"])
         self.assertIn("offline_release_signature_verifier", result["missing"])
         self.assertNotIn("manifest", result)
 
@@ -74,7 +72,7 @@ class RegistrationPreflightTests(unittest.TestCase):
         manifest = json.loads(self.manifest.read_text())
         manifest["key"] = base64.b64encode(b"candidate replacement key").decode("ascii")
         self.manifest.write_text(json.dumps(manifest))
-        changed_inventory = extension.bundle(self.plugin)
+        changed_inventory = extension.bundle(self.plugin, macos=False)
         self.assertEqual(self.plan(lambda *_: changed_inventory), {
             "status": "refused", "reason": "extension_origin_mismatch",
         })
@@ -87,4 +85,68 @@ class RegistrationPreflightTests(unittest.TestCase):
             "status": "refused", "reason": "system_registration_conflict",
         })
         self.assertEqual(existing.read_bytes(), b"existing bytes")
+        self.assertFalse(self.home.exists())
+
+
+    def registration(self, command, apply, verifier=None):
+        return registration._run(command, apply, self.app, self.policy,
+                                 verifier or (lambda *_: self.inventory),
+                                 self.home, self.system)
+
+    def test_signature_failure_with_apply_leaves_no_registration_directory(self):
+        result = self.registration("register", True, lambda *_: None)
+        self.assertEqual(result, {"status": "blocked", "missing": ["verified_publisher_signature"]})
+        self.assertFalse(self.home.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS registration fixture")
+    def test_explicit_apply_and_rollback_touch_only_managed_fixture_bytes(self):
+        result = self.registration("register", False)
+        self.assertEqual(result["status"], "register_available")
+        path = Path(result["registration_path"])
+        self.assertFalse(self.home.exists())
+
+        self.assertEqual(self.registration("register", True)["status"], "registered")
+        self.assertEqual(json.loads(path.read_text()), result["manifest"])
+        self.assertEqual(self.registration("register", True)["status"], "already_registered")
+        self.assertEqual(self.registration("rollback", False)["status"], "rollback_available")
+        self.assertTrue(path.is_file())
+
+        original = path.read_bytes()
+        path.write_bytes(original + b" ")
+        self.assertEqual(self.registration("rollback", True), {
+            "status": "refused", "reason": "user_registration_conflict",
+        })
+        self.assertEqual(path.read_bytes(), original + b" ")
+
+        path.write_bytes(original)
+        self.assertEqual(self.registration("rollback", True)["status"], "rolled_back")
+        self.assertFalse(path.exists())
+        self.assertEqual(self.registration("rollback", True)["status"], "already_absent")
+
+        path.write_bytes(original)
+        self.assertEqual(self.registration("rollback", True), {
+            "status": "refused", "reason": "user_registration_conflict",
+        })
+        self.assertEqual(path.read_bytes(), original)
+
+
+    def test_debug_and_attach_use_distinct_verified_binaries_and_registrations(self):
+        self.system.mkdir()
+        count = self.system / (preflight.HOST_NAME + ".json")
+        count.write_text("count registration", encoding="utf-8")
+        for role in ("debug", "attach"):
+            with self.subTest(role=role):
+                name, binary, _, layout_field = preflight.HOSTS[role]
+                verified_hosts = []
+
+                def verify(_, host, __):
+                    verified_hosts.append(host)
+                    return self.inventory
+
+                result = registration._run("register", False, self.app, self.policy,
+                                           verify, self.home, self.system, role)
+                self.assertEqual(result["status"], "register_available")
+                self.assertEqual(result["manifest"]["name"], name)
+                self.assertEqual(Path(result["manifest"]["path"]).name, binary)
+                self.assertEqual(verified_hosts, [self.app / getattr(self.policy, layout_field)])
         self.assertFalse(self.home.exists())

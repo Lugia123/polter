@@ -1,3 +1,5 @@
+importScripts("diagnostics.js", "breakpoints.js", "debug-session.js", "debug-native.js");
+
 const sessions = new Map();
 const popups = new Map();
 const startTimeoutMs = 5_000;
@@ -5,6 +7,180 @@ const approvalTimeoutMs = 30_000;
 const publishTimeoutMs = 5_000;
 const shareLifetimeMs = 60_000;
 const nativeHost = "com.polter.web_debugger";
+
+const debugStates = new Map();
+const attachScopes = new Set(["observe", "control", "interact"]);
+const debug = PolterDebugSession.create({ chrome, onChange: debugChanged });
+
+function debugChanged(tabId, phase) {
+  const previous = debugStates.get(tabId);
+  if (phase === "ended") debugStates.delete(tabId);
+  else {
+    const state = { phase };
+    if (phase === "active") state.grant = crypto.randomUUID();
+    debugStates.set(tabId, state);
+  }
+  settleConfirmation(previous);
+  previous?.native?.connection?.stop();
+  publishDebug(tabId);
+}
+
+function settleConfirmation(state, approved = false) {
+  const pending = state?.confirmation;
+  if (!pending) return;
+  state.confirmation = undefined;
+  clearTimeout(pending.timer);
+  if (!approved) pending.decide(null);
+}
+
+function publishDebug(tabId, onlyPort) {
+  const state = debugStates.get(tabId);
+  const confirmation = state?.confirmation;
+  for (const [port, viewedTab] of popups) {
+    if (viewedTab !== tabId || (onlyPort && onlyPort !== port)) continue;
+    try {
+      port.postMessage({
+        type: "debug-state", phase: state?.phase ?? "idle", grant: state?.grant,
+        sharing: state?.native?.phase, shareKind: state?.native?.kind, scope: state?.native?.scope,
+        confirmation: confirmation && {
+          id: confirmation.id, action: confirmation.action, control: confirmation.control, region: confirmation.region,
+        },
+      });
+    } catch {
+      popups.delete(port);
+    }
+  }
+}
+
+function startDebugShare(tabId, message, kind) {
+  const state = debugStates.get(tabId);
+  const current = debug.get(tabId, message.documentId);
+  if (!current || !state || state.grant !== message.grant || state.native) return;
+  if (kind === "attach" && (!attachScopes.has(message.scope) || state.localOperations)) {
+    publishDebug(tabId);
+    return;
+  }
+  if (kind === "attach") settleConfirmation(state);
+
+  const share = { phase: "pending", kind, scope: kind === "attach" ? message.scope : undefined };
+  state.native = share;
+  publishDebug(tabId);
+  const options = {
+    chrome, document: current.documentId,
+    onReady() {
+      if (debugStates.get(tabId) !== state) return;
+      share.phase = "active";
+      publishDebug(tabId);
+    },
+    onStop() {
+      if (debugStates.get(tabId) === state) debug.stop(tabId, "ended");
+    },
+  };
+  share.connection = kind === "attach"
+    ? PolterDebugNative.openAttach({
+      ...options, scope: share.scope,
+      run: (action, args, authorize, approve) => debug.run(current, action, args, authorize,
+        share.scope === "interact" ? async ({ control }) => {
+          authorize();
+          const allowed = await confirmOperation(tabId, state, action, {
+            control: { ...control, selector: args.selector },
+          });
+          if (allowed) approve();
+          return allowed;
+        } : undefined),
+    })
+    : PolterDebugNative.open({ ...options, summarize: () => debug.run(current, "domSummary", {}) });
+}
+
+function confirmOperation(tabId, state, action, options) {
+  if (debugStates.get(tabId) !== state || state.confirmation) return Promise.resolve(null);
+  return new Promise((decide) => {
+    state.confirmation = {
+      id: crypto.randomUUID(), action, ...options, decide,
+      deadline: performance.now() + approvalTimeoutMs,
+      timer: setTimeout(() => {
+        settleConfirmation(state);
+        publishDebug(tabId);
+      }, approvalTimeoutMs),
+    };
+    publishDebug(tabId);
+  });
+}
+
+function validCrop(crop, region) {
+  return Array.isArray(crop) && crop.length === 4 && crop.every(Number.isInteger) &&
+    crop[0] >= 0 && crop[1] >= 0 && crop[2] <= region.viewport[0] && crop[3] <= region.viewport[1] &&
+    crop[0] < crop[2] && crop[1] < crop[3];
+}
+
+chrome.runtime.onMessage?.addListener((message, sender, reply) => {
+  if (sender.id !== chrome.runtime.id || sender.url !== chrome.runtime.getURL("popup.html") ||
+      (sender.frameId !== undefined && sender.frameId !== 0)) return false;
+  if (message?.type !== "debug-run" && message?.type !== "debug-confirm") return false;
+  const { tabId, documentId, grant } = message;
+  const state = debugStates.get(tabId);
+  const current = debug.get(tabId, documentId);
+  if (!current || !state || state.grant !== grant) {
+    reply({ ok: false });
+    return false;
+  }
+
+  if (message.type === "debug-confirm") {
+    const pending = state.confirmation;
+    if (!pending || pending.id !== message.id || performance.now() >= pending.deadline) {
+      reply({ ok: false });
+      return false;
+    }
+    const screenshot = pending.action === "screenshot";
+    const approved = message.approved === true &&
+      (screenshot ? validCrop(message.crop, pending.region) : message.selected === true);
+    settleConfirmation(state, approved);
+    publishDebug(tabId);
+    if (!approved) {
+      reply({ ok: false });
+      return false;
+    }
+    if (screenshot) {
+      pending.decide({ crop: message.crop, reply });
+      return true;
+    }
+    pending.decide(true);
+    reply({ ok: true });
+    return false;
+  }
+
+  const { action, args = {} } = message;
+  if (action !== "screenshot" || !args || typeof args !== "object" || Array.isArray(args) ||
+      Object.keys(args).length || state.confirmation || state.localOperations ||
+      state.native?.scope === "interact") {
+    reply({ ok: false });
+    return false;
+  }
+
+  state.localOperations = 1;
+  let finish;
+  let captureDeadline;
+  const authorize = () => {
+    if (debugStates.get(tabId) !== state || (captureDeadline && performance.now() >= captureDeadline)) {
+      throw new Error("Screenshot authorization expired");
+    }
+  };
+  void debug.run(current, "screenshot", {}, authorize, async (region) => {
+    const decision = await confirmOperation(tabId, state, "screenshot", { region });
+    if (!decision) return null;
+    finish = decision.reply;
+    captureDeadline = performance.now() + 3000;
+    return decision.crop;
+  }).then((preview) => {
+    finish?.({ ok: true, preview });
+  }, () => {
+    finish?.({ ok: false });
+  }).finally(() => {
+    state.localOperations = 0;
+  });
+  reply({ ok: true });
+  return false;
+});
 
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name === "popup" && port.sender?.url === chrome.runtime.getURL("popup.html")) {
@@ -59,11 +235,21 @@ function attachPopup(port) {
       popups.set(port, message.tabId);
       const session = sessions.get(message.tabId);
       port.postMessage(report(message.tabId, session?.phase ?? "idle", session?.count ?? 0));
+      if (chrome.debugger) publishDebug(message.tabId, port);
       return;
     }
 
     const tabId = popups.get(port);
     if (tabId === undefined) return;
+    if (message?.action === "debug-start") {
+      const session = sessions.get(tabId);
+      if (session?.phase === "running" && session.documentId === message.documentId) {
+        void debug.start({ tabId, documentId: session.documentId, url: session.url });
+      }
+    }
+    if (message?.action === "debug-stop") debug.stop(tabId);
+    if (message?.action === "debug-share") startDebugShare(tabId, message, "stats");
+    if (message?.action === "debug-attach") startDebugShare(tabId, message, "attach");
     if (message?.action === "start") void start(tabId, message.expectedUrl);
     if (message?.action === "stop") finish(tabId, "stopped");
     if (message?.action === "share") startShare(tabId, message.documentId);
@@ -92,6 +278,7 @@ function publish(tabId, phase, count = 0) {
 }
 
 function finish(tabId, phase) {
+  debug.stop(tabId);
   const session = sessions.get(tabId);
   if (!session) return;
   sessions.delete(tabId);
@@ -282,6 +469,7 @@ async function start(tabId, expectedUrl) {
     }
 
     clearTimeout(session.startTimer);
+    session.url = tab.url;
     session.documentId = connectedDocument;
     session.phase = "running";
     publish(tabId, "running", session.count);
@@ -290,11 +478,17 @@ async function start(tabId, expectedUrl) {
   }
 }
 
-chrome.permissions.onRemoved.addListener(({ permissions }) => {
+chrome.permissions.onRemoved.addListener(({ permissions, origins }) => {
+  if (origins?.length || permissions?.some((permission) =>
+    ["debugger", "activeTab", "scripting"].includes(permission))) debug.stop();
   if (!permissions?.includes("nativeMessaging")) return;
+  for (const [tabId, state] of debugStates) {
+    if (state.native) debug.stop(tabId);
+  }
   for (const [tabId, session] of sessions) endShare(tabId, session, "unavailable");
 });
 
+chrome.tabs.onActivated?.addListener(({ tabId }) => debug.tabActivated(tabId));
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (change.status === "loading" || change.url !== undefined) finish(tabId, "ended");
 });

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare the Chrome extension shipped next to this helper."""
 import argparse
+import base64
 from contextlib import contextmanager
 import ctypes
 import hashlib
@@ -17,9 +18,19 @@ import uuid
 
 PLUGIN = "web-debugger"
 NAME = "Polter Web Debugger"
+# The manifest carries public DER key bytes for unpacked Chrome installs.
+MAC_EXTENSION_ID = "ndopgobkodggfeacepanidgncdbbcjid"
 DIRECTORY = "chrome-extension"
 RECEIPT = ".polter-web-debugger.json"
-PAYLOAD = {"manifest.json", "popup.html", "popup.css", "popup.js", "worker.js"}
+CHROME_PERMISSIONS = ["activeTab", "scripting", "debugger"]
+DEBUGGER_WARNING = (
+    "This version requires Chrome debugger permission. Review and confirm it before installing "
+    "or updating. Attaching to a tab requires a separate explicit authorization."
+)
+PAYLOAD = {
+    "manifest.json", "popup.html", "popup.css", "popup.js", "worker.js",
+    "diagnostics.js", "breakpoints.js", "debug-session.js", "debug-native.js",
+}
 
 
 class Refusal(Exception):
@@ -104,6 +115,18 @@ def read_object(path, code):
     return value
 
 
+def chrome_extension_id(key):
+    try:
+        decoded = base64.b64decode(key, validate=True)
+    except (ValueError, TypeError):
+        return None
+    if not decoded or base64.b64encode(decoded).decode("ascii") != key:
+        return None
+    return hashlib.sha256(decoded).hexdigest()[:32].translate(
+        str.maketrans("0123456789abcdef", "abcdefghijklmnop")
+    )
+
+
 def chrome_version(value, code):
     if not isinstance(value, str) or not re.fullmatch(
         r"(?:0|[1-9][0-9]{0,4})(?:\.(?:0|[1-9][0-9]{0,4})){0,3}", value
@@ -129,7 +152,7 @@ class PopupAssets(HTMLParser):
             self.stylesheet = True
 
 
-def bundle(plugin):
+def bundle(plugin, *, macos=sys.platform == "darwin"):
     root = plugin / DIRECTORY
     if not directory(root):
         raise Refusal("invalid_bundle", f"Missing bundled extension: {root}")
@@ -151,13 +174,15 @@ def bundle(plugin):
     ):
         raise Refusal("invalid_bundle", "Plugin and Chrome manifests disagree")
     if (
-        manifest.get("permissions") != ["activeTab", "scripting"]
+        manifest.get("permissions") != CHROME_PERMISSIONS
         or manifest.get("optional_permissions") != ["nativeMessaging"]
         or any(key in manifest for key in (
             "host_permissions", "optional_host_permissions", "content_scripts", "externally_connectable",
         ))
     ):
         raise Refusal("invalid_bundle", "Chrome permissions do not match the bundled extension")
+    if macos and chrome_extension_id(manifest.get("key")) != MAC_EXTENSION_ID:
+        raise Refusal("extension_origin_mismatch", "Chrome manifest has the wrong fixed extension ID")
     action, background = manifest.get("action"), manifest.get("background")
     if (not isinstance(action, dict) or action.get("default_popup") != "popup.html"
             or not isinstance(background, dict) or background.get("service_worker") != "worker.js"):
@@ -195,8 +220,8 @@ def owned(root):
 
 
 @contextmanager
-def install_lock(parent):
-    path = parent / ".extension.lock"
+def install_lock(parent, name=".extension.lock"):
+    path = parent / name
     info = entry(path)
     if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
         raise Refusal("foreign_files", f"Unexpected lock path: {path}")
@@ -391,7 +416,7 @@ def begin_change(command, plugin, live, transaction, before, after, backup_path)
         return intent
 
 
-def run(command, apply, plugin, live, result):
+def run(command, apply, plugin, live, result, *, accept_debugger=False):
     ensure_parent(live.parent, False)
     bundled = bundle(plugin) if command != "rollback" else None
     transaction = live.with_name(".extension-transaction")
@@ -434,12 +459,16 @@ def run(command, apply, plugin, live, result):
             raise Refusal("update_required", "Use update for an existing extension")
         return status, current, backup_path, backup, intent
 
+    if bundled:
+        result["debugger_permission_notice"] = DEBUGGER_WARNING
     status, current, _, _, _ = plan()
     if not apply or status in {"installed_newer", "up_to_date"}:
         if current:
             result["chrome_step"] = "load_or_reload"
         return status
 
+    if command != "rollback" and not accept_debugger:
+        raise Refusal("debugger_confirmation_required", DEBUGGER_WARNING)
     ensure_parent(live.parent, True)
     with install_lock(live.parent):
         status, before, backup_path, backup, intent = plan()
@@ -479,19 +508,29 @@ def main():
         "bundled_version": None, "installed_version": None, "previous_version": None,
         "pending_version": None, "pending_operation": None,
         "chrome_state": "unknown", "chrome_step": None,
+        "bundled_extension_id": MAC_EXTENSION_ID if sys.platform == "darwin" else None,
+        "chrome_id_migration": (
+            "If the existing unpacked extension has a different ID, remove it in chrome://extensions "
+            "and load this folder as unpacked. Verify the ID shown by Chrome."
+            if sys.platform == "darwin" else None
+        ),
     }
     parser = Parser(description=__doc__, allow_abbrev=False)
     parser.add_argument("command", choices=("check", "prepare", "update", "rollback"))
     parser.add_argument("--apply", action="store_true", help="Apply a planned change")
+    parser.add_argument("--accept-debugger", action="store_true",
+                        help="confirm the required Chrome debugger permission after review")
     try:
         args = parser.parse_args()
         result.update(command=args.command, apply=args.apply)
         if args.command == "check" and args.apply:
             raise Refusal("invalid_arguments", "check is read-only")
+        if args.accept_debugger and (not args.apply or args.command not in {"prepare", "update"}):
+            raise Refusal("invalid_arguments", "--accept-debugger requires prepare or update with --apply")
         live = destination()
         result["extension_path"] = str(live)
         result["status"] = run(args.command, args.apply, Path(__file__).resolve().parents[1],
-                               live, result)
+                               live, result, accept_debugger=args.accept_debugger)
         result["ok"] = True
     except Refusal as error:
         result.update(status=error.code, message=str(error))

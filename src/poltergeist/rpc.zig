@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const WebDebugger = @import("WebDebugger.zig");
+const WebAttach = @import("WebAttach.zig");
 
 const AgentEvent = @import("agent_event.zig");
 const Bus = @import("Bus.zig");
@@ -48,6 +49,8 @@ pub const Method = enum {
     me,
     web_status,
     web_diagnose,
+    domSummary,
+    web_debug,
 
     /// Every terminal that is open, with its quiescence duration and
     /// duty state. Durations and bookkeeping only -- never screen contents.
@@ -649,6 +652,8 @@ pub const Request = union(Method) {
     me,
     web_status,
     web_diagnose,
+    domSummary,
+    web_debug: WebAttach.Request,
     terminal_list,
     notices,
     group_members: struct { group: []const u8 },
@@ -1456,6 +1461,8 @@ pub fn callableByPlugin(method: Method) bool {
         .me,
         .web_status,
         .web_diagnose,
+        .domSummary,
+        .web_debug,
         .notices,
         .stand_down,
         .become_supervisor,
@@ -1645,6 +1652,8 @@ pub fn requiresSupervisor(method: Method) bool {
         .me,
         .web_status,
         .web_diagnose,
+        .domSummary,
+        .web_debug,
         => false,
 
         // A terminal's hooks reporting on that terminal. Whoever it is --
@@ -1937,6 +1946,8 @@ pub fn targetsTerminal(method: Method) bool {
         .me,
         .web_status,
         .web_diagnose,
+        .domSummary,
+        .web_debug,
         .terminal_list,
         .notices,
         .session_recall,
@@ -2093,6 +2104,8 @@ pub fn target(req: Request) ?Bus.Id {
         .me,
         .web_status,
         .web_diagnose,
+        .domSummary,
+        .web_debug,
         .terminal_list,
         .notices,
         .skill_read,
@@ -2231,6 +2244,8 @@ pub fn selfPermitted(req: Request) bool {
         .me,
         .web_status,
         .web_diagnose,
+        .domSummary,
+        .web_debug,
         .terminal_list,
         .notices,
         .session_recall,
@@ -2511,6 +2526,8 @@ pub fn promptReach(method: Method) enum {
         .me,
         .web_status,
         .web_diagnose,
+        .domSummary,
+        .web_debug,
         .terminal_list,
         .terminal_read,
         .terminal_highlight,
@@ -3166,6 +3183,8 @@ test "only what changes the arrangement needs the supervisor" {
             .me,
             .web_status,
             .web_diagnose,
+            .domSummary,
+            .web_debug,
             .skill_read,
 
             // Looking at the screen changes nothing about who minds whom.
@@ -10136,7 +10155,7 @@ pub fn arrived(bus: *Bus, host: Host, who: Bus.Caller, req: Request) void {
 /// running. Everything else comes from the agent's sidecar.
 pub fn showsAnAgent(req: Request) bool {
     return switch (req) {
-        .web_status, .web_diagnose => false,
+        .web_status, .web_diagnose, .domSummary, .web_debug => false,
         // Exhaustive, with no `else`: a kind added to `AgentEvent.Kind`
         // does not compile until somebody has said whether hearing it
         // means an agent is there.
@@ -10220,6 +10239,8 @@ pub fn isAgentCall(method: Method) bool {
         .me,
         .web_status,
         .web_diagnose,
+        .domSummary,
+        .web_debug,
         .terminal_list,
         .notices,
         .group_members,
@@ -10685,6 +10706,8 @@ fn dispatchOne(
     const caller: Bus.Id = who.terminalId() orelse Bus.not_a_terminal;
 
     switch (req) {
+        .web_debug => return .{ .failed = .{ .code = "AttachUnauthorized", .message = "Browser debugging requires App authorization" } },
+        .domSummary => return .{ .failed = .{ .code = "DomUnauthorized", .message = "DOM summary requires App authorization" } },
         .web_status, .web_diagnose => {
             const read = if (host.vtable.webRead) |readFn|
                 readFn(host.ctx, alloc, caller)

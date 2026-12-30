@@ -583,7 +583,7 @@
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MARKETING_VERSION = 0.1;
-				"OTHER_LDFLAGS[arch=*]" = "-lstdc++";
+				"OTHER_LDFLAGS[arch=*]" = ("-lstdc++", "-lbsm", "-framework", Security, "-framework", CoreFoundation);
 				PRODUCT_BUNDLE_IDENTIFIER = com.lugia.polter;
 				PRODUCT_MODULE_NAME = Ghostty;
 				PRODUCT_NAME = Polter;
@@ -981,7 +981,7 @@
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MARKETING_VERSION = 0.1;
-				"OTHER_LDFLAGS[arch=*]" = "-lstdc++";
+				"OTHER_LDFLAGS[arch=*]" = ("-lstdc++", "-lbsm", "-framework", Security, "-framework", CoreFoundation);
 				PRODUCT_BUNDLE_IDENTIFIER = com.lugia.polter.debug;
 				PRODUCT_MODULE_NAME = Ghostty;
 				PRODUCT_NAME = Polter;
@@ -1037,7 +1037,7 @@
 				);
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
 				MARKETING_VERSION = 0.1;
-				"OTHER_LDFLAGS[arch=*]" = "-lstdc++";
+				"OTHER_LDFLAGS[arch=*]" = ("-lstdc++", "-lbsm", "-framework", Security, "-framework", CoreFoundation);
 				PRODUCT_BUNDLE_IDENTIFIER = com.lugia.polter;
 				PRODUCT_MODULE_NAME = Ghostty;
 				PRODUCT_NAME = Polter;

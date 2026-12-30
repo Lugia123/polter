@@ -15,6 +15,30 @@
     <p id="sharing" role="status" hidden></p>
     <button type="button" id="share" hidden>向 Polter 分享此页错误次数</button>
     <button type="button" id="stop-sharing" hidden>停止分享</button>
+    <p id="debug-status" role="status" hidden></p>
+    <button type="button" id="debug-start" hidden>授权调试此页</button>
+    <button type="button" id="debug-stop" hidden>结束调试</button>
+    <button type="button" id="debug-share" hidden>向 Polter 分享页面统计</button>
+    <button type="button" id="debug-observe" hidden>授权 Polter 观察页面诊断</button>
+    <button type="button" id="debug-interact" hidden>授权 Polter 请求点击或输入</button>
+    <button type="button" id="debug-attach" hidden>授权 Polter 设置断点和控制执行</button>
+    <button type="button" id="debug-screenshot" hidden>请求本地截图</button>
+    <p id="debug-confirmation" hidden></p>
+    <div id="debug-selection" hidden>
+      <canvas id="debug-viewport" width="286" height="150" aria-label="页面视口与已选区域的位置"></canvas>
+      <button type="button" id="debug-select-control" hidden>选中标出的控件</button>
+      <fieldset id="debug-region" hidden>
+        <legend>选择截图区域（视口像素）</legend>
+        <label>左<input id="debug-left" type="number" min="0" step="1"></label>
+        <label>上<input id="debug-top" type="number" min="0" step="1"></label>
+        <label>右<input id="debug-right" type="number" min="1" step="1"></label>
+        <label>下<input id="debug-bottom" type="number" min="1" step="1"></label>
+        <button type="button" id="debug-suggested-region" hidden>选用页面标记区域</button>
+      </fieldset>
+    </div>
+    <button type="button" id="debug-accept" hidden>确认本次操作</button>
+    <button type="button" id="debug-decline" hidden>取消本次操作</button>
+    <img id="debug-preview" alt="已遮盖的页面截图" hidden>
   </main>
 </body>
 </html>

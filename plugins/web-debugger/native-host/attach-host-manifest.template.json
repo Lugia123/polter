@@ -1,0 +1,7 @@
+{
+  "name": "com.polter.web_debugger.attach",
+  "description": "Polter Web Debugger attach host (registration template)",
+  "path": "/ABSOLUTE/PATH/TO/polter-web-debugger-attach-native-host",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://ndopgobkodggfeacepanidgncdbbcjid/"]
+}

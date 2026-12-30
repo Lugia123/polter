@@ -71,3 +71,31 @@ button:enabled:active,
 button:disabled {
   background: var(--secondary);
 }
+
+#debug-preview {
+  max-width: 100%;
+  height: auto;
+  margin-top: 16px;
+}
+
+#debug-viewport {
+  display: block;
+  max-width: 100%;
+  margin-top: 8px;
+  border: 1px solid currentColor;
+  touch-action: none;
+}
+
+#debug-region {
+  margin: 8px 0 0;
+}
+
+#debug-region label {
+  display: inline-block;
+  margin: 2px 6px 2px 0;
+}
+
+#debug-region input {
+  width: 4.5em;
+  margin-left: 4px;
+}

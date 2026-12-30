@@ -34,3 +34,23 @@ taskpolicy -b nice -n 19 python3 -B test_integration.py -v
 ### 覆盖边界
 
 测试只访问本机回环 HTTP，直接调用宿主脚本。它不执行扩展、浏览器授权、Native Messaging 注册与来源检查、真实 DOM、截图、断点、F12 或撤权，也不验证 MCP。真机结果单独记录。参见[设计](../../docs/polter-web-debugger-design_CN.md)和[八项验收](../../docs/polter-web-debugger-development_CN.md)。
+
+## macOS 隔离开发包预检
+
+在已有临时开发包和发布方输入时，从仓库根目录运行：
+
+```sh
+python3 -B tools/web-debugger/macos_dev_package_preflight.py \
+  --policy /path/to/development.json --production-policy /path/to/approved-release.json \
+  --header /path/to/polter-web-debugger-release.h --app /tmp/staging/PolterDev.app
+```
+
+开发 JSON 使用版本 1、五个 `signing_identifiers`、`launch_agent_label`、`app_mach_service` 和 `host_mach_service`，并提供 `development_team` 和 `identity_sha1`（40 位十六进制证书指纹）。五个角色是 `app`、`broker`、`count`、`debug`、`attach`。开发服务和角色标识均须与已批准的正式策略隔离。脚本不会生成这些输入。
+
+共享开发头沿用发布头的宏名。每个角色的 requirement 采用以下形式，指纹使用大写。LaunchAgent plist 名称和 Mach 服务取自这份开发 JSON。
+
+```text
+anchor apple generic and identifier "<role id>" and certificate 1[field.1.2.840.113635.100.6.2.1] exists and certificate leaf[subject.OU] = "<development team>" and certificate leaf = H"<identity SHA-1>"
+```
+
+预检读取当前登录账号的有效 Apple Development 身份列表，并检查临时包的五个可执行文件、共享头和 LaunchAgent 布局。输出只含检查状态和缺项。退出 0 表示输入齐备。后续仍须另行验证私钥访问、证书 Team ID 和已签产物。

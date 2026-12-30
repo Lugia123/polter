@@ -54,10 +54,14 @@ class PageCount extends Event {
   }
 }
 
-function setup({ deferHandshake = false, senderDocument = "current-document", collectorStarts = true, revalidatedDocument = "current-document" } = {}) {
+function setup({
+  deferHandshake = false, senderDocument = "current-document", collectorStarts = true,
+  revalidatedDocument = "current-document", cdp,
+} = {}) {
   const tab = { id: 7, active: true, url };
   const window = new EventTarget();
   const onConnect = events();
+  const onMessage = events();
   const onUpdated = events();
   const onRemoved = events();
   let monotonicNow = 0;
@@ -70,6 +74,7 @@ function setup({ deferHandshake = false, senderDocument = "current-document", co
   let hostPort;
   const timers = new Map();
   let nextTimer = 0;
+  let nextToken = 0;
   const clock = {
     setTimeout(callback, delay) {
       timers.set(++nextTimer, { callback, delay });
@@ -103,15 +108,25 @@ function setup({ deferHandshake = false, senderDocument = "current-document", co
       },
     },
   });
-  vm.runInNewContext(read("worker.js"), {
+  const worker = vm.createContext({
+    TextEncoder,
+    atob, btoa, Blob,
+    OffscreenCanvas: class {
+      getContext() { return { drawImage() {}, fillRect() {} }; }
+      async convertToBlob() { return new Blob(["local-preview"]); }
+    },
+    createImageBitmap: async () => ({ width: 200, height: 100, close() {} }),
+    importScripts: (...names) => names.forEach((name) => vm.runInContext(read(name), worker)),
     ...clock,
     performance: { now: () => monotonicNow },
     Date: { now: () => wallNow },
-    URL, crypto: { randomUUID: () => "test-token" },
+    URL, crypto: {
+      randomUUID: () => !cdp || ++nextToken === 1 ? "test-token" : `debug-token-${nextToken}`,
+    },
     chrome: {
       runtime: {
-        onConnect,
-        getURL: () => popupUrl,
+        id: "mock", onConnect, onMessage,
+        getURL: (path) => path === "/" ? "chrome-extension://mock/" : popupUrl,
         connectNative(name) {
           nativeCalls.push(name);
           [nativePort, hostPort] = ports(name);
@@ -120,11 +135,26 @@ function setup({ deferHandshake = false, senderDocument = "current-document", co
         },
       },
       permissions: { onRemoved },
+      ...(cdp && {
+        debugger: {
+          onEvent: events(), onDetach: events(), async attach() {}, async detach() {},
+          async sendCommand(target, method, params) {
+            assert.deepEqual(structuredClone(target), { tabId: tab.id });
+            if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "top", loaderId: "a", url } } };
+            if (method === "Page.enable") return {};
+            return cdp(method, params);
+          },
+        },
+      }),
       tabs: { get: async (id) => id === tab.id && tab, onUpdated, onRemoved: events(), onReplaced: events() },
       scripting: {
         async executeScript({ target, world, func, args }) {
           calls.push(structuredClone({ target, world }));
           assert.equal(target.tabId, tab.id);
+          if (cdp && target.documentIds && world === undefined) {
+            assert.deepEqual(structuredClone(args), [url]);
+            return [{ frameId: 0, documentId: revalidatedDocument, result: tab.url === url }];
+          }
           if (!args) return [{ frameId: 0, documentId: revalidatedDocument, result: func() }];
           if (world === "MAIN") {
             assert.deepEqual(structuredClone(args), ["test-token"]);
@@ -136,6 +166,7 @@ function setup({ deferHandshake = false, senderDocument = "current-document", co
       },
     },
   });
+  vm.runInContext(read("worker.js"), worker);
   const [popup, server] = ports("popup", { url: popupUrl });
   onConnect.emit(server);
   popup.onMessage.addListener((report) => reports.push(report));
@@ -152,6 +183,7 @@ function setup({ deferHandshake = false, senderDocument = "current-document", co
     share: (documentId = "current-document") => popup.postMessage({ action: "share", documentId }),
     stopSharing: () => popup.postMessage({ action: "stop-sharing" }),
     reply: (ok) => nativePort.onMessage.emit({ ok }),
+    hostFrame: (frame) => hostPort.postMessage(frame),
     disconnectHost: () => hostPort.disconnect(),
     async completeHandshake() {
       onConnect.emit(relayPort);
@@ -161,6 +193,14 @@ function setup({ deferHandshake = false, senderDocument = "current-document", co
       popup.postMessage({ action: "start", expectedUrl });
       await new Promise(setImmediate);
     },
+    async startDebug() {
+      popup.postMessage({ action: "debug-start", documentId: "current-document" });
+      await new Promise(setImmediate);
+    },
+    attach: (scope, grant) => popup.postMessage({ action: "debug-attach", documentId: "current-document", scope, grant }),
+    popupMessage: (message) => new Promise((resolve) => {
+      onMessage.emit(structuredClone(message), { url: popupUrl, id: "mock" }, (value) => resolve(structuredClone(value)));
+    }),
     stop: () => popup.postMessage({ action: "stop" }),
     navigate: () => onUpdated.emit(tab.id, { status: "loading" }),
     disconnect: () => {
@@ -170,11 +210,11 @@ function setup({ deferHandshake = false, senderDocument = "current-document", co
   };
 }
 
-test("manifest grants only temporary access and wires the production entry points", () => {
+test("manifest restricts permissions and wires the production entry points", () => {
   const manifest = JSON.parse(read("manifest.json"));
   assert.equal(manifest.name, "Polter Web Debugger");
-  assert.equal(manifest.version, "0.2.0");
-  assert.deepEqual(manifest.permissions, ["activeTab", "scripting"]);
+  assert.equal(manifest.version, "0.2.1");
+  assert.deepEqual(manifest.permissions, ["activeTab", "scripting", "debugger"]);
   assert.deepEqual(manifest.optional_permissions, ["nativeMessaging"]);
   assert.equal(manifest.host_permissions, undefined);
   assert.equal(manifest.optional_host_permissions, undefined);
@@ -407,4 +447,125 @@ test("late replies, expiry and permission removal close the host while preservin
     assert.equal(app.reports.at(-1).count, count + 1);
     assert.equal(app.reports.at(-1).sharing, "unavailable");
   }
+});
+
+test("worker requires explicit selection before approving native input and sends no text back", async () => {
+  const control = { tag: "input", type: "text", rect: [10, 15, 40, 20], viewport: [200, 100] };
+  const text = "private-input-never-returned";
+  const executed = [];
+  let app;
+  app = setup({
+    cdp(method, params) {
+      switch (method) {
+        case "DOM.getDocument": return { root: { nodeId: 1, nodeType: 9 } };
+        case "DOM.querySelector": return { nodeId: 2 };
+        case "Page.createIsolatedWorld": return { executionContextId: 8 };
+        case "DOM.resolveNode":
+          assert.deepEqual(structuredClone(params), { nodeId: 2, executionContextId: 8 });
+          return { object: { objectId: "bound-control" } };
+        case "Runtime.releaseObject": return {};
+        case "Runtime.callFunctionOn": {
+          assert.equal(params.objectId, "bound-control");
+          const [phase, action, selector, , value] = params.arguments.map((argument) => argument.value);
+          assert.equal(action, "input");
+          assert.equal(selector, "input");
+          if (phase === "prepare" || phase === "cancel") {
+            assert.equal(value, undefined);
+            return { result: { value: phase === "prepare" ? control : null } };
+          }
+          assert.equal(phase, "execute");
+          assert.deepEqual(app.nativeFrames.at(-1), { type: "attach_approved", id: 2, document: "current-document" });
+          executed.push(value);
+          return { result: { value: true } };
+        }
+        default: assert.fail(`Unexpected CDP method: ${method}`);
+      }
+    },
+  });
+  await app.start();
+  await app.startDebug();
+  const { phase, grant } = app.reports.at(-1);
+  assert.equal(phase, "active");
+  assert.deepEqual(app.nativeFrames, []);
+  app.attach("interact", grant);
+  assert.deepEqual(app.nativeFrames, [{ type: "attach_open", document: "current-document", scope: "interact" }]);
+  app.hostFrame({ type: "attach_ready", ok: true });
+
+  const args = { selector: "input", text };
+  const request = { type: "attach_run", action: "input", args, document: "current-document" };
+  const base = { type: "debug-confirm", documentId: "current-document", tabId: 7, grant };
+  app.hostFrame({ ...request, id: 1 });
+  await new Promise(setImmediate);
+  const offered = app.reports.at(-1).confirmation;
+  assert.deepEqual(offered.control, { ...control, selector: "input" });
+  assert.deepEqual(executed, []);
+  assert.deepEqual(await app.popupMessage({ ...base, id: offered.id, approved: true }), { ok: false });
+  await new Promise(setImmediate);
+  assert.deepEqual(app.nativeFrames.at(-1), {
+    type: "attach_result", id: 1, document: "current-document", ok: false,
+  });
+  assert.deepEqual(executed, []);
+
+  app.hostFrame({ ...request, id: 2 });
+  await new Promise(setImmediate);
+  const selection = app.reports.at(-1).confirmation;
+  assert.notEqual(selection.id, offered.id);
+  assert.deepEqual(await app.popupMessage({
+    ...base, id: offered.id, approved: true, selected: true,
+  }), { ok: false });
+  assert.deepEqual(executed, []);
+  assert.deepEqual(await app.popupMessage({
+    ...base, id: selection.id, approved: true, selected: true,
+  }), { ok: true });
+  await new Promise(setImmediate);
+  assert.deepEqual(executed, [text]);
+  assert.deepEqual(app.nativeFrames.slice(-2), [
+    { type: "attach_approved", id: 2, document: "current-document" },
+    { type: "attach_result", id: 2, document: "current-document", ok: true, result: {} },
+  ]);
+  assert.ok(!JSON.stringify([app.reports, app.nativeFrames]).includes(text));
+});
+
+test("worker sends the selected screenshot only to the approving popup", { timeout: 1000 }, async () => {
+  let captures = 0;
+  const app = setup({
+    cdp(method) {
+      switch (method) {
+        case "DOM.getDocument": return { root: { nodeId: 1, nodeType: 9 } };
+        case "Page.createIsolatedWorld": return { executionContextId: 8 };
+        case "DOM.resolveNode": return { object: { objectId: "bound-document" } };
+        case "Runtime.releaseObject": return {};
+        case "Runtime.callFunctionOn":
+          return { result: { value: { width: 200, height: 100, ratio: 1, masks: [] } } };
+        case "Page.captureScreenshot":
+          captures++;
+          return { data: "cG5n" };
+        default: assert.fail(`Unexpected CDP method: ${method}`);
+      }
+    },
+  });
+  await app.start();
+  await app.startDebug();
+  const { grant } = app.reports.at(-1);
+  const base = { tabId: 7, documentId: "current-document", grant };
+  const request = { ...base, type: "debug-run", action: "screenshot" };
+  const openSelection = async () => {
+    assert.deepEqual(await app.popupMessage(request), { ok: true });
+    await new Promise(setImmediate);
+    const confirmation = app.reports.at(-1).confirmation;
+    assert.equal(confirmation.action, "screenshot");
+    assert.deepEqual(confirmation.region.viewport, [200, 100]);
+    return { ...base, type: "debug-confirm", id: confirmation.id, approved: true };
+  };
+  const declined = await openSelection();
+  assert.deepEqual(await app.popupMessage({ ...declined, crop: [10, 10, 201, 90] }), { ok: false });
+  await new Promise(setImmediate);
+  assert.equal(captures, 0);
+  const confirmed = await openSelection();
+  assert.equal(captures, 0);
+  const result = await app.popupMessage({ ...confirmed, crop: [10, 10, 150, 90] });
+  assert.deepEqual(result, { ok: true, preview: { format: "png", data: "bG9jYWwtcHJldmlldw==" } });
+  assert.equal(captures, 1);
+  assert.deepEqual(app.nativeFrames, []);
+  assert.ok(!JSON.stringify(app.reports).includes(result.preview.data));
 });

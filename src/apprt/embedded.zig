@@ -2238,31 +2238,109 @@ pub const CAPI = struct {
             defer arena.deinit();
             const alloc = arena.allocator();
             const pending = (app.core_app.webDebuggerPending(alloc) catch return 0) orelse return 0;
-            const Candidate = struct {
-                candidate_id: u64,
-                task: u64,
-                seat: []const u8,
-                terminal: u64,
-                session_generation: u64,
-                dispatch_generation: u64,
-            };
-            const candidates = alloc.alloc(Candidate, pending.candidates.len) catch return 0;
-            for (candidates, pending.candidates) |*dest, src| dest.* = .{
-                .candidate_id = src.candidate_id,
-                .task = src.task,
-                .seat = src.seat,
-                .terminal = src.terminal,
-                .session_generation = src.session_generation,
-                .dispatch_generation = src.dispatch_generation,
-            };
-            const json = std.json.Stringify.valueAlloc(alloc, .{
-                .request_id = pending.request_id,
-                .candidates = candidates,
-            }, .{}) catch return 0;
-            if (buf != null and cap <= json.len) return 0;
-            return copyJsonOut(json, buf, cap);
+            return copyWebDebuggerPending(alloc, pending, buf, cap);
         }
         return 0;
+    }
+
+    fn copyWebDebuggerPending(alloc: std.mem.Allocator, pending: anytype, buf: ?[*]u8, cap: usize) usize {
+        const Candidate = struct {
+            candidate_id: u64,
+            task: u64,
+            seat: []const u8,
+            terminal: u64,
+            session_generation: u64,
+            dispatch_generation: u64,
+        };
+        const candidates = alloc.alloc(Candidate, pending.candidates.len) catch return 0;
+        for (candidates, pending.candidates) |*dest, src| dest.* = .{
+            .candidate_id = src.candidate_id,
+            .task = src.task,
+            .seat = src.seat,
+            .terminal = src.terminal,
+            .session_generation = src.session_generation,
+            .dispatch_generation = src.dispatch_generation,
+        };
+        const json = std.json.Stringify.valueAlloc(alloc, .{
+            .request_id = pending.request_id,
+            .candidates = candidates,
+            .scope = pending.scope,
+        }, .{}) catch return 0;
+        if (buf != null and cap <= json.len) return 0;
+        return copyJsonOut(json, buf, cap);
+    }
+
+    fn browserDebuggerPending(app: *App, buf: ?[*]u8, cap: usize, attach: bool) usize {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerPending")) return 0;
+        var arena = std.heap.ArenaAllocator.init(app.core_app.alloc);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const pending = (app.core_app.browserDebuggerPending(if (attach) .attach else .dom, alloc) catch return 0) orelse return 0;
+        return copyWebDebuggerPending(alloc, pending, buf, cap);
+    }
+
+    export fn ghostty_app_dom_debugger_pending(app: *App, buf: ?[*]u8, cap: usize) usize {
+        return browserDebuggerPending(app, buf, cap, false);
+    }
+
+    export fn ghostty_app_dom_debugger_status(app: *App, request: u64) u32 {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerStatus")) return 0;
+        return app.core_app.browserDebuggerStatus(.dom, request);
+    }
+
+    export fn ghostty_app_dom_debugger_confirm(app: *App, request: u64, candidate: u64) bool {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerConfirm")) return false;
+        return app.core_app.browserDebuggerConfirm(.dom, request, candidate);
+    }
+
+    export fn ghostty_app_dom_debugger_revoke(app: *App, request: u64) bool {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerRevoke")) return false;
+        return app.core_app.browserDebuggerRevoke(.dom, request);
+    }
+
+    export fn ghostty_app_attach_debugger_pending(app: *App, buf: ?[*]u8, cap: usize) usize {
+        return browserDebuggerPending(app, buf, cap, true);
+    }
+
+    export fn ghostty_app_attach_debugger_status(app: *App, request: u64) u32 {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerStatus")) return 0;
+        return app.core_app.browserDebuggerStatus(.attach, request);
+    }
+
+    export fn ghostty_app_attach_debugger_confirm(app: *App, request: u64, candidate: u64) bool {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerConfirm")) return false;
+        return app.core_app.browserDebuggerConfirm(.attach, request, candidate);
+    }
+
+    export fn ghostty_app_attach_debugger_revoke(app: *App, request: u64) bool {
+        if (comptime !@hasDecl(CoreApp, "browserDebuggerRevoke")) return false;
+        return app.core_app.browserDebuggerRevoke(.attach, request);
+    }
+
+    export fn ghostty_app_web_host_offer(app: *App, role: ?*u32) u64 {
+        const out = role orelse return 0;
+        out.* = 0;
+        if (comptime !@hasDecl(CoreApp, "webHostOffer")) return 0;
+        return app.core_app.webHostOffer(out);
+    }
+
+    export fn ghostty_app_web_host_choose(app: *App, request: u64, accept: bool) bool {
+        if (comptime !@hasDecl(CoreApp, "webHostChoose")) return false;
+        return app.core_app.webHostChoose(request, accept);
+    }
+
+    export fn ghostty_web_host_agent_plist_name() ?[*:0]const u8 {
+        if (comptime !@hasDecl(CoreApp, "webHostAgentPlistName")) return null;
+        return CoreApp.webHostAgentPlistName();
+    }
+
+    export fn ghostty_app_web_host_service_enabled(app: *App, enabled: bool) void {
+        if (comptime @hasDecl(CoreApp, "webHostServiceEnabled")) app.core_app.webHostServiceEnabled(enabled);
+    }
+
+    export fn ghostty_app_web_host_service_stopped(app: *App) bool {
+        if (comptime !@hasDecl(CoreApp, "webHostServiceStopped")) return true;
+        return app.core_app.webHostServiceStopped();
     }
 
     export fn ghostty_app_web_debugger_status(app: *App, request_id: u64) u32 {

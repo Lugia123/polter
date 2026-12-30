@@ -1,4 +1,5 @@
 import GhosttyKit
+import ServiceManagement
 import SwiftUI
 
 /// What the right side's pages ask the core (task 2015, API.md §2):
@@ -21,6 +22,9 @@ struct ControlRoomPageSource {
     var ask: (String) -> Result<String, Failure>
 
     var webDebugger: ControlRoomWebDebugger?
+    var domDebugger: ControlRoomWebDebugger?
+    var attachDebugger: ControlRoomWebDebugger?
+    var webHostSelection: ControlRoomWebHostSelection?
 
     static let none = ControlRoomPageSource(ask: { _ in .failure(.notReady) })
 
@@ -44,7 +48,10 @@ struct ControlRoomPageSource {
                 return .failure(.unreadable("the answer is not UTF-8"))
             }
             return .success(text)
-        }, webDebugger: ghostty.webDebuggerConsent)
+        }, webDebugger: ghostty.webDebuggerConsent,
+           domDebugger: ghostty.domDebuggerConsent,
+           attachDebugger: ghostty.attachDebuggerConsent,
+           webHostSelection: ghostty.webHostSelection)
     }
 
     private static var said: Set<String> = []
@@ -706,10 +713,149 @@ private extension View {
     }
 }
 
-/// Shared by the task pages for this app. Only the core can report an active share.
+/// The published broker is shared by all Polter instances. Registering it
+/// and choosing this instance are two distinct user actions.
+@MainActor
+final class ControlRoomWebHostSelection: ObservableObject {
+    enum ServiceStatus: Sendable {
+        case unavailable, disabled, awaitingApproval, enabled
+    }
+
+    struct Offer: Equatable {
+        enum Role: UInt32 {
+            case count = 1, dom, attach
+        }
+
+        let id: UInt64
+        let role: Role
+        let app: ghostty_app_t
+    }
+
+    private weak var ghostty: Ghostty.App?
+    private var plistName: String?
+    private var appDisabled = false
+    @Published private(set) var serviceStatus: ServiceStatus = .unavailable
+    @Published private(set) var changing = false
+    @Published private(set) var changeFailed = false
+
+    init(_ ghostty: Ghostty.App) {
+        self.ghostty = ghostty
+    }
+
+    nonisolated private static func status(_ name: String) -> ServiceStatus {
+        switch SMAppService.agent(plistName: name).status {
+        case .notRegistered: .disabled
+        case .requiresApproval: .awaitingApproval
+        case .enabled: .enabled
+        default: .unavailable
+        }
+    }
+
+    func refreshService() {
+        guard !changing else { return }
+        changing = true
+        let knownName = plistName
+        Task { [weak self] in
+            let result = await Task.detached(priority: .utility) { () -> (String?, ServiceStatus) in
+                let name = knownName ?? ghostty_web_host_agent_plist_name().map { String(cString: $0) }
+                guard let name else { return (nil, .unavailable) }
+                let file = Bundle.main.bundleURL
+                    .appendingPathComponent("Contents/Library/LaunchAgents", isDirectory: true)
+                    .appendingPathComponent(name)
+                guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+                    return (nil, .unavailable)
+                }
+                return (name, Self.status(name))
+            }.value
+            guard let self else { return }
+            plistName = result.0
+            apply(result.1)
+            changing = false
+        }
+    }
+
+    func enable() {
+        guard !changing, serviceStatus == .disabled, let plistName else { return }
+        changing = true
+        changeFailed = false
+        appDisabled = false
+        Task { [weak self] in
+            let success = await Task.detached(priority: .utility) {
+                do {
+                    try SMAppService.agent(plistName: plistName).register()
+                    return true
+                } catch {
+                    return false
+                }
+            }.value
+            guard let self else { return }
+            changing = false
+            changeFailed = !success
+            refreshService()
+        }
+    }
+
+    func disable() {
+        guard !changing, let app = ghostty?.app, let plistName else { return }
+        changing = true
+        changeFailed = false
+        appDisabled = true
+        ghostty_app_web_host_service_enabled(app, false)
+        Task { [weak self] in
+            guard let self else { return }
+            defer { changing = false }
+            for _ in 0..<80 {
+                guard ghostty?.app == app else { return }
+                if ghostty_app_web_host_service_stopped(app) {
+                    let result = await Task.detached(priority: .utility) { () -> (ServiceStatus, Bool) in
+                        do {
+                            try await SMAppService.agent(plistName: plistName).unregister()
+                            return (Self.status(plistName), true)
+                        } catch {
+                            return (Self.status(plistName), false)
+                        }
+                    }.value
+                    changeFailed = !result.1
+                    apply(result.0)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+            changeFailed = true
+        }
+    }
+
+    func openSystemSettings() {
+        SMAppService.openSystemSettingsLoginItems()
+    }
+
+    private func apply(_ status: ServiceStatus) {
+        serviceStatus = status
+        if let app = ghostty?.app {
+            ghostty_app_web_host_service_enabled(app, status == .enabled && !appDisabled)
+        }
+    }
+
+    func pending() -> Offer? {
+        guard let app = ghostty?.app else { return nil }
+        var rawRole: UInt32 = 0
+        let id = ghostty_app_web_host_offer(app, &rawRole)
+        guard id != 0, let role = Offer.Role(rawValue: rawRole) else { return nil }
+        return Offer(id: id, role: role, app: app)
+    }
+
+    func choose(_ offer: Offer, accept: Bool) {
+        guard let app = ghostty?.app, app == offer.app else { return }
+        _ = ghostty_app_web_host_choose(app, offer.id, accept)
+    }
+}
+
 @MainActor
 final class ControlRoomWebDebugger {
+    enum Kind { case count, dom, attach }
     struct Pending: Decodable, Equatable {
+        enum Scope: String, Decodable { case observe, control, interact }
+
         struct Candidate: Decodable, Equatable, Identifiable {
             let candidate_id: UInt64
             let task: UInt64
@@ -728,29 +874,50 @@ final class ControlRoomWebDebugger {
 
         let request_id: UInt64
         let candidates: [Candidate]
+        let scope: Scope?
     }
 
     private weak var ghostty: Ghostty.App?
+    private let kind: Kind
     private var approval: (app: ghostty_app_t, request: UInt64)?
     var approved: UInt64? { approval?.request }
 
-    init(_ ghostty: Ghostty.App) { self.ghostty = ghostty }
+    init(_ ghostty: Ghostty.App, kind: Kind = .count) {
+        self.ghostty = ghostty
+        self.kind = kind
+    }
 
     func pending() -> Pending? {
         guard let app = ghostty?.app else { return nil }
-        let need = ghostty_app_web_debugger_pending(app, nil, 0)
+        func read(_ buffer: UnsafeMutablePointer<CChar>?, _ capacity: Int) -> Int {
+            switch kind {
+            case .count: Int(ghostty_app_web_debugger_pending(app, buffer, UInt(capacity)))
+            case .dom: ghostty_app_dom_debugger_pending(app, buffer, capacity)
+            case .attach: Int(ghostty_app_attach_debugger_pending(app, buffer, UInt(capacity)))
+            }
+        }
+        let need = read(nil, 0)
         guard need > 0, need <= 1_048_576 else { return nil }
-        var buffer = [CChar](repeating: 0, count: Int(need) + 1)
+        var buffer = [CChar](repeating: 0, count: need + 1)
         let wrote = buffer.withUnsafeMutableBufferPointer {
-            ghostty_app_web_debugger_pending(app, $0.baseAddress, UInt($0.count))
+            read($0.baseAddress, $0.count)
         }
         guard wrote > 0, wrote <= need else { return nil }
-        let data = Data(buffer.prefix(Int(wrote)).map { UInt8(bitPattern: $0) })
+        let data = Data(buffer.prefix(wrote).map { UInt8(bitPattern: $0) })
         guard let pending = try? JSONDecoder().decode(Pending.self, from: data),
               pending.request_id != 0, !pending.candidates.isEmpty,
               pending.candidates.allSatisfy({ $0.id != 0 }),
-              ghostty_app_web_debugger_status(app, pending.request_id) == 1 else { return nil }
+              status(app, pending.request_id) == 1 else { return nil }
+        if case .attach = kind, pending.scope == nil { return nil }
         return pending
+    }
+
+    private func status(_ app: ghostty_app_t, _ request: UInt64) -> UInt32 {
+        switch kind {
+        case .count: ghostty_app_web_debugger_status(app, request)
+        case .dom: ghostty_app_dom_debugger_status(app, request)
+        case .attach: ghostty_app_attach_debugger_status(app, request)
+        }
     }
 
     func status() -> UInt32 {
@@ -758,7 +925,7 @@ final class ControlRoomWebDebugger {
             self.approval = nil
             return 0
         }
-        let status = ghostty_app_web_debugger_status(app, approval.request)
+        let status = status(app, approval.request)
         guard status == 2 || status == 3 else {
             self.approval = nil
             return 0
@@ -768,13 +935,23 @@ final class ControlRoomWebDebugger {
 
     func confirm(_ request: UInt64, candidate: UInt64) {
         guard status() == 0, let app = ghostty?.app else { return }
-        if ghostty_app_web_debugger_confirm(app, request, candidate) {
+        let accepted: Bool
+        switch kind {
+        case .count: accepted = ghostty_app_web_debugger_confirm(app, request, candidate)
+        case .dom: accepted = ghostty_app_dom_debugger_confirm(app, request, candidate)
+        case .attach: accepted = ghostty_app_attach_debugger_confirm(app, request, candidate)
+        }
+        if accepted {
             approval = (app, request)
         }
     }
 
     func revoke(_ request: UInt64) {
         guard let app = ghostty?.app else { return }
-        _ = ghostty_app_web_debugger_revoke(app, request)
+        switch kind {
+        case .count: _ = ghostty_app_web_debugger_revoke(app, request)
+        case .dom: _ = ghostty_app_dom_debugger_revoke(app, request)
+        case .attach: _ = ghostty_app_attach_debugger_revoke(app, request)
+        }
     }
 }
